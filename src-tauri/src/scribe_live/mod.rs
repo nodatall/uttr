@@ -109,10 +109,13 @@ impl Session {
         }
         let result = timeout(Duration::from_secs(20), &mut self.worker)
             .await
-            .map_err(|_| Failure::Timeout)
+            .map_err(|_| Failure::Timeout("finalization"))
             .and_then(|joined| joined.map_err(|_| Failure::Connection))
             .and_then(|result| result);
-        result.map_err(|reason| anyhow::anyhow!(reason.message()))
+        result.map_err(|reason| {
+            log::warn!("Scribe finalization failed: {reason:?}");
+            anyhow::anyhow!(reason.message())
+        })
     }
 }
 
@@ -149,7 +152,7 @@ pub(crate) fn start(
                 }),
             )
             .await
-            .map_err(|_| Failure::Timeout)?
+            .map_err(|_| Failure::Timeout("key_lookup"))?
             .map_err(|_| Failure::CredentialStore)?;
             let key = require_api_key(key_lookup)?;
             let read: ReadAudio = Arc::new(move |offset| {

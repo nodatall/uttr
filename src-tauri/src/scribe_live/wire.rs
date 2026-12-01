@@ -43,7 +43,7 @@ pub(super) enum Failure {
     Authentication,
     Quota,
     Connection,
-    Timeout,
+    Timeout(&'static str),
     Coverage,
     Provider,
 }
@@ -56,7 +56,7 @@ impl Failure {
             Self::Authentication => "ElevenLabs could not authenticate this key. Check Settings → API Keys.",
             Self::Quota => "ElevenLabs reached a usage or rate limit. Check your ElevenLabs account or choose another model.",
             Self::Connection => "Could not connect to ElevenLabs. Check your connection or choose another model.",
-            Self::Timeout => "Scribe v3 Live timed out. Try again or choose another model.",
+            Self::Timeout(_) => "Scribe v3 Live timed out. Try again or choose another model.",
             Self::Coverage => "Scribe v3 Live could not confirm the complete recording. Try again or choose another model.",
             Self::Provider => "Scribe v3 Live could not transcribe this recording. Try again or choose another model.",
         }
@@ -121,7 +121,11 @@ async fn read_event(socket: &mut Socket) -> Result<Option<Event>> {
     Event::parse(message)
 }
 
-async fn expect_event(socket: &mut Socket, expected: &str, wait: Duration) -> Result<Event> {
+async fn expect_event(
+    socket: &mut Socket,
+    expected: &'static str,
+    wait: Duration,
+) -> Result<Event> {
     timeout(wait, async {
         loop {
             if let Some(event) = read_event(socket).await? {
@@ -134,7 +138,7 @@ async fn expect_event(socket: &mut Socket, expected: &str, wait: Duration) -> Re
         }
     })
     .await
-    .map_err(|_| Failure::Timeout)?
+    .map_err(|_| Failure::Timeout(expected))?
 }
 
 struct Stream<'a> {
@@ -143,6 +147,7 @@ struct Stream<'a> {
     offset: usize,
     segment_start: usize,
     uncommitted: usize,
+    commit_attempted: bool,
     last_send_at: Instant,
     text: String,
 }
@@ -168,7 +173,7 @@ impl<'a> Stream<'a> {
             connect_async_with_config(request, Some(config), true),
         )
         .await
-        .map_err(|_| Failure::Timeout)?
+        .map_err(|_| Failure::Timeout("websocket_handshake"))?
         .map_err(Failure::handshake)?;
         let started = expect_event(&mut socket, "session_started", CONNECT_WAIT).await?;
         if started.config.is_some_and(|config| {
@@ -190,6 +195,7 @@ impl<'a> Stream<'a> {
             offset: 0,
             segment_start: 0,
             uncommitted: 0,
+            commit_attempted: false,
             last_send_at: Instant::now(),
             text: String::new(),
         })
@@ -203,12 +209,14 @@ impl<'a> Stream<'a> {
         }
         bytes.resize(bytes.len() + padding * 2, 0);
         let payload = json!({"message_type": "input_audio_chunk", "audio_base_64": STANDARD.encode(bytes), "sample_rate": RATE, "commit": commit});
+        // A write error can occur after the server received a commit.
+        self.commit_attempted |= commit;
         timeout(
             WRITE_WAIT,
             self.socket.send(Message::Text(payload.to_string().into())),
         )
         .await
-        .map_err(|_| Failure::Timeout)?
+        .map_err(|_| Failure::Timeout("audio_write"))?
         .map_err(|_| Failure::Connection)?;
         self.last_send_at = Instant::now();
         self.offset += samples.len();
@@ -267,6 +275,28 @@ impl<'a> Stream<'a> {
         }
         Ok(())
     }
+
+    async fn send_pending(&mut self, read: &ReadAudio) -> Result<()> {
+        let read = Arc::clone(read);
+        let offset = self.offset;
+        let chunk = tokio::task::spawn_blocking(move || read(offset))
+            .await
+            .map_err(|_| Failure::Coverage)?;
+        if let Some(chunk) = chunk {
+            self.audio(&chunk.map_err(|_| Failure::Coverage)?, false)
+                .await?;
+        }
+        self.keepalive().await
+    }
+
+    async fn finish(mut self, recording: &[f32]) -> Result<String> {
+        let tail = recording.get(self.offset..).ok_or(Failure::Coverage)?;
+        self.audio(tail, true).await?;
+        if let Some(context) = self.context {
+            context.log_attempt("scribe_live", self.offset, true);
+        }
+        Ok(self.text)
+    }
 }
 
 pub(super) async fn run(
@@ -279,36 +309,48 @@ pub(super) async fn run(
     if let Some(context) = context {
         context.log_attempt("scribe_live", 0, false);
     }
-    let mut stream = Stream::connect(endpoint, key, context).await?;
-    let mut tick = interval(Duration::from_millis(80));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            event = read_event(&mut stream.socket) => {
-                // An unsolicited commit cannot be assigned to an exact sample range.
-                if event?.is_some() { return Err(Failure::Coverage); }
-            }
-            recording = &mut finish => {
-                let recording = recording.map_err(|_| Failure::Connection)?;
-                let tail = recording.get(stream.offset..).ok_or(Failure::Coverage)?;
-                stream.audio(tail, true).await?;
-                if let Some(context) = context {
-                    context.log_attempt("scribe_live", stream.offset, true);
+    let failure = match Stream::connect(endpoint, key, context).await {
+        Err(failure) => failure,
+        Ok(mut stream) => {
+            let mut tick = interval(Duration::from_millis(80));
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                let step = tokio::select! {
+                    biased;
+                    event = read_event(&mut stream.socket) => match event {
+                        // An unsolicited commit cannot be assigned to an exact sample range.
+                        Ok(Some(_)) => return Err(Failure::Coverage),
+                        Ok(None) => Ok(()),
+                        Err(failure) => Err(failure),
+                    },
+                    recording = &mut finish => {
+                        return stream.finish(&recording.map_err(|_| Failure::Connection)?).await;
+                    }
+                    _ = tick.tick() => stream.send_pending(&read).await,
+                };
+                if let Err(failure) = step {
+                    if stream.commit_attempted {
+                        return Err(failure);
+                    }
+                    break failure;
                 }
-                return Ok(stream.text);
-            }
-            _ = tick.tick() => {
-                let read = read.clone();
-                let offset = stream.offset;
-                let chunk = tokio::task::spawn_blocking(move || read(offset)).await.map_err(|_| Failure::Coverage)?;
-                if let Some(chunk) = chunk {
-                    stream.audio(&chunk.map_err(|_| Failure::Coverage)?, false).await?;
-                }
-                stream.keepalive().await?;
             }
         }
+    };
+    if !matches!(failure, Failure::Timeout(_) | Failure::Connection) {
+        return Err(failure);
     }
+    // The failed socket is closed. Wait for the authorized final recording so
+    // a slow connection cannot exhaust the live backlog or lose the start.
+    log::warn!("Scribe live transport failed before the first commit ({failure:?}). Waiting for the recording to retry.");
+    let recording = finish.await.map_err(|_| Failure::Connection)?;
+    if let Some(context) = context {
+        context.log_attempt("scribe_live", 0, false);
+    }
+    Stream::connect(endpoint, key, context)
+        .await?
+        .finish(&recording)
+        .await
 }
 
 #[cfg(test)]
@@ -337,7 +379,7 @@ mod tests {
         (listener, endpoint)
     }
 
-    async fn accept(listener: TcpListener) -> WebSocketStream<TcpStream> {
+    async fn accept(listener: &TcpListener) -> WebSocketStream<TcpStream> {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut socket = accept_hdr_async(tcp, |request: &Request, response: Response| {
             assert_eq!(request.headers()["xi-api-key"], "test-local");
@@ -411,7 +453,7 @@ mod tests {
             tokio::spawn(
                 async move { run(&endpoint, "test-local", read, rx, Some(&context)).await },
             );
-        let mut socket = accept(listener).await;
+        let mut socket = accept(&listener).await;
         let samples = |sample: i16| sample.to_le_bytes().repeat(FRAME);
         assert_eq!(frame(&mut socket).await, (samples(8192), false));
 
@@ -484,7 +526,7 @@ mod tests {
                 })
                 .collect();
             let server = tokio::spawn(async move {
-                let mut socket = accept(listener).await;
+                let mut socket = accept(&listener).await;
                 let mut received = Vec::new();
                 loop {
                     let (bytes, committed) = frame(&mut socket).await;
@@ -526,6 +568,125 @@ mod tests {
             .map(|index| ((index % 16_000) as f32 - 8_000.0) / i16::MAX as f32)
             .collect();
         replay_fn_release(samples, 11_439, true).await;
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_retries_the_complete_recording_on_release() {
+        use tokio::io::AsyncReadExt;
+
+        let (listener, endpoint) = listener().await;
+        let (finish, rx) = oneshot::channel();
+        let context = DictationRequestContext::new("transcribe", 245, None);
+        let stats = context.clone();
+        let client = tokio::spawn(async move {
+            run(
+                &endpoint,
+                "test-local",
+                Arc::new(|_| None),
+                rx,
+                Some(&context),
+            )
+            .await
+        });
+        // Stall the first WebSocket handshake until the client times it out.
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut handshake = Vec::new();
+        timeout(
+            CONNECT_WAIT + Duration::from_secs(2),
+            tcp.read_to_end(&mut handshake),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err());
+
+        // This session retained 225,971 samples, exceeding the live backlog cap.
+        let pcm: Vec<i16> = (0..225_971).map(|i| (i % 4093) as i16 - 2046).collect();
+        let recording = pcm
+            .iter()
+            .map(|&v| f32::from(v) / f32::from(i16::MAX))
+            .collect();
+        assert!(
+            finish.send(recording).is_ok(),
+            "lost the recording after a startup timeout"
+        );
+        let mut socket = timeout(Duration::from_secs(2), accept(&listener))
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        loop {
+            let (bytes, committed) = frame(&mut socket).await;
+            received.extend(
+                bytes
+                    .chunks_exact(2)
+                    .map(|v| i16::from_le_bytes([v[0], v[1]])),
+            );
+            if committed {
+                break;
+            }
+        }
+        assert_eq!(received, pcm);
+        event(
+            &mut socket,
+            json!({"message_type":"committed_transcript","text":"complete recording"}),
+        )
+        .await;
+        assert_eq!(client.await.unwrap().unwrap(), "complete recording");
+        assert_eq!(stats.scribe_attempts_for_test(), (2, 1, pcm.len()));
+    }
+
+    #[tokio::test]
+    async fn dropped_uncommitted_stream_replays_from_zero_only_once() {
+        for retry_succeeds in [true, false] {
+            let (listener, endpoint) = listener().await;
+            let (finish, rx) = oneshot::channel();
+            let context = DictationRequestContext::new("transcribe", 1, None);
+            let stats = context.clone();
+            let read: ReadAudio = Arc::new(|offset| (offset == 0).then(|| Ok(vec![0.25; FRAME])));
+            let client = tokio::spawn(async move {
+                run(&endpoint, "test-local", read, rx, Some(&context)).await
+            });
+            let prefix = 8192i16.to_le_bytes().repeat(FRAME);
+            let tail = (-16384i16).to_le_bytes().repeat(FRAME);
+            let mut live = accept(&listener).await;
+            assert_eq!(frame(&mut live).await, (prefix.clone(), false));
+            live.close(None).await.unwrap();
+            // The client drops the failed socket before release.
+            let _ = timeout(Duration::from_secs(2), live.next()).await.unwrap();
+            assert!(finish
+                .send([vec![0.25; FRAME], vec![-0.5; FRAME * 2]].concat())
+                .is_ok());
+
+            let mut retry = timeout(Duration::from_secs(2), accept(&listener))
+                .await
+                .unwrap();
+            assert_eq!(frame(&mut retry).await, (prefix, false));
+            assert_eq!(frame(&mut retry).await, (tail.clone(), false));
+            assert_eq!(frame(&mut retry).await, (tail, true));
+            if retry_succeeds {
+                event(
+                    &mut retry,
+                    json!({"message_type":"committed_transcript","text":"whole recording"}),
+                )
+                .await;
+            }
+            drop(retry);
+            let result = timeout(Duration::from_secs(2), client)
+                .await
+                .unwrap()
+                .unwrap();
+            if retry_succeeds {
+                assert_eq!(result.unwrap(), "whole recording");
+            } else {
+                assert_eq!(result, Err(Failure::Connection));
+            }
+            assert_eq!(
+                stats.scribe_attempts_for_test(),
+                (2, u64::from(retry_succeeds), FRAME * 4)
+            );
+        }
     }
 
     #[tokio::test]
@@ -575,7 +736,7 @@ mod tests {
         let client =
             tokio::spawn(async move { run(&endpoint, "test-local", read, rx, None).await });
         let server = tokio::spawn(async move {
-            let mut socket = accept(listener).await;
+            let mut socket = accept(&listener).await;
             let mut wire_audio = Vec::new();
             let mut pending = Some(pending);
             let mut ack_allowed = Some(ack_allowed);
@@ -639,7 +800,7 @@ mod tests {
             });
             let abort = SESSIONS.lock().unwrap()[&operation].abort.clone();
             if admitted {
-                let mut socket = timeout(Duration::from_secs(2), accept(listener))
+                let mut socket = timeout(Duration::from_secs(2), accept(&listener))
                     .await
                     .unwrap();
                 cancel(operation);
@@ -673,7 +834,7 @@ mod tests {
         let (listener, endpoint) = listener().await;
         let (sent, pending) = oneshot::channel();
         let server = tokio::spawn(async move {
-            let mut socket = accept(listener).await;
+            let mut socket = accept(&listener).await;
             while !frame(&mut socket).await.1 {}
             sent.send(()).unwrap();
             let end = timeout(Duration::from_secs(2), socket.next())
@@ -725,10 +886,13 @@ mod tests {
     // test_disposition: permanent. Wire errors discard interim text and raw provider details.
     #[tokio::test]
     async fn quota_and_missing_ack_return_bounded_content_free_errors() {
-        for (send_error, expected) in [(true, Failure::Quota), (false, Failure::Timeout)] {
+        for (send_error, expected) in [
+            (true, Failure::Quota),
+            (false, Failure::Timeout("committed_transcript")),
+        ] {
             let (listener, endpoint) = listener().await;
             let server = tokio::spawn(async move {
-                let mut socket = accept(listener).await;
+                let mut socket = accept(&listener).await;
                 while !frame(&mut socket).await.1 {}
                 event(
                     &mut socket,
