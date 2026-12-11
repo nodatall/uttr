@@ -114,16 +114,16 @@ impl Publisher {
                 json!({"type":"screen_start","capture_ms":ms})
             }
             2 if !bytes.is_empty() => {
-                let mut screen = self.screen.lock().unwrap();
-                if matches!(*screen, ScreenStatus::Interrupted) {
-                    *screen = ScreenStatus::Recording;
-                }
-                drop(screen);
                 self.publish(Message::Image(ms, bytes.to_vec()));
                 return;
             }
+            2 | 10 => json!({"type":"gap","capture_ms":ms,"reason":"image"}),
             3 if x >= 0.0 && y >= 0.0 => json!({"type":"cursor","capture_ms":ms,"x":x,"y":y}),
             3 => json!({"type":"cursor","capture_ms":ms,"x":null,"y":null}),
+            4 => {
+                *self.screen.lock().unwrap() = ScreenStatus::Interrupted;
+                json!({"type":"gap","capture_ms":ms,"reason":"screen"})
+            }
             5..=7 => {
                 let reason = match kind {
                     5 => "stopped",
@@ -145,10 +145,15 @@ impl Publisher {
                 self.video_failed.store(true, Ordering::Relaxed);
                 json!({"type":"video_error","capture_ms":ms})
             }
-            _ => {
-                *self.screen.lock().unwrap() = ScreenStatus::Interrupted;
-                json!({"type":"gap","capture_ms":ms,"reason":"screen"})
+            11 => {
+                // The first complete screen sample resumes capture independently of JPEG delivery.
+                let mut screen = self.screen.lock().unwrap();
+                if matches!(*screen, ScreenStatus::Interrupted) {
+                    *screen = ScreenStatus::Recording;
+                }
+                return;
             }
+            _ => return,
         };
         self.publish(Message::Event(event));
     }
@@ -565,6 +570,33 @@ mod tests {
     }
 
     #[test]
+    fn image_failure_does_not_interrupt_capture_or_prevent_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let feed = MeetingFeed::start(temp.path(), host_time_ns(), None).unwrap();
+        for (kind, status) in [
+            (1, "recording"),
+            (8, "recording"),
+            (10, "recording"),
+            (4, "interrupted"),
+            (10, "interrupted"),
+            (11, "recording"),
+            (10, "recording"),
+        ] {
+            feed.publisher
+                .screen_event(kind, host_time_ns(), 0., 0., &[]);
+            assert_eq!(json!(feed.status().screen), status, "event {kind}");
+        }
+        feed.finish(false);
+        let lines = events(&feed.folder);
+        let gaps: Vec<_> = lines
+            .iter()
+            .filter(|line| line["type"] == "gap")
+            .map(|line| line["reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(gaps, ["image", "screen", "image", "image"]);
+    }
+
+    #[test]
     fn video_failure_only_warns_about_screenshots_while_capture_is_active() {
         let temp = tempfile::tempdir().unwrap();
         for (end, status) in [(5, "off"), (6, "failed"), (7, "disconnected")] {
@@ -582,10 +614,14 @@ mod tests {
             send(4, &[]);
             assert_eq!(screen(), "interrupted");
             send(2, &[42]);
+            assert_eq!(screen(), "interrupted");
+            send(11, &[]);
+            send(10, &[]);
             assert_eq!(screen(), "video_failed");
             send(end, &[]);
             assert_eq!(screen(), status);
             send(9, &[]);
+            send(11, &[]);
             assert_eq!(screen(), status);
         }
     }

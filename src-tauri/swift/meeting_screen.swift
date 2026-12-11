@@ -234,6 +234,7 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
     // Keep these values in sync with meeting_feed.rs.
     enum Event: Int32 {
         case started = 1, jpeg, cursor, gap, stopped, failed, disconnected, videoStarted, videoFailed
+        case imageFailed, resumed
     }
 
     private let video: MeetingVideo
@@ -251,6 +252,7 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
     private var ended = false
     private var started = false
     private var interrupted = false
+    private var interruptionCount = 0
     private var encoding = false
     private var latest: (CVPixelBuffer, UInt64)?
     private let requested = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -330,6 +332,7 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
         guard status == .complete, let pixels = sample.imageBuffer,
               sample.presentationTimeStamp.isNumeric else {
             if !interrupted {
+                interruptionCount += 1
                 let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 video.gap(now)
                 send(.gap, now)
@@ -343,7 +346,11 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
         let time = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000,
                                       method: .default).value
         guard time > 0 else { return }
-        if !started { send(.started, UInt64(time)) }
+        if !started {
+            send(.started, UInt64(time))
+        } else if interrupted {
+            send(.resumed, UInt64(time))
+        }
         record(pixels, at: UInt64(time))
         started = true
         interrupted = false
@@ -405,6 +412,7 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
         guard tickCount % 3 == 1, !encoding, let (pixels, time) = latest else { return }
         latest = nil
         encoding = true
+        let interruptions = interruptionCount
         images.async {
             let image = CIImage(cvPixelBuffer: pixels)
             let scale = min(1, 1600 / max(image.extent.width, image.extent.height))
@@ -415,8 +423,9 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
             )
             self.output.async {
                 self.encoding = false
-                guard !self.ended, !self.interrupted else { return }
-                guard let data else { self.send(.gap, time); return }
+                // A gap can start and end while this older frame is encoding.
+                guard !self.ended, self.interruptionCount == interruptions else { return }
+                guard let data, !data.isEmpty else { self.send(.imageFailed, time); return }
                 data.withUnsafeBytes { bytes in
                     self.callback(self.context, Event.jpeg.rawValue, time, 0, 0,
                                   bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count))
