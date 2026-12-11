@@ -1,3 +1,4 @@
+use crate::audio_toolkit::audio::{MeetingMicrophone, MonoPacket};
 use crate::audio_toolkit::{
     import_audio_file, list_input_devices, vad::SmoothedVad, AudioRecorder, DictationAnalysis,
     DrainResult, SileroVad, SpeechObserver,
@@ -572,8 +573,20 @@ impl AudioRecordingManager {
         }
     }
 
-    fn start_recorder_command(&self, binding_id: &str) -> Result<(), String> {
-        if release_smoke_audio_file().is_some() {
+    fn start_recorder_command(
+        &self,
+        binding_id: &str,
+        meeting: Option<MeetingMicrophone>,
+    ) -> Result<(), String> {
+        if let Some(file) = release_smoke_audio_file() {
+            if let Some(tap) = meeting {
+                let audio = import_audio_file(&file).map_err(|err| err.to_string())?;
+                tap.lock().unwrap().push(MonoPacket {
+                    capture_ns: crate::meeting_feed::host_time_ns(),
+                    sample_rate: crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE,
+                    samples: audio.samples,
+                });
+            }
             return Ok(());
         }
 
@@ -581,11 +594,19 @@ impl AudioRecordingManager {
         let rec = recorder_guard
             .as_ref()
             .ok_or_else(|| "Recorder not available".to_string())?;
-        rec.start_with_analysis(self.analysis_for_binding(binding_id))
+        rec.start_with_analysis(self.analysis_for_binding(binding_id), meeting)
             .map_err(|err| format!("Failed to send recorder start command: {err}"))
     }
 
     pub fn try_start_recording(&self, binding_id: &str) -> bool {
+        self.try_start_with_meeting_tap(binding_id, None)
+    }
+
+    pub(crate) fn try_start_with_meeting_tap(
+        &self,
+        binding_id: &str,
+        meeting: Option<MeetingMicrophone>,
+    ) -> bool {
         let start_time = Instant::now();
         let _lifecycle = self.lifecycle.lock().unwrap();
 
@@ -619,13 +640,15 @@ impl AudioRecordingManager {
             }
 
             FIRST_AUDIO_LEVEL_LOGGED.store(false, Ordering::Relaxed);
-            let start_result = self.start_recorder_command(binding_id).or_else(|err| {
-                warn!("Recorder start failed; restarting microphone stream: {err}");
-                self.stop_microphone_stream_locked();
-                self.start_microphone_stream_locked()
-                    .map_err(|restart_err| restart_err.to_string())?;
-                self.start_recorder_command(binding_id)
-            });
+            let start_result = self
+                .start_recorder_command(binding_id, meeting.clone())
+                .or_else(|err| {
+                    warn!("Recorder start failed; restarting microphone stream: {err}");
+                    self.stop_microphone_stream_locked();
+                    self.start_microphone_stream_locked()
+                        .map_err(|restart_err| restart_err.to_string())?;
+                    self.start_recorder_command(binding_id, meeting)
+                });
 
             if let Err(err) = start_result {
                 error!("Recorder not available: {err}");
@@ -750,9 +773,11 @@ impl AudioRecordingManager {
 
         // Clear any audio captured for the previous owner so the borrowed
         // recording starts from a fresh sample boundary.
-        let Some(boundary) =
-            self.observation_boundary(from_binding_id, self.analysis_for_binding(to_binding_id))
-        else {
+        let Some(boundary) = self.observation_boundary(
+            from_binding_id,
+            true,
+            self.analysis_for_binding(to_binding_id),
+        ) else {
             self.invalidate_analysis_for_binding(to_binding_id);
             warn!(
                 "Unable to borrow recording from '{}' to '{}' because the sample boundary drain failed",
@@ -795,7 +820,7 @@ impl AudioRecordingManager {
         }
 
         let samples = self
-            .observation_boundary(borrowed_binding_id, None)
+            .observation_boundary(borrowed_binding_id, false, None)
             .map(|delta| delta.samples)
             .unwrap_or_default();
 
@@ -958,13 +983,14 @@ impl AudioRecordingManager {
     fn observation_boundary(
         &self,
         binding_id: &str,
+        borrowed: bool,
         analysis: Option<DictationAnalysis>,
     ) -> Option<DrainResult> {
         if !self.is_recording_binding(binding_id) {
             return None;
         }
         let recorder = self.recorder.try_lock().ok()?;
-        match recorder.as_ref()?.observation_boundary(analysis) {
+        match recorder.as_ref()?.observation_boundary(borrowed, analysis) {
             Ok(delta) => Some(delta),
             Err(error) => {
                 self.invalidate_analysis_for_binding(binding_id);

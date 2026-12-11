@@ -1,3 +1,5 @@
+mod meeting_speech;
+
 use crate::access::{
     bootstrap_install_state, get_install_access_snapshot, install_access_allows_premium_features,
     install_access_allows_transcription, premium_feature_access_message, refresh_entitlement_state,
@@ -6,7 +8,6 @@ use crate::app_context::{collect_text_context, AppContextSnapshot};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
-use crate::audio_toolkit::audio::mix_transcription_pcm_sources;
 use crate::byok_secrets;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::full_system_audio::{
@@ -17,7 +18,8 @@ use crate::managers::full_system_audio::{
 use crate::managers::history::HistoryManager;
 use crate::managers::model::is_cloud_model_id;
 use crate::managers::transcription::{
-    is_accidental_fn_tap, DictationRequestContext, DictationTranscription, TranscriptionManager,
+    is_accidental_fn_tap, DictationRequestContext, DictationTranscription,
+    MeetingTranscription, TranscriptionManager,
 };
 use crate::meeting_feed::{host_time_ns, MeetingFeed, MeetingFeedStatus, ScreenStatus};
 use crate::settings::{
@@ -36,9 +38,10 @@ use crate::utils::{
 use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
 use log::{debug, error, warn};
+use meeting_speech::SpeechTrack;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -55,15 +58,11 @@ use tokio::time::{sleep, timeout};
 const NO_INPUT_OVERLAY_MIN_DURATION: Duration = Duration::from_secs(4);
 const PROCESSING_OVERLAY_DELAY: Duration = Duration::from_millis(500);
 const RELEASE_SMOKE_TRANSCRIBING_HOLD_MS_DEFAULT: u64 = 1_500;
-const FULL_SYSTEM_LIVE_CHUNK_SECONDS: usize = 10;
-const FULL_SYSTEM_LIVE_CHUNK_SAMPLES: usize = 16_000 * FULL_SYSTEM_LIVE_CHUNK_SECONDS;
-const FULL_SYSTEM_LIVE_CHUNK_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const FULL_SYSTEM_LIVE_CHUNK_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const FULL_SYSTEM_LIVE_WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const FULL_SYSTEM_LIVE_FINAL_CHUNK_EXTRA_TIMEOUT: Duration = Duration::from_secs(10);
 const FULL_SYSTEM_LIVE_SUMMARY_TIMEOUT: Duration = Duration::from_secs(75);
-const FULL_SYSTEM_LIVE_SUMMARY_SECONDS: usize = 60;
-const FULL_SYSTEM_LIVE_SUMMARY_CHUNK_INTERVAL: u64 =
-    (FULL_SYSTEM_LIVE_SUMMARY_SECONDS / FULL_SYSTEM_LIVE_CHUNK_SECONDS) as u64;
+const FULL_SYSTEM_LIVE_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 const FULL_SYSTEM_SUMMARY_MODEL_FALLBACK: &str = "gpt-4o-mini";
 const FULL_SYSTEM_SUMMARY_SYSTEM_PROMPT: &str = "You are the live meeting summarizer inside Uttr, a macOS transcription app. Update meeting notes from transcript text only. Return valid JSON only with current_gist and expanded key_points.";
 const FINAL_TRANSCRIPTION_TIMEOUT_NOTICE: &str =
@@ -80,18 +79,14 @@ fn format_transcription_completion_log(elapsed: Duration, character_count: usize
 
 #[derive(Debug, Clone, Default)]
 struct FullSystemLiveChunk {
-    mixed_samples: Vec<f32>,
     source_samples: Vec<FullSystemTranscriptionSourceSamples>,
-}
-
-impl FullSystemLiveChunk {
-    fn is_empty(&self) -> bool {
-        self.mixed_samples.is_empty() && self.source_samples.is_empty()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LabeledTranscriptSegment {
+    start_ns: u64,
+    end_ns: u64,
+    approximate: bool,
     source: FullSystemTranscriptionSource,
     text: String,
 }
@@ -105,18 +100,17 @@ struct FullSystemLiveInFlightChunk {
     transcription_task: FullSystemLiveTranscriptionTask,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct FullSystemLiveAudioState {
-    pending_samples: Vec<f32>,
-    pending_microphone_samples: Vec<f32>,
-    pending_system_audio_samples: Vec<f32>,
-    in_flight_chunk: Option<FullSystemLiveInFlightChunk>,
+    microphone: SpeechTrack,
+    system: SpeechTrack,
+    ready: VecDeque<FullSystemLiveChunk>,
+    in_flight: Vec<FullSystemLiveInFlightChunk>,
+    request_count: u64,
 }
 
-#[derive(Debug)]
 struct FullSystemLiveFinalizationChunk {
     chunk: FullSystemLiveChunk,
-    record_samples: bool,
     transcription_task: Option<FullSystemLiveTranscriptionTask>,
 }
 
@@ -163,8 +157,8 @@ struct SessionWindowStatePayload {
     history_entry_id: Option<i64>,
 }
 
-#[derive(Debug)]
 struct FullSystemLiveRuntime {
+    origin_ns: u64,
     feed: Option<MeetingFeed>,
     screen_requested: bool,
     stop_requested: AtomicBool,
@@ -184,6 +178,7 @@ struct FullSystemLiveRuntime {
 impl FullSystemLiveRuntime {
     fn new() -> Self {
         Self {
+            origin_ns: 0,
             feed: None,
             screen_requested: false,
             stop_requested: AtomicBool::new(false),
@@ -1210,7 +1205,7 @@ fn full_system_live_chunk_transcription_timeout(chunk: &FullSystemLiveChunk) -> 
             budget.saturating_add(transcription_timeout_for_samples(source.samples.len()))
         });
     let transcription_budget = if source_budget.is_zero() {
-        transcription_timeout_for_samples(chunk.mixed_samples.len())
+        transcription_timeout_for_samples(0)
     } else {
         source_budget
     };
@@ -1724,21 +1719,6 @@ fn meeting_microphone_binding_for_quick_dictation(
         .map(|snapshot| snapshot.binding_id)
 }
 
-fn borrow_meeting_microphone_for_quick_dictation(
-    app: &AppHandle,
-    rm: &AudioRecordingManager,
-    meeting_binding_id: &str,
-    quick_binding_id: &str,
-) -> bool {
-    if let Some(full_system_audio) = app.try_state::<Arc<FullSystemAudioSessionManager>>() {
-        if let Some(delta) = full_system_audio.drain_session_delta_sources(meeting_binding_id) {
-            append_full_system_live_session_delta(meeting_binding_id, delta);
-        }
-    }
-
-    rm.borrow_recording_binding_with_boundary(meeting_binding_id, quick_binding_id)
-}
-
 pub fn promote_active_transcription_to_edit_mode(
     app: &AppHandle,
     from_binding_id: &str,
@@ -1949,7 +1929,7 @@ fn append_labeled_live_text(
 fn append_live_transcription_segments(
     runtime: &FullSystemLiveRuntime,
     transcription_segments: &[LabeledTranscriptSegment],
-) -> String {
+) {
     let mut transcript = runtime.transcript_text.lock().unwrap();
     let mut last_source = runtime.last_transcript_source.lock().unwrap();
     for segment in transcription_segments {
@@ -1960,52 +1940,31 @@ fn append_live_transcription_segments(
             &segment.text,
         );
     }
-    transcript.clone()
 }
 
 fn commit_full_system_live_transcription_segments(
     runtime: &FullSystemLiveRuntime,
     transcription_segments: &[LabeledTranscriptSegment],
-    tracked_in_flight: bool,
-) -> Option<(String, u64)> {
+) -> Option<u64> {
     if transcription_segments.is_empty() {
-        if tracked_in_flight {
-            clear_full_system_live_in_flight_chunk(runtime);
-        }
         return None;
     }
-
-    let transcript_so_far = append_live_transcription_segments(runtime, transcription_segments);
-    if tracked_in_flight {
-        // Clearing the recovery marker is the commit point. Keep it synchronous
-        // and before any summary await so Stop can distinguish committed audio
-        // from a chunk whose retained transcription task still needs settling.
-        clear_full_system_live_in_flight_chunk(runtime);
-    }
-    let completed_chunk = runtime.chunk_count.fetch_add(1, Ordering::Relaxed) + 1;
-    Some((transcript_so_far, completed_chunk))
-}
-
-fn record_full_system_live_chunk_samples(
-    runtime: &FullSystemLiveRuntime,
-    chunk: &FullSystemLiveChunk,
-) {
-    runtime
-        .recorded_samples
-        .lock()
-        .unwrap()
-        .extend_from_slice(&chunk.mixed_samples);
-}
-
-fn record_full_system_live_finalization_audio(
-    runtime: &FullSystemLiveRuntime,
-    finalization_chunks: &[FullSystemLiveFinalizationChunk],
-) {
-    for finalization in finalization_chunks {
-        if finalization.record_samples {
-            record_full_system_live_chunk_samples(runtime, &finalization.chunk);
+    append_live_transcription_segments(runtime, transcription_segments);
+    let completed = runtime.chunk_count.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(feed) = &runtime.feed {
+        for (index, segment) in transcription_segments.iter().enumerate() {
+            feed.transcript(
+                &format!("s{completed}-{index}"),
+                segment.source,
+                segment.start_ns.saturating_sub(feed.origin_ns()) / 1_000_000,
+                segment.end_ns.saturating_sub(feed.origin_ns()) / 1_000_000,
+                segment.approximate,
+                true,
+                &segment.text,
+            );
         }
     }
+    Some(completed)
 }
 
 fn snapshot_full_system_live_runtime(
@@ -2062,50 +2021,27 @@ async fn persist_full_system_live_final(
         .await
 }
 
-fn drain_front_up_to(samples: &mut Vec<f32>, max_len: usize) -> Vec<f32> {
-    let len = samples.len().min(max_len);
-    if len == 0 {
-        Vec::new()
-    } else {
-        samples.drain(..len).collect()
-    }
-}
-
-fn source_samples_from_buffers(
-    microphone_samples: Vec<f32>,
-    system_audio_samples: Vec<f32>,
-) -> Vec<FullSystemTranscriptionSourceSamples> {
-    let mut source_samples = Vec::new();
-    if !microphone_samples.is_empty() {
-        source_samples.push(FullSystemTranscriptionSourceSamples {
-            source: FullSystemTranscriptionSource::Microphone,
-            samples: microphone_samples,
-        });
-    }
-    if !system_audio_samples.is_empty() {
-        source_samples.push(FullSystemTranscriptionSourceSamples {
-            source: FullSystemTranscriptionSource::SystemAudio,
-            samples: system_audio_samples,
-        });
-    }
-    source_samples
-}
-
 fn append_full_system_live_audio_delta(
-    state: &mut FullSystemLiveAudioState,
+    runtime: &FullSystemLiveRuntime,
     delta: FullSystemSessionTranscriptionSamples,
 ) {
-    if let Some(mixed) = delta.mixed.filter(|samples| !samples.is_empty()) {
-        state.pending_samples.extend_from_slice(&mixed);
-    }
-    for source_samples in delta.sources {
-        match source_samples.source {
-            FullSystemTranscriptionSource::Microphone => state
-                .pending_microphone_samples
-                .extend_from_slice(&source_samples.samples),
-            FullSystemTranscriptionSource::SystemAudio => state
-                .pending_system_audio_samples
-                .extend_from_slice(&source_samples.samples),
+    let mut state = runtime.audio_state.lock().unwrap();
+    let FullSystemLiveAudioState {
+        microphone,
+        system,
+        ready,
+        ..
+    } = &mut *state;
+    for block in delta.sources {
+        // Commit the continuous WAV before any speech checks or provider work.
+        meeting_speech::mix(
+            &mut runtime.recorded_samples.lock().unwrap(),
+            runtime.origin_ns,
+            &block,
+        );
+        match block.source {
+            FullSystemTranscriptionSource::Microphone => microphone.push(block, ready),
+            FullSystemTranscriptionSource::SystemAudio => system.push(block, ready),
         }
     }
 }
@@ -2118,87 +2054,56 @@ where
     F: FnOnce(FullSystemLiveChunk, u64) -> FullSystemLiveTranscriptionTask,
 {
     let mut state = runtime.audio_state.lock().unwrap();
-    if state.pending_samples.len() < FULL_SYSTEM_LIVE_CHUNK_SAMPLES {
-        return None;
-    }
-
-    let chunk = FullSystemLiveChunk {
-        mixed_samples: drain_front_up_to(
-            &mut state.pending_samples,
-            FULL_SYSTEM_LIVE_CHUNK_SAMPLES,
-        ),
-        source_samples: source_samples_from_buffers(
-            drain_front_up_to(
-                &mut state.pending_microphone_samples,
-                FULL_SYSTEM_LIVE_CHUNK_SAMPLES,
-            ),
-            drain_front_up_to(
-                &mut state.pending_system_audio_samples,
-                FULL_SYSTEM_LIVE_CHUNK_SAMPLES,
-            ),
-        ),
-    };
-    let chunk_index = runtime.chunk_count.load(Ordering::Relaxed) + 1;
+    // At most one active request per source. A slow provider on one track
+    // cannot delay the other, or cause out-of-order text within a track.
+    let index = state.ready.iter().position(|next| {
+        !state
+            .in_flight
+            .iter()
+            .any(|active| active.chunk.source_samples[0].source == next.source_samples[0].source)
+    })?;
+    let chunk = state.ready.remove(index)?;
+    state.request_count += 1;
     let in_flight = FullSystemLiveInFlightChunk {
-        transcription_task: start_transcription(chunk.clone(), chunk_index),
+        transcription_task: start_transcription(chunk.clone(), state.request_count),
         chunk,
     };
-    state.in_flight_chunk = Some(in_flight.clone());
+    state.in_flight.push(in_flight.clone());
     Some(in_flight)
-}
-
-fn clear_full_system_live_in_flight_chunk(runtime: &FullSystemLiveRuntime) {
-    runtime.audio_state.lock().unwrap().in_flight_chunk = None;
 }
 
 fn take_full_system_live_finalization_chunks(
     runtime: &FullSystemLiveRuntime,
     tail_samples: Option<FullSystemSessionTranscriptionSamples>,
 ) -> Vec<FullSystemLiveFinalizationChunk> {
-    let (in_flight_chunk, mut pending_samples, mut pending_microphone, mut pending_system) = {
-        let mut state = runtime.audio_state.lock().unwrap();
-        (
-            state.in_flight_chunk.take(),
-            std::mem::take(&mut state.pending_samples),
-            std::mem::take(&mut state.pending_microphone_samples),
-            std::mem::take(&mut state.pending_system_audio_samples),
+    if let Some(tail) = tail_samples {
+        append_full_system_live_audio_delta(runtime, tail);
+    }
+    let mut state = runtime.audio_state.lock().unwrap();
+    let FullSystemLiveAudioState {
+        microphone,
+        system,
+        ready,
+        in_flight,
+        ..
+    } = &mut *state;
+    microphone.flush(FullSystemTranscriptionSource::Microphone, ready);
+    system.flush(FullSystemTranscriptionSource::SystemAudio, ready);
+    in_flight
+        .drain(..)
+        .map(|active| FullSystemLiveFinalizationChunk {
+            chunk: active.chunk,
+            transcription_task: Some(active.transcription_task),
+        })
+        .chain(
+            ready
+                .drain(..)
+                .map(|chunk| FullSystemLiveFinalizationChunk {
+                    chunk,
+                    transcription_task: None,
+                }),
         )
-    };
-
-    if let Some(tail_samples) = tail_samples {
-        append_full_system_stop_tail_samples(
-            &mut pending_samples,
-            &mut pending_microphone,
-            &mut pending_system,
-            tail_samples,
-        );
-    }
-
-    let pending_source_samples = source_samples_from_buffers(pending_microphone, pending_system);
-    if !pending_source_samples.is_empty() {
-        pending_samples = mixed_samples_from_source_samples(&pending_source_samples);
-    }
-    let pending_chunk = FullSystemLiveChunk {
-        mixed_samples: pending_samples,
-        source_samples: pending_source_samples,
-    };
-
-    let mut chunks = Vec::with_capacity(2);
-    if let Some(in_flight) = in_flight_chunk.filter(|in_flight| !in_flight.chunk.is_empty()) {
-        chunks.push(FullSystemLiveFinalizationChunk {
-            chunk: in_flight.chunk,
-            record_samples: false,
-            transcription_task: Some(in_flight.transcription_task),
-        });
-    }
-    if !pending_chunk.is_empty() {
-        chunks.push(FullSystemLiveFinalizationChunk {
-            chunk: pending_chunk,
-            record_samples: true,
-            transcription_task: None,
-        });
-    }
-    chunks
+        .collect()
 }
 
 fn emit_live_session_summary_state(
@@ -2271,10 +2176,6 @@ fn emit_live_session_transcribed_state(
             history_entry_id: None,
         },
     );
-}
-
-fn should_update_live_summary(completed_chunk: u64, is_final_chunk: bool) -> bool {
-    is_final_chunk || completed_chunk % FULL_SYSTEM_LIVE_SUMMARY_CHUNK_INTERVAL == 0
 }
 
 fn openai_summary_provider(settings: &AppSettings) -> Option<PostProcessProvider> {
@@ -3228,28 +3129,15 @@ fn mark_full_system_live_transcription_failure(runtime: &FullSystemLiveRuntime, 
     );
 }
 
-async fn transcribe_and_summarize_live_chunk(
+async fn settle_live_transcription(
     app: &AppHandle,
-    runtime: &Arc<FullSystemLiveRuntime>,
+    runtime: &FullSystemLiveRuntime,
     tm: &Arc<TranscriptionManager>,
     chunk: FullSystemLiveChunk,
     is_final_chunk: bool,
-    record_samples: bool,
-    tracked_in_flight: bool,
     transcription_task: Option<FullSystemLiveTranscriptionTask>,
     transcription_timeout: Option<Duration>,
 ) -> bool {
-    if chunk.is_empty() {
-        if tracked_in_flight {
-            clear_full_system_live_in_flight_chunk(runtime);
-        }
-        return true;
-    }
-
-    if record_samples {
-        record_full_system_live_chunk_samples(runtime, &chunk);
-    }
-
     let chunk_index = runtime.chunk_count.load(Ordering::Relaxed) + 1;
     if is_final_chunk {
         emit_session_window_state(
@@ -3314,9 +3202,6 @@ async fn transcribe_and_summarize_live_chunk(
         Ok(segments) => segments,
         Err(error) => {
             mark_full_system_live_transcription_failure(runtime, timed_out);
-            if tracked_in_flight {
-                clear_full_system_live_in_flight_chunk(runtime);
-            }
             warn!(
                 "Live full-system chunk {} transcription failed: {}",
                 chunk_index, error
@@ -3351,102 +3236,75 @@ async fn transcribe_and_summarize_live_chunk(
         }
     };
 
-    let committed = commit_full_system_live_transcription_segments(
-        runtime,
-        &transcription_segments,
-        tracked_in_flight,
-    );
-
-    if transcription_segments.is_empty() {
-        if is_final_chunk {
-            let transcript_so_far = runtime.transcript_text.lock().unwrap().clone();
-            if !transcript_so_far.trim().is_empty()
-                && !runtime.summary_disabled.load(Ordering::Relaxed)
-            {
-                emit_session_window_state(
-                    app,
-                    SessionWindowStatePayload {
-                        stage: "processing".to_string(),
-                        title: "Preparing summary".to_string(),
-                        subtitle: "Updating the final summary.".to_string(),
-                        progress_label: "Summarizing final chunk".to_string(),
-                        progress_value: 0.88,
-                        summary_text: runtime.summary_text.lock().unwrap().clone(),
-                        raw_transcript_text: None,
-                        history_entry_id: None,
-                    },
-                );
-
-                let previous_summary = runtime.summary_text.lock().unwrap().clone();
-                let completed_chunk = runtime.chunk_count.load(Ordering::Relaxed).max(1);
-                match summarize_live_session_with_timeout(
-                    app,
-                    &transcript_so_far,
-                    previous_summary,
-                    completed_chunk,
-                )
-                .await
-                {
-                    Ok(result) => {
-                        let summary = result.summary;
-                        *runtime.summary_text.lock().unwrap() = Some(summary.clone());
-                        *runtime.summary_provider.lock().unwrap() = Some(result.provider_label);
-                        *runtime.summary_error.lock().unwrap() = None;
-                        emit_session_window_state(
-                            app,
-                            SessionWindowStatePayload {
-                                stage: "processing".to_string(),
-                                title: "Preparing summary".to_string(),
-                                subtitle: "Saving the session.".to_string(),
-                                progress_label: "Saving".to_string(),
-                                progress_value: 0.92,
-                                summary_text: Some(summary),
-                                raw_transcript_text: None,
-                                history_entry_id: None,
-                            },
-                        );
-                    }
-                    Err(error) => {
-                        let message = friendly_live_summary_error(&error);
-                        if should_pause_live_summaries(&error) {
-                            runtime.summary_disabled.store(true, Ordering::Relaxed);
-                        }
-                        *runtime.summary_error.lock().unwrap() = Some(message);
-                        emit_session_window_state(
-                            app,
-                            SessionWindowStatePayload {
-                                stage: "processing".to_string(),
-                                title: "Preparing summary".to_string(),
-                                subtitle: "Saving the session without a final summary update."
-                                    .to_string(),
-                                progress_label: "Saving".to_string(),
-                                progress_value: 0.92,
-                                summary_text: runtime.summary_text.lock().unwrap().clone(),
-                                raw_transcript_text: None,
-                                history_entry_id: None,
-                            },
-                        );
-                    }
-                }
-            }
+    if let Some(completed_chunk) =
+        commit_full_system_live_transcription_segments(runtime, &transcription_segments)
+    {
+        if !runtime.stop_requested.load(Ordering::Relaxed) {
+            emit_live_session_transcribed_state(
+                app,
+                completed_chunk,
+                runtime.summary_text.lock().unwrap().clone(),
+                runtime.summary_error.lock().unwrap().clone(),
+            );
         }
-        return true;
+    }
+    true
+}
+
+async fn update_meeting_summary(
+    app: &AppHandle,
+    runtime: &FullSystemLiveRuntime,
+    is_final_chunk: bool,
+) {
+    let transcript_so_far = runtime.transcript_text.lock().unwrap().clone();
+    if transcript_so_far.trim().is_empty() || runtime.summary_disabled.load(Ordering::Relaxed) {
+        return;
+    }
+    let completed_chunk = runtime.chunk_count.load(Ordering::Relaxed);
+    if is_final_chunk {
+        emit_session_window_state(
+            app,
+            SessionWindowStatePayload {
+                stage: "processing".to_string(),
+                title: "Preparing summary".to_string(),
+                subtitle: "Updating the final summary.".to_string(),
+                progress_label: "Summarizing final chunk".to_string(),
+                progress_value: 0.88,
+                summary_text: runtime.summary_text.lock().unwrap().clone(),
+                raw_transcript_text: None,
+                history_entry_id: None,
+            },
+        );
+    } else if !runtime.stop_requested.load(Ordering::Relaxed) {
+        emit_session_window_state(
+            app,
+            SessionWindowStatePayload {
+                stage: "active".to_string(),
+                title: "Live session".to_string(),
+                subtitle: "Capturing system audio and microphone audio.".to_string(),
+                progress_label: format!("Summarizing chunk {}", completed_chunk),
+                progress_value: 0.0,
+                summary_text: runtime.summary_text.lock().unwrap().clone(),
+                raw_transcript_text: None,
+                history_entry_id: None,
+            },
+        );
     }
 
-    if let Some((transcript_so_far, completed_chunk)) = committed {
-        if !should_update_live_summary(completed_chunk, is_final_chunk) {
-            if !runtime.stop_requested.load(Ordering::Relaxed) {
-                emit_live_session_transcribed_state(
-                    app,
-                    completed_chunk,
-                    runtime.summary_text.lock().unwrap().clone(),
-                    runtime.summary_error.lock().unwrap().clone(),
-                );
-            }
-            return true;
-        }
-
-        if runtime.summary_disabled.load(Ordering::Relaxed) {
+    let previous_summary = runtime.summary_text.lock().unwrap().clone();
+    match summarize_live_session_with_timeout(
+        app,
+        &transcript_so_far,
+        previous_summary,
+        completed_chunk,
+    )
+    .await
+    {
+        Ok(result) => {
+            let summary = result.summary;
+            *runtime.summary_text.lock().unwrap() = Some(summary.clone());
+            *runtime.summary_provider.lock().unwrap() = Some(result.provider_label);
+            *runtime.summary_error.lock().unwrap() = None;
             if is_final_chunk {
                 emit_session_window_state(
                     app,
@@ -3454,8 +3312,32 @@ async fn transcribe_and_summarize_live_chunk(
                         stage: "processing".to_string(),
                         title: "Preparing summary".to_string(),
                         subtitle: "Saving the session.".to_string(),
-                        progress_label: "Processing".to_string(),
-                        progress_value: 0.88,
+                        progress_label: "Saving".to_string(),
+                        progress_value: 0.92,
+                        summary_text: Some(summary),
+                        raw_transcript_text: None,
+                        history_entry_id: None,
+                    },
+                );
+            } else if !runtime.stop_requested.load(Ordering::Relaxed) {
+                emit_live_session_summary_state(app, completed_chunk, Some(summary), None);
+            }
+        }
+        Err(error) => {
+            let message = friendly_live_summary_error(&error);
+            if should_pause_live_summaries(&error) {
+                runtime.summary_disabled.store(true, Ordering::Relaxed);
+            }
+            *runtime.summary_error.lock().unwrap() = Some(message.clone());
+            if is_final_chunk {
+                emit_session_window_state(
+                    app,
+                    SessionWindowStatePayload {
+                        stage: "processing".to_string(),
+                        title: "Preparing summary".to_string(),
+                        subtitle: "Saving the session without a final summary update.".to_string(),
+                        progress_label: "Saving".to_string(),
+                        progress_value: 0.92,
                         summary_text: runtime.summary_text.lock().unwrap().clone(),
                         raw_transcript_text: None,
                         history_entry_id: None,
@@ -3466,107 +3348,11 @@ async fn transcribe_and_summarize_live_chunk(
                     app,
                     completed_chunk,
                     runtime.summary_text.lock().unwrap().clone(),
-                    runtime.summary_error.lock().unwrap().clone(),
+                    Some(message),
                 );
-            }
-            return true;
-        }
-
-        if is_final_chunk {
-            emit_session_window_state(
-                app,
-                SessionWindowStatePayload {
-                    stage: "processing".to_string(),
-                    title: "Preparing summary".to_string(),
-                    subtitle: "Updating the final summary.".to_string(),
-                    progress_label: "Summarizing final chunk".to_string(),
-                    progress_value: 0.88,
-                    summary_text: runtime.summary_text.lock().unwrap().clone(),
-                    raw_transcript_text: None,
-                    history_entry_id: None,
-                },
-            );
-        } else if !runtime.stop_requested.load(Ordering::Relaxed) {
-            emit_session_window_state(
-                app,
-                SessionWindowStatePayload {
-                    stage: "active".to_string(),
-                    title: "Live session".to_string(),
-                    subtitle: "Capturing system audio and microphone audio.".to_string(),
-                    progress_label: format!("Summarizing chunk {}", completed_chunk),
-                    progress_value: 0.0,
-                    summary_text: runtime.summary_text.lock().unwrap().clone(),
-                    raw_transcript_text: None,
-                    history_entry_id: None,
-                },
-            );
-        }
-
-        let previous_summary = runtime.summary_text.lock().unwrap().clone();
-        match summarize_live_session_with_timeout(
-            app,
-            &transcript_so_far,
-            previous_summary,
-            completed_chunk,
-        )
-        .await
-        {
-            Ok(result) => {
-                let summary = result.summary;
-                *runtime.summary_text.lock().unwrap() = Some(summary.clone());
-                *runtime.summary_provider.lock().unwrap() = Some(result.provider_label);
-                *runtime.summary_error.lock().unwrap() = None;
-                if is_final_chunk {
-                    emit_session_window_state(
-                        app,
-                        SessionWindowStatePayload {
-                            stage: "processing".to_string(),
-                            title: "Preparing summary".to_string(),
-                            subtitle: "Saving the session.".to_string(),
-                            progress_label: "Saving".to_string(),
-                            progress_value: 0.92,
-                            summary_text: Some(summary),
-                            raw_transcript_text: None,
-                            history_entry_id: None,
-                        },
-                    );
-                } else if !runtime.stop_requested.load(Ordering::Relaxed) {
-                    emit_live_session_summary_state(app, completed_chunk, Some(summary), None);
-                }
-            }
-            Err(error) => {
-                let message = friendly_live_summary_error(&error);
-                if should_pause_live_summaries(&error) {
-                    runtime.summary_disabled.store(true, Ordering::Relaxed);
-                }
-                *runtime.summary_error.lock().unwrap() = Some(message.clone());
-                if is_final_chunk {
-                    emit_session_window_state(
-                        app,
-                        SessionWindowStatePayload {
-                            stage: "processing".to_string(),
-                            title: "Preparing summary".to_string(),
-                            subtitle: "Saving the session without a final summary update."
-                                .to_string(),
-                            progress_label: "Saving".to_string(),
-                            progress_value: 0.92,
-                            summary_text: runtime.summary_text.lock().unwrap().clone(),
-                            raw_transcript_text: None,
-                            history_entry_id: None,
-                        },
-                    );
-                } else if !runtime.stop_requested.load(Ordering::Relaxed) {
-                    emit_live_session_summary_state(
-                        app,
-                        completed_chunk,
-                        runtime.summary_text.lock().unwrap().clone(),
-                        Some(message),
-                    );
-                }
             }
         }
     }
-    true
 }
 
 async fn transcribe_full_system_live_chunk_sources(
@@ -3575,7 +3361,7 @@ async fn transcribe_full_system_live_chunk_sources(
     chunk_index: u64,
 ) -> Result<Vec<LabeledTranscriptSegment>, anyhow::Error> {
     transcribe_full_system_live_chunk_sources_with(chunk, chunk_index, |samples, source, _| {
-        tm.transcribe_with_source(samples, source)
+        tm.transcribe_meeting_phrase(samples, source)
     })
     .await
 }
@@ -3587,28 +3373,11 @@ async fn transcribe_full_system_live_chunk_sources_with<F, Fut>(
 ) -> Result<Vec<LabeledTranscriptSegment>, anyhow::Error>
 where
     F: FnMut(Vec<f32>, Option<&'static str>, Duration) -> Fut,
-    Fut: Future<Output = Result<String, anyhow::Error>>,
+    Fut: Future<Output = Result<Vec<MeetingTranscription>, anyhow::Error>>,
 {
     let mut segments = Vec::new();
     let mut successful_source_transcriptions = 0usize;
     let mut source_errors = Vec::new();
-
-    if chunk.source_samples.is_empty() {
-        let sample_count = chunk.mixed_samples.len();
-        let transcription = transcribe(
-            chunk.mixed_samples,
-            Some("full_system_audio"),
-            transcription_timeout_for_samples(sample_count),
-        )
-        .await?;
-        if !transcription.trim().is_empty() {
-            return Ok(vec![LabeledTranscriptSegment {
-                source: FullSystemTranscriptionSource::SystemAudio,
-                text: transcription,
-            }]);
-        }
-        return Ok(Vec::new());
-    }
 
     for source_samples in chunk.source_samples {
         if source_samples.samples.is_empty()
@@ -3643,7 +3412,7 @@ where
         )
         .await;
         match transcription_result {
-            Ok(text) => {
+            Ok(results) => {
                 successful_source_transcriptions += 1;
                 log::info!(
                     "[latency] full-system source transcription complete chunk={} source={} sample_count={} elapsed_ms={}",
@@ -3653,10 +3422,23 @@ where
                     started.elapsed().as_millis()
                 );
 
-                if !text.trim().is_empty() {
+                for result in results.into_iter().filter(|r| !r.text.trim().is_empty()) {
+                    let capture = source_samples.capture_ns;
+                    let (start_ns, end_ns) = match result.offsets {
+                        Some((start, end)) => {
+                            (capture + start * 1_000_000, capture + end * 1_000_000)
+                        }
+                        None => (
+                            capture,
+                            capture + sample_count as u64 * meeting_speech::SAMPLE_NS,
+                        ),
+                    };
                     segments.push(LabeledTranscriptSegment {
                         source: source_samples.source,
-                        text,
+                        text: result.text,
+                        start_ns,
+                        end_ns,
+                        approximate: result.offsets.is_none(),
                     });
                 }
             }
@@ -3782,14 +3564,21 @@ fn start_full_system_live_session(
         return false;
     }
 
-    let feed = app.path().app_data_dir().ok().and_then(|dir| {
-        MeetingFeed::start(&dir.join("recordings"), origin_ns, display_id).ok()
-    });
+    let feed =
+        app.path().app_data_dir().ok().and_then(|dir| {
+            MeetingFeed::start(&dir.join("recordings"), origin_ns, display_id).ok()
+        });
     if feed.is_none() {
         warn!("Could not start meeting feed. Continuing with audio.");
     }
     let runtime = Arc::new(FullSystemLiveRuntime {
         feed,
+        origin_ns,
+        audio_state: Mutex::new(FullSystemLiveAudioState {
+            microphone: SpeechTrack::new(app),
+            system: SpeechTrack::new(app),
+            ..Default::default()
+        }),
         screen_requested: display_id.is_some(),
         ..FullSystemLiveRuntime::new()
     });
@@ -3800,38 +3589,84 @@ fn start_full_system_live_session(
     let full_system_audio = Arc::clone(&app.state::<Arc<FullSystemAudioSessionManager>>());
 
     let worker_handle = tauri::async_runtime::spawn(async move {
+        let mut summary: Option<JoinHandle<()>> = None;
+        let mut last_summary = Instant::now();
+        let mut summarized = 0;
         while !worker_runtime.stop_requested.load(Ordering::Relaxed) {
             if let Some(delta) = full_system_audio.drain_session_delta_sources(&worker_binding) {
-                append_full_system_live_audio_delta(
-                    &mut worker_runtime.audio_state.lock().unwrap(),
-                    delta,
-                );
+                append_full_system_live_audio_delta(&worker_runtime, delta);
             }
-
-            while !worker_runtime.stop_requested.load(Ordering::Relaxed) {
-                let tm_for_chunk = Arc::clone(&tm);
-                let Some(in_flight) =
-                    take_next_full_system_live_chunk(&worker_runtime, move |chunk, chunk_index| {
-                        spawn_full_system_live_transcription_task(tm_for_chunk, chunk, chunk_index)
+            let finished: Vec<_> = {
+                let mut audio = worker_runtime.audio_state.lock().unwrap();
+                let FullSystemLiveAudioState {
+                    microphone,
+                    system,
+                    ready,
+                    in_flight,
+                    ..
+                } = &mut *audio;
+                let now = host_time_ns();
+                microphone.expire(FullSystemTranscriptionSource::Microphone, now, ready);
+                system.expire(FullSystemTranscriptionSource::SystemAudio, now, ready);
+                in_flight
+                    .iter()
+                    .filter(|active| {
+                        active
+                            .transcription_task
+                            .try_lock()
+                            .is_ok_and(|task| task.inner().is_finished())
                     })
-                else {
-                    break;
-                };
-                transcribe_and_summarize_live_chunk(
+                    .cloned()
+                    .collect()
+            };
+            for active in finished {
+                let task = active.transcription_task;
+                settle_live_transcription(
                     &worker_app,
                     &worker_runtime,
                     &tm,
-                    in_flight.chunk,
+                    active.chunk,
                     false,
-                    true,
-                    true,
-                    Some(in_flight.transcription_task),
+                    Some(task.clone()),
                     None,
                 )
                 .await;
+                // No await between the commit above and removal: Stop can
+                // recover the original task exactly once if the worker exits.
+                worker_runtime
+                    .audio_state
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .retain(|current| !Arc::ptr_eq(&current.transcription_task, &task));
             }
+            while !worker_runtime.stop_requested.load(Ordering::Relaxed)
+                && take_next_full_system_live_chunk(&worker_runtime, |chunk, index| {
+                    spawn_full_system_live_transcription_task(tm.clone(), chunk, index)
+                })
+                .is_some()
+            {}
 
+            let completed = worker_runtime.chunk_count.load(Ordering::Relaxed);
+            if completed > summarized
+                && last_summary.elapsed() >= FULL_SYSTEM_LIVE_SUMMARY_INTERVAL
+                && summary
+                    .as_ref()
+                    .is_none_or(|handle| handle.inner().is_finished())
+            {
+                last_summary = Instant::now();
+                summarized = completed;
+                let app = worker_app.clone();
+                let runtime = worker_runtime.clone();
+                summary = Some(tauri::async_runtime::spawn(async move {
+                    update_meeting_summary(&app, &runtime, false).await;
+                }));
+            }
             sleep(FULL_SYSTEM_LIVE_CHUNK_POLL_INTERVAL).await;
+        }
+        if let Some(summary) = summary {
+            summary.abort();
+            let _ = summary.await;
         }
     });
 
@@ -3866,21 +3701,6 @@ fn signal_full_system_live_session_stop(binding_id: &str) {
             }
         }
     }
-}
-
-fn append_full_system_live_session_delta(
-    binding_id: &str,
-    delta: FullSystemSessionTranscriptionSamples,
-) {
-    let guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
-    let Some(session) = guard.as_ref() else {
-        return;
-    };
-    if session.binding_id != binding_id {
-        return;
-    }
-
-    append_full_system_live_audio_delta(&mut session.runtime.audio_state.lock().unwrap(), delta);
 }
 
 async fn await_full_system_live_worker_stop(
@@ -3928,32 +3748,51 @@ async fn finish_full_system_live_session(
     await_full_system_live_worker_stop(session.worker_handle, FULL_SYSTEM_LIVE_WORKER_STOP_TIMEOUT)
         .await;
 
-    let finalization_chunks =
-        take_full_system_live_finalization_chunks(&session.runtime, tail_samples);
-    record_full_system_live_finalization_audio(&session.runtime, &finalization_chunks);
-    let finalization_chunk_count = finalization_chunks.len();
-    for (index, finalization) in finalization_chunks.into_iter().enumerate() {
-        let is_final_chunk = index + 1 == finalization_chunk_count;
-        let final_chunk_timeout = full_system_live_final_chunk_timeout(&finalization.chunk);
-        let completed = transcribe_and_summarize_live_chunk(
-            app,
-            &session.runtime,
-            &tm,
-            finalization.chunk,
-            is_final_chunk,
-            false,
-            false,
-            finalization.transcription_task,
-            Some(final_chunk_timeout),
-        )
-        .await;
-        if !completed {
-            break;
+    let (microphone, system): (Vec<_>, Vec<_>) =
+        take_full_system_live_finalization_chunks(&session.runtime, tail_samples)
+            .into_iter()
+            .partition(|item| {
+                item.chunk.source_samples[0].source == FullSystemTranscriptionSource::Microphone
+            });
+    // Each source settles its original in-flight request before its own tail.
+    // A stalled provider must not hide the other track's already finished turn.
+    let settle_track = |chunks: Vec<FullSystemLiveFinalizationChunk>| async {
+        for item in chunks {
+            let timeout = full_system_live_final_chunk_timeout(&item.chunk);
+            if !settle_live_transcription(
+                app,
+                &session.runtime,
+                &tm,
+                item.chunk,
+                true,
+                item.transcription_task,
+                Some(timeout),
+            )
+            .await
+            {
+                break;
+            }
         }
+    };
+    futures_util::future::join(settle_track(microphone), settle_track(system)).await;
+    update_meeting_summary(app, &session.runtime, true).await;
+    if session
+        .runtime
+        .final_transcription_timed_out
+        .load(Ordering::Relaxed)
+    {
+        mark_full_system_live_transcription_failure(&session.runtime, true);
+    } else if session
+        .runtime
+        .final_transcription_failed
+        .load(Ordering::Relaxed)
+    {
+        mark_full_system_live_transcription_failure(&session.runtime, false);
     }
-
     let snapshot = snapshot_full_system_live_runtime(&session.runtime);
-    let discard = !snapshot.as_ref().is_some_and(should_persist_full_system_live_final);
+    let discard = !snapshot
+        .as_ref()
+        .is_some_and(should_persist_full_system_live_final);
     let runtime = session.runtime;
     if runtime.feed.is_some() {
         let _ = tauri::async_runtime::spawn_blocking(move || {
@@ -3964,54 +3803,6 @@ async fn finish_full_system_live_session(
         .await;
     }
     snapshot
-}
-
-fn append_full_system_stop_tail_samples(
-    final_samples: &mut Vec<f32>,
-    final_microphone_samples: &mut Vec<f32>,
-    final_system_audio_samples: &mut Vec<f32>,
-    tail_samples: FullSystemSessionTranscriptionSamples,
-) {
-    let mut appended_source = false;
-    for source_samples in tail_samples.sources {
-        if source_samples.samples.is_empty() {
-            continue;
-        }
-
-        match source_samples.source {
-            FullSystemTranscriptionSource::Microphone => {
-                final_microphone_samples.extend_from_slice(&source_samples.samples);
-            }
-            FullSystemTranscriptionSource::SystemAudio => {
-                final_system_audio_samples.extend_from_slice(&source_samples.samples);
-            }
-        }
-        appended_source = true;
-    }
-
-    if appended_source {
-        return;
-    }
-
-    if let Some(mixed) = tail_samples.mixed.filter(|samples| !samples.is_empty()) {
-        final_samples.extend_from_slice(&mixed);
-    }
-}
-
-fn mixed_samples_from_source_samples(
-    source_samples: &[FullSystemTranscriptionSourceSamples],
-) -> Vec<f32> {
-    match source_samples {
-        [] => Vec::new(),
-        [source] => source.samples.clone(),
-        sources => {
-            let source_refs: Vec<&[f32]> = sources
-                .iter()
-                .map(|source| source.samples.as_slice())
-                .collect();
-            mix_transcription_pcm_sources(&source_refs)
-        }
-    }
 }
 
 fn cancel_incremental_for_completion(
@@ -5094,12 +4885,7 @@ impl TranscribeAction {
             debug!("Always-on mode: Starting recording before audio feedback");
             recording_started =
                 if let Some(meeting_binding_id) = meeting_microphone_binding.as_deref() {
-                    borrow_meeting_microphone_for_quick_dictation(
-                        app,
-                        &rm,
-                        meeting_binding_id,
-                        &binding_id,
-                    )
+                    rm.borrow_recording_binding_with_boundary(meeting_binding_id, &binding_id)
                 } else {
                     rm.try_start_recording(&binding_id)
                 };
@@ -5143,12 +4929,7 @@ impl TranscribeAction {
             let recording_start_time = Instant::now();
             let borrow_or_start_succeeded =
                 if let Some(meeting_binding_id) = meeting_microphone_binding.as_deref() {
-                    borrow_meeting_microphone_for_quick_dictation(
-                        app,
-                        &rm,
-                        meeting_binding_id,
-                        &binding_id,
-                    )
+                    rm.borrow_recording_binding_with_boundary(meeting_binding_id, &binding_id)
                 } else {
                     rm.try_start_recording(&binding_id)
                 };
@@ -5484,7 +5265,11 @@ impl FullSystemTranscribeAction {
         let is_always_on = settings.always_on_microphone;
         debug!("Full-system mode - always_on: {}", is_always_on);
 
-        let start_config = crate::full_system_audio_bridge::FullSystemAudioCaptureConfig::default();
+        let start_config = crate::full_system_audio_bridge::FullSystemAudioCaptureConfig {
+            preferred_sample_rate: 16_000,
+            preferred_channel_count: 1,
+            capture_microphone: 0,
+        };
         let recording_start_time = Instant::now();
         let origin_ns = host_time_ns();
         let start_result = full_system_audio.start_session(&binding_id, start_config);
@@ -5612,9 +5397,6 @@ impl ShortcutAction for FullSystemTranscribeAction {
         play_feedback_sound(app, SoundType::Stop);
 
         signal_full_system_live_session_stop(binding_id);
-        if let Some(delta) = full_system_audio.drain_session_delta_sources(binding_id) {
-            append_full_system_live_session_delta(binding_id, delta);
-        }
         let stop_result: FullSystemSessionStopResult = full_system_audio.stop_session();
         log::info!(
             "[latency] full-system samples retrieved binding={} sample_count={} elapsed_ms={}",
@@ -5888,14 +5670,14 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        append_full_system_live_audio_delta, append_full_system_stop_tail_samples,
-        append_live_transcription_segments, ask_selection_message, ask_selection_payload,
-        ask_selection_session_is_current, await_dictation_post_processing_if_active,
-        await_full_system_live_transcription_task, await_full_system_live_worker_stop,
-        build_ask_selection_follow_up_prompt, build_ask_selection_prompt,
-        build_live_summary_prompt, cancel_ask_selection_session_if_owned,
-        cancel_dictation_operation, clean_ask_selection_response, clean_post_process_response,
-        clear_ask_selection_session, commit_full_system_live_transcription_segments,
+        append_full_system_live_audio_delta, append_live_transcription_segments,
+        ask_selection_message, ask_selection_payload, ask_selection_session_is_current,
+        await_dictation_post_processing_if_active, await_full_system_live_transcription_task,
+        await_full_system_live_worker_stop, build_ask_selection_follow_up_prompt,
+        build_ask_selection_prompt, build_live_summary_prompt,
+        cancel_ask_selection_session_if_owned, cancel_dictation_operation,
+        clean_ask_selection_response, clean_post_process_response, clear_ask_selection_session,
+        commit_full_system_live_transcription_segments,
         complete_ask_selection_session_with_rollback, complete_dictation_operation_if_active,
         complete_persisted_dictation_if_active, complete_transcription_ui_if_active,
         completion_context_for_active_meeting, current_ask_selection_messages,
@@ -5904,12 +5686,12 @@ mod tests {
         full_system_live_final_chunk_timeout, full_system_live_session_status,
         full_system_live_start_decision, is_effectively_silent_audio,
         is_effectively_silent_full_system_source_audio, is_supported_post_process_model,
-        mark_full_system_live_transcription_failure, normalize_live_summary_output,
+        mark_full_system_live_transcription_failure,
+        meeting_speech::LIMIT as FULL_SYSTEM_LIVE_CHUNK_SAMPLES, normalize_live_summary_output,
         parse_meeting_summary_state, persist_full_system_live_final,
         persist_with_cancellation_rollback, publish_new_ask_selection_session_if_active,
         publish_transcription_error_if_operation_active, quick_dictation_ui_restore_is_current,
-        reap_full_system_live_transcription_task, record_full_system_live_chunk_samples,
-        record_full_system_live_finalization_audio, release_dictation_operation,
+        reap_full_system_live_transcription_task, release_dictation_operation,
         render_meeting_summary_markdown, resolved_post_process_system_prompt,
         select_preferred_groq_model, should_pause_live_summaries,
         should_persist_full_system_live_final,
@@ -5920,8 +5702,7 @@ mod tests {
         FullSystemFinalizationBarrier, FullSystemLiveChunk, FullSystemLiveInFlightChunk,
         FullSystemLiveRuntime, FullSystemLiveSessionStatus, FullSystemLiveTranscriptionTask,
         LabeledTranscriptSegment, TranscriptionCompletionContext, TranscriptionCompletionMode,
-        ACTION_MAP, ACTIVE_QUICK_DICTATION_UI_OPERATION, FULL_SYSTEM_LIVE_CHUNK_SAMPLES,
-        FULL_SYSTEM_LIVE_CHUNK_SECONDS,
+        ACTION_MAP, ACTIVE_QUICK_DICTATION_UI_OPERATION,
     };
     use crate::app_context::AppContextSnapshot;
     use crate::managers::full_system_audio::{
@@ -5951,13 +5732,14 @@ mod tests {
     fn two_source_live_chunk() -> FullSystemLiveChunk {
         let samples = vec![0.1; 16_000];
         FullSystemLiveChunk {
-            mixed_samples: samples.clone(),
             source_samples: vec![
                 FullSystemTranscriptionSourceSamples {
+                    capture_ns: 0,
                     source: FullSystemTranscriptionSource::Microphone,
                     samples: samples.clone(),
                 },
                 FullSystemTranscriptionSourceSamples {
+                    capture_ns: 0,
                     source: FullSystemTranscriptionSource::SystemAudio,
                     samples,
                 },
@@ -6205,6 +5987,9 @@ mod tests {
         append_live_transcription_segments(
             &runtime,
             &[LabeledTranscriptSegment {
+                start_ns: 0,
+                end_ns: 1_000_000_000,
+                approximate: true,
                 source: FullSystemTranscriptionSource::Microphone,
                 text: "meeting before quick dictation".to_string(),
             }],
@@ -6267,6 +6052,9 @@ mod tests {
         append_live_transcription_segments(
             &runtime,
             &[LabeledTranscriptSegment {
+                start_ns: 0,
+                end_ns: 1_000_000_000,
+                approximate: true,
                 source: FullSystemTranscriptionSource::Microphone,
                 text: "meeting chunk captured after nested cancellation".to_string(),
             }],
@@ -6331,32 +6119,29 @@ mod tests {
 
     #[test]
     fn full_system_stop_payload_keeps_missing_microphone_tail() {
-        let mut mixed = vec![0.25];
-        let mut microphone = Vec::new();
-        let mut system_audio = vec![0.5];
-
-        append_full_system_stop_tail_samples(
-            &mut mixed,
-            &mut microphone,
-            &mut system_audio,
-            FullSystemSessionTranscriptionSamples {
+        let runtime = FullSystemLiveRuntime::new();
+        let chunks = take_full_system_live_finalization_chunks(
+            &runtime,
+            Some(FullSystemSessionTranscriptionSamples {
                 mixed: Some(vec![9.0, 9.0]),
                 sources: vec![
                     FullSystemTranscriptionSourceSamples {
+                        capture_ns: 62_500,
                         source: FullSystemTranscriptionSource::Microphone,
                         samples: vec![0.1, 0.2],
                     },
                     FullSystemTranscriptionSourceSamples {
+                        capture_ns: 0,
                         source: FullSystemTranscriptionSource::SystemAudio,
                         samples: vec![0.9, 0.8],
                     },
                 ],
-            },
+            }),
         );
-
-        assert_eq!(mixed, vec![0.25]);
-        assert_eq!(microphone, vec![0.1, 0.2]);
-        assert_eq!(system_audio, vec![0.5, 0.9, 0.8]);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chunk.source_samples[0].samples, vec![0.1, 0.2]);
+        assert_eq!(chunks[1].chunk.source_samples[0].samples, vec![0.9, 0.8]);
+        assert_eq!(runtime.recorded_samples.lock().unwrap()[2], 0.2);
     }
 
     #[test]
@@ -6762,15 +6547,16 @@ mod tests {
 
     #[test]
     fn live_final_chunk_timeout_covers_both_source_transcriptions() {
-        let sample_count = 16_000 * FULL_SYSTEM_LIVE_CHUNK_SECONDS;
+        let sample_count = FULL_SYSTEM_LIVE_CHUNK_SAMPLES;
         let chunk = FullSystemLiveChunk {
-            mixed_samples: vec![0.1; sample_count],
             source_samples: vec![
                 FullSystemTranscriptionSourceSamples {
+                    capture_ns: 0,
                     source: FullSystemTranscriptionSource::Microphone,
                     samples: vec![0.1; sample_count],
                 },
                 FullSystemTranscriptionSourceSamples {
+                    capture_ns: 0,
                     source: FullSystemTranscriptionSource::SystemAudio,
                     samples: vec![0.1; sample_count],
                 },
@@ -6783,6 +6569,54 @@ mod tests {
             full_system_live_final_chunk_timeout(&chunk) > two_source_transcription_budget,
             "the aggregate final-chunk timeout must not cancel the second source transcription"
         );
+    }
+
+    #[tokio::test]
+    async fn meeting_feed_maps_model_offsets_and_estimated_turns_to_the_same_clock() {
+        let root = tempfile::tempdir().unwrap();
+        let origin_ns = 1_000_000_000;
+        let feed = super::MeetingFeed::start(root.path(), origin_ns, None).unwrap();
+        let folder = feed.status().folder.unwrap();
+        let runtime = FullSystemLiveRuntime {
+            origin_ns,
+            feed: Some(feed),
+            ..FullSystemLiveRuntime::new()
+        };
+        let mut chunk = two_source_live_chunk();
+        chunk.source_samples[0].capture_ns = origin_ns + 100_000_000;
+        chunk.source_samples[1].capture_ns = origin_ns + 500_000_000;
+        let segments =
+            transcribe_full_system_live_chunk_sources_with(chunk, 1, |_, source, _| async move {
+                if source == Some("full_system_audio_microphone") {
+                    Ok(vec![super::MeetingTranscription {
+                        text: "local".into(),
+                        offsets: Some((140, 660)),
+                    }])
+                } else {
+                    Ok(vec!["remote".to_string().into()])
+                }
+            })
+            .await
+            .unwrap();
+        commit_full_system_live_transcription_segments(&runtime, &segments).unwrap();
+        runtime.feed.as_ref().unwrap().finish(false);
+        let events = std::fs::read_to_string(folder.join("events.jsonl")).unwrap();
+        let lines = events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["type"] == "transcript")
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["source"], "microphone");
+        assert_eq!(lines[0]["start_ms"], 240);
+        assert_eq!(lines[0]["end_ms"], 760);
+        assert_eq!(lines[0]["approximate"], false);
+        assert_eq!(lines[1]["source"], "system_audio");
+        assert_eq!(lines[1]["start_ms"], 500);
+        assert_eq!(lines[1]["end_ms"], 1500);
+        assert_eq!(lines[1]["approximate"], true);
+        assert_ne!(lines[0]["segment_id"], lines[1]["segment_id"]);
+        assert!(lines.iter().all(|line| line["final"] == true));
     }
 
     #[tokio::test]
@@ -6801,7 +6635,7 @@ mod tests {
                         "full_system_audio_microphone" => {
                             Err(anyhow::anyhow!("microphone provider failed"))
                         }
-                        "full_system_audio_system" => Ok("remote speaker".to_string()),
+                        "full_system_audio_system" => Ok(vec!["remote speaker".to_string().into()]),
                         unexpected => panic!("unexpected transcription source: {unexpected}"),
                     }
                 }
@@ -6817,6 +6651,9 @@ mod tests {
         assert_eq!(
             segments,
             vec![LabeledTranscriptSegment {
+                start_ns: 0,
+                end_ns: 1_000_000_000,
+                approximate: true,
                 source: FullSystemTranscriptionSource::SystemAudio,
                 text: "remote speaker".to_string(),
             }]
@@ -6836,7 +6673,9 @@ mod tests {
                     let source = source.expect("labeled source id");
                     calls.lock().unwrap().push(source);
                     match source {
-                        "full_system_audio_microphone" => Ok("local speaker".to_string()),
+                        "full_system_audio_microphone" => {
+                            Ok(vec!["local speaker".to_string().into()])
+                        }
                         "full_system_audio_system" => {
                             Err(anyhow::anyhow!("system provider failed"))
                         }
@@ -6855,6 +6694,9 @@ mod tests {
         assert_eq!(
             segments,
             vec![LabeledTranscriptSegment {
+                start_ns: 0,
+                end_ns: 1_000_000_000,
+                approximate: true,
                 source: FullSystemTranscriptionSource::Microphone,
                 text: "local speaker".to_string(),
             }]
@@ -6873,7 +6715,9 @@ mod tests {
                 async move {
                     let source = source.expect("labeled source id");
                     calls.lock().unwrap().push(source);
-                    Err::<String, anyhow::Error>(anyhow::anyhow!("{source} failed"))
+                    Err::<Vec<super::MeetingTranscription>, anyhow::Error>(anyhow::anyhow!(
+                        "{source} failed"
+                    ))
                 }
             },
         )
@@ -6897,10 +6741,11 @@ mod tests {
         let mut microphone = vec![0.1; FULL_SYSTEM_LIVE_CHUNK_SAMPLES];
         microphone.extend(vec![0.2; FULL_SYSTEM_LIVE_CHUNK_SAMPLES]);
         append_full_system_live_audio_delta(
-            &mut runtime.audio_state.lock().unwrap(),
+            &runtime,
             FullSystemSessionTranscriptionSamples {
                 mixed: Some(mixed),
                 sources: vec![FullSystemTranscriptionSourceSamples {
+                    capture_ns: 0,
                     source: FullSystemTranscriptionSource::Microphone,
                     samples: microphone,
                 }],
@@ -6912,22 +6757,22 @@ mod tests {
         })
         .expect("first live chunk");
         assert_eq!(
-            drained.chunk.mixed_samples.len(),
+            drained.chunk.source_samples[0].samples.len(),
             FULL_SYSTEM_LIVE_CHUNK_SAMPLES
         );
-        assert_eq!(drained.chunk.mixed_samples[0], 0.1);
+        assert_eq!(drained.chunk.source_samples[0].samples[0], 0.1);
 
         let chunks = take_full_system_live_finalization_chunks(&runtime, None);
 
         assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].chunk.mixed_samples[0], 0.1);
-        assert!(!chunks[0].record_samples);
-        assert_eq!(chunks[1].chunk.mixed_samples[0], 0.2);
+        assert_eq!(chunks[0].chunk.source_samples[0].samples[0], 0.1);
+        assert!(chunks[0].transcription_task.is_some());
+        assert_eq!(chunks[1].chunk.source_samples[0].samples[0], 0.2);
         assert_eq!(
-            chunks[1].chunk.mixed_samples.len(),
+            chunks[1].chunk.source_samples[0].samples.len(),
             FULL_SYSTEM_LIVE_CHUNK_SAMPLES
         );
-        assert!(chunks[1].record_samples);
+        assert!(chunks[1].transcription_task.is_none());
     }
 
     #[tokio::test]
@@ -6935,15 +6780,17 @@ mod tests {
         let runtime = Arc::new(FullSystemLiveRuntime::new());
         let samples = vec![0.1; FULL_SYSTEM_LIVE_CHUNK_SAMPLES];
         append_full_system_live_audio_delta(
-            &mut runtime.audio_state.lock().unwrap(),
+            &runtime,
             FullSystemSessionTranscriptionSamples {
                 mixed: Some(samples.clone()),
                 sources: vec![
                     FullSystemTranscriptionSourceSamples {
+                        capture_ns: 0,
                         source: FullSystemTranscriptionSource::Microphone,
                         samples: samples.clone(),
                     },
                     FullSystemTranscriptionSourceSamples {
+                        capture_ns: 0,
                         source: FullSystemTranscriptionSource::SystemAudio,
                         samples,
                     },
@@ -6957,7 +6804,7 @@ mod tests {
         let task_started = Arc::clone(&started);
         let task_release = Arc::clone(&release);
         let task_calls = Arc::clone(&provider_calls);
-        let in_flight = take_next_full_system_live_chunk(&runtime, move |chunk, chunk_index| {
+        let start = move |chunk, chunk_index| {
             Arc::new(tokio::sync::Mutex::new(tauri::async_runtime::spawn(
                 async move {
                     transcribe_full_system_live_chunk_sources_with(
@@ -6981,16 +6828,20 @@ mod tests {
                                         panic!("unexpected transcription source: {unexpected}")
                                     }
                                 };
-                                Ok::<String, anyhow::Error>(text.to_string())
+                                Ok::<_, anyhow::Error>(vec![text.to_string().into()])
                             }
                         },
                     )
                     .await
                 },
             )))
-        })
-        .expect("blocked in-flight live chunk");
-        record_full_system_live_chunk_samples(&runtime, &in_flight.chunk);
+        };
+        let in_flight = take_next_full_system_live_chunk(&runtime, start.clone()).unwrap();
+        let other = take_next_full_system_live_chunk(&runtime, start).unwrap();
+        assert_eq!(
+            other.chunk.source_samples[0].source,
+            FullSystemTranscriptionSource::SystemAudio
+        );
 
         let worker_runtime = Arc::clone(&runtime);
         let worker_task = Arc::clone(&in_flight.transcription_task);
@@ -6998,7 +6849,7 @@ mod tests {
             let segments = await_full_system_live_transcription_task(&worker_task)
                 .await
                 .expect("worker transcription result");
-            commit_full_system_live_transcription_segments(&worker_runtime, &segments, true)
+            commit_full_system_live_transcription_segments(&worker_runtime, &segments)
                 .expect("blocked chunk transcript commit");
         });
 
@@ -7008,18 +6859,19 @@ mod tests {
 
         release.notify_one();
         let finalization_chunks = take_full_system_live_finalization_chunks(&runtime, None);
-        assert_eq!(finalization_chunks.len(), 1);
-        let recovered = &finalization_chunks[0];
-        let segments = await_full_system_live_transcription_task(
-            recovered
-                .transcription_task
-                .as_ref()
-                .expect("retained in-flight transcription task"),
-        )
-        .await
-        .expect("stop resumes original transcription task");
-        commit_full_system_live_transcription_segments(&runtime, &segments, false)
-            .expect("stop-side transcript commit");
+        assert_eq!(finalization_chunks.len(), 2);
+        for recovered in &finalization_chunks {
+            let segments = await_full_system_live_transcription_task(
+                recovered
+                    .transcription_task
+                    .as_ref()
+                    .expect("retained in-flight transcription task"),
+            )
+            .await
+            .expect("stop resumes original transcription task");
+            commit_full_system_live_transcription_segments(&runtime, &segments)
+                .expect("stop-side transcript commit");
+        }
 
         assert_eq!(
             runtime.transcript_text.lock().unwrap().as_str(),
@@ -7029,10 +6881,12 @@ mod tests {
             runtime.recorded_samples.lock().unwrap().len(),
             FULL_SYSTEM_LIVE_CHUNK_SAMPLES
         );
-        assert_eq!(runtime.chunk_count.load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.chunk_count.load(Ordering::Relaxed), 2);
+        let mut calls = provider_calls.lock().unwrap().clone();
+        calls.sort();
         assert_eq!(
-            provider_calls.lock().unwrap().as_slice(),
-            &["full_system_audio_microphone", "full_system_audio_system"]
+            calls,
+            ["full_system_audio_microphone", "full_system_audio_system"]
         );
     }
 
@@ -7054,6 +6908,9 @@ mod tests {
                 task_release.notified().await;
                 task_completed.store(true, Ordering::Release);
                 Ok(vec![LabeledTranscriptSegment {
+                    start_ns: 0,
+                    end_ns: 1_000_000_000,
+                    approximate: true,
                     source: FullSystemTranscriptionSource::Microphone,
                     text: "late transcript".to_string(),
                 }])
@@ -7061,31 +6918,40 @@ mod tests {
         )));
         {
             let mut audio = runtime.audio_state.lock().unwrap();
-            audio.in_flight_chunk = Some(FullSystemLiveInFlightChunk {
+            audio.in_flight.push(FullSystemLiveInFlightChunk {
                 chunk: FullSystemLiveChunk {
-                    mixed_samples: vec![0.1, 0.2],
                     source_samples: vec![FullSystemTranscriptionSourceSamples {
+                        capture_ns: 0,
                         source: FullSystemTranscriptionSource::Microphone,
                         samples: vec![0.1, 0.2],
                     }],
                 },
                 transcription_task: Arc::clone(&transcription_task),
             });
-            audio.pending_samples.push(0.3);
-            audio.pending_system_audio_samples.push(0.3);
         }
+        append_full_system_live_audio_delta(
+            &runtime,
+            FullSystemSessionTranscriptionSamples {
+                mixed: None,
+                sources: vec![FullSystemTranscriptionSourceSamples {
+                    capture_ns: 2 * 62_500,
+                    source: FullSystemTranscriptionSource::SystemAudio,
+                    samples: vec![0.3],
+                }],
+            },
+        );
 
         let finalization_chunks = take_full_system_live_finalization_chunks(
             &runtime,
             Some(FullSystemSessionTranscriptionSamples {
                 mixed: None,
                 sources: vec![FullSystemTranscriptionSourceSamples {
+                    capture_ns: 3 * 62_500,
                     source: FullSystemTranscriptionSource::SystemAudio,
                     samples: vec![0.4],
                 }],
             }),
         );
-        record_full_system_live_finalization_audio(&runtime, &finalization_chunks);
 
         assert_eq!(finalization_chunks.len(), 2);
         assert_eq!(

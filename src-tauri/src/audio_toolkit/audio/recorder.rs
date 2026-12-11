@@ -23,10 +23,18 @@ use crate::audio_toolkit::{
     VoiceActivityDetector,
 };
 
+pub struct MonoPacket {
+    pub capture_ns: u64,
+    pub sample_rate: u32,
+    pub samples: Vec<f32>,
+}
+
+pub type MeetingMicrophone = Arc<Mutex<Vec<MonoPacket>>>;
+
 enum Cmd {
-    Start,
+    Start(Option<MeetingMicrophone>),
     StartObserved(DictationAnalysis),
-    ObservationBoundary(Option<DictationAnalysis>, mpsc::Sender<DrainResult>),
+    ObservationBoundary(bool, Option<DictationAnalysis>, mpsc::Sender<DrainResult>),
     Drain(mpsc::Sender<DrainResult>),
     ReadDictation {
         operation_id: u64,
@@ -105,7 +113,7 @@ pub fn mix_transcription_pcm_sources(sources: &[&[f32]]) -> Vec<f32> {
     mixed
 }
 
-fn downmix_to_mono(samples: &[f32], channel_count: usize) -> Vec<f32> {
+pub(crate) fn downmix_to_mono(samples: &[f32], channel_count: usize) -> Vec<f32> {
     if channel_count <= 1 {
         return samples.to_vec();
     }
@@ -204,7 +212,7 @@ impl AudioRecorder {
             return Ok(()); // already open
         }
 
-        let (sample_tx, sample_rx) = mpsc::channel::<Vec<f32>>();
+        let (sample_tx, sample_rx) = mpsc::channel::<MonoPacket>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<WorkerReady>();
         let first_frame_seen = Arc::new(AtomicBool::new(false));
@@ -401,12 +409,13 @@ impl AudioRecorder {
     }
 
     pub fn start(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.start_with_analysis(None)
+        self.start_with_analysis(None, None)
     }
 
     pub fn start_with_analysis(
         &self,
         analysis: Option<DictationAnalysis>,
+        meeting: Option<MeetingMicrophone>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if self.has_stream_failed() {
             return Err(Box::new(Error::new(
@@ -419,13 +428,14 @@ impl AudioRecorder {
             .cmd_tx
             .as_ref()
             .ok_or_else(|| Error::new(std::io::ErrorKind::BrokenPipe, "Recorder is not open"))?;
-        tx.send(analysis.map_or(Cmd::Start, Cmd::StartObserved))?;
+        tx.send(analysis.map_or(Cmd::Start(meeting), Cmd::StartObserved))?;
         Ok(())
     }
 
     /// Drain and change observation ownership at one recorder sample boundary.
     pub fn observation_boundary(
         &self,
+        borrowed: bool,
         analysis: Option<DictationAnalysis>,
     ) -> Result<DrainResult, Box<dyn std::error::Error>> {
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -433,7 +443,7 @@ impl AudioRecorder {
             .cmd_tx
             .as_ref()
             .ok_or_else(|| Error::new(std::io::ErrorKind::BrokenPipe, "Recorder is not open"))?;
-        tx.send(Cmd::ObservationBoundary(analysis, reply_tx))?;
+        tx.send(Cmd::ObservationBoundary(borrowed, analysis, reply_tx))?;
         Ok(reply_rx.recv_timeout(Duration::from_millis(75))?)
     }
 
@@ -532,7 +542,7 @@ impl AudioRecorder {
     fn build_stream<T>(
         device: &cpal::Device,
         config: &cpal::SupportedStreamConfig,
-        sample_tx: mpsc::Sender<Vec<f32>>,
+        sample_tx: mpsc::Sender<MonoPacket>,
         channels: usize,
         first_frame_seen: Arc<AtomicBool>,
         stream_failed: Arc<AtomicBool>,
@@ -543,7 +553,8 @@ impl AudioRecorder {
     {
         let mut output_buffer = Vec::new();
 
-        let stream_cb = move |data: &[T], _: &cpal::InputCallbackInfo| {
+        let sample_rate = config.sample_rate().0;
+        let stream_cb = move |data: &[T], info: &cpal::InputCallbackInfo| {
             output_buffer.clear();
 
             if channels == 1 {
@@ -568,7 +579,27 @@ impl AudioRecorder {
                 first_frame_seen.store(true, Ordering::Relaxed);
             }
 
-            if sample_tx.send(output_buffer.clone()).is_err() {
+            // CoreAudio supplies host time. CPAL already accounts for input delay.
+            #[cfg(target_os = "macos")]
+            let capture_ns = info
+                .timestamp()
+                .capture
+                .duration_since(&cpal::StreamInstant::new(0, 0))
+                .map_or(0, |time| time.as_nanos() as u64);
+            #[cfg(not(target_os = "macos"))]
+            let capture_ns = {
+                let _ = info;
+                crate::meeting_feed::host_time_ns()
+                    .saturating_sub(output_buffer.len() as u64 * 1_000_000_000 / sample_rate as u64)
+            };
+            if sample_tx
+                .send(MonoPacket {
+                    capture_ns,
+                    sample_rate,
+                    samples: output_buffer.clone(),
+                })
+                .is_err()
+            {
                 log::error!("Failed to send samples");
             }
         };
@@ -780,7 +811,7 @@ fn frame_has_quiet_speech_energy(samples: &[f32]) -> bool {
 fn run_consumer(
     in_sample_rate: u32,
     vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
-    sample_rx: mpsc::Receiver<Vec<f32>>,
+    sample_rx: mpsc::Receiver<MonoPacket>,
     cmd_rx: mpsc::Receiver<Cmd>,
     level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
 ) {
@@ -805,6 +836,8 @@ fn run_consumer(
     let mut saw_pause_since_last_drain = false;
     let mut startup_passthrough_remaining = 0usize;
     let mut observation: Option<RecordingObservation> = None;
+    let mut meeting = None;
+    let mut accept_from_ns = None;
 
     // ---------- spectrum visualisation setup ---------------------------- //
     const BUCKETS: usize = 16;
@@ -869,9 +902,18 @@ fn run_consumer(
         saw_pause_since_last_drain: &mut bool,
         startup_passthrough_remaining: &mut usize,
         observation: &mut Option<RecordingObservation>,
+        meeting: &mut Option<MeetingMicrophone>,
+        accept_from_ns: &mut Option<u64>,
     ) -> bool {
         match cmd {
-            Cmd::Start | Cmd::StartObserved(_) => {
+            Cmd::Start(_) | Cmd::StartObserved(_) => {
+                *meeting = match &cmd {
+                    Cmd::Start(tap) => tap.clone(),
+                    _ => None,
+                };
+                *accept_from_ns = meeting
+                    .as_ref()
+                    .map(|_| crate::meeting_feed::host_time_ns());
                 if let Some(previous) = observation.take() {
                     previous.analysis.invalidate();
                 }
@@ -904,7 +946,9 @@ fn run_consumer(
                 }
                 false
             }
-            Cmd::ObservationBoundary(next, reply_tx) => {
+            Cmd::ObservationBoundary(is_borrowed, next, reply_tx) => {
+                // Ownership is explicit even when dictation analysis is disabled.
+                *accept_from_ns = (!is_borrowed).then(crate::meeting_feed::host_time_ns);
                 let mut delta = drain_recording(
                     *recording,
                     processed_samples,
@@ -967,6 +1011,7 @@ fn run_consumer(
                 false
             }
             Cmd::Stop(reply_tx) => {
+                *meeting = None;
                 *recording = false;
 
                 let mut flush_passthrough = 0usize;
@@ -1029,26 +1074,38 @@ fn run_consumer(
                 &mut saw_pause_since_last_drain,
                 &mut startup_passthrough_remaining,
                 &mut observation,
+                &mut meeting,
+                &mut accept_from_ns,
             ) {
                 return;
             }
         }
 
-        let raw = match sample_rx.recv_timeout(Duration::from_millis(20)) {
+        let packet = match sample_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(s) => s,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break, // stream closed
         };
 
         // ---------- spectrum processing ---------------------------------- //
-        if let Some(buckets) = visualizer.feed(&raw) {
+        if let Some(buckets) = visualizer.feed(&packet.samples) {
             if let Some(cb) = &level_cb {
                 cb(buckets);
             }
         }
 
         // ---------- existing pipeline ------------------------------------ //
-        frame_resampler.push_with_validity(&raw, &mut |frame: &[f32], valid| {
+        // The meeting owns raw input (including silence), never the dictation
+        // pre-roll, VAD output or borrowed samples. Transfer the existing packet.
+        if let (Some(tap), Some(floor)) = (&meeting, accept_from_ns) {
+            // CPAL and command delivery are separate queues. Late input from
+            // before Start or Restore still belongs to the previous owner.
+            if packet.capture_ns >= floor {
+                tap.lock().unwrap().push(packet);
+            }
+            continue;
+        }
+        frame_resampler.push_with_validity(&packet.samples, &mut |frame: &[f32], valid| {
             pre_roll_samples.push_frame_with_validity(frame, valid);
             if let Some(observer) = observation.as_mut() {
                 observer.frame(frame, valid);
@@ -1094,6 +1151,8 @@ fn run_consumer(
                 &mut saw_pause_since_last_drain,
                 &mut startup_passthrough_remaining,
                 &mut observation,
+                &mut meeting,
+                &mut accept_from_ns,
             ) {
                 return;
             }
@@ -1107,6 +1166,64 @@ mod tests {
         AudioRecorder, DrainResult, PreRollBuffer,
     };
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn meeting_microphone_keeps_raw_silence_and_excludes_preroll_and_borrowed_audio() {
+        use super::{run_consumer, Cmd, MeetingMicrophone, MonoPacket};
+        use std::{
+            sync::{mpsc, Arc},
+            time::Duration,
+        };
+        let (input, samples) = mpsc::channel();
+        let (commands, control) = mpsc::channel();
+        let (seen, processed) = mpsc::channel();
+        let tap = MeetingMicrophone::default();
+        let worker = std::thread::spawn(move || {
+            run_consumer(
+                16_000,
+                None,
+                samples,
+                control,
+                Some(Arc::new(move |_| seen.send(()).unwrap())),
+            );
+        });
+        let send = |capture_ns, value| {
+            input
+                .send(MonoPacket {
+                    capture_ns,
+                    sample_rate: 16_000,
+                    samples: vec![value; 960],
+                })
+                .unwrap();
+            processed.recv_timeout(Duration::from_secs(1)).unwrap();
+        };
+        let boundary = |borrowed| {
+            let (tx, rx) = mpsc::channel();
+            commands
+                .send(Cmd::ObservationBoundary(borrowed, None, tx))
+                .unwrap();
+            rx.recv_timeout(Duration::from_secs(1)).unwrap()
+        };
+        send(0, 0.1); // warm, before Start
+        commands.send(Cmd::Start(Some(tap.clone()))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        commands.send(Cmd::Drain(tx)).unwrap();
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        send(crate::meeting_feed::host_time_ns(), 0.0);
+        boundary(true);
+        send(crate::meeting_feed::host_time_ns(), 0.9);
+        assert_eq!(boundary(false).samples, vec![0.9; 960]);
+        send(0, 0.8); // queued before Restore, delivered after it
+        let resumed = crate::meeting_feed::host_time_ns();
+        send(resumed, 0.2);
+        commands.send(Cmd::Shutdown).unwrap();
+        worker.join().unwrap();
+        let packets = tap.lock().unwrap();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].samples, vec![0.0; 960]);
+        assert_eq!(packets[1].capture_ns, resumed);
+        assert_eq!(packets[1].samples, vec![0.2; 960]);
+    }
 
     #[test]
     fn recorder_start_rejects_an_unopened_stream() {

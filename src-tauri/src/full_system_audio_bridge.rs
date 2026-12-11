@@ -60,6 +60,7 @@ pub struct FullSystemAudioPcmBuffer {
     pub sample_count: usize,
     pub sample_rate: i32,
     pub channel_count: i32,
+    pub capture_ns: u64,
 }
 
 unsafe impl Send for FullSystemAudioPcmBuffer {}
@@ -70,6 +71,7 @@ pub struct FullSystemAudioCapturedPcm {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
     pub channel_count: usize,
+    pub capture_ns: u64,
 }
 
 type LiveLevelCallback = Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>;
@@ -100,6 +102,7 @@ impl FullSystemAudioPcmBuffer {
                 sample_count: 0,
                 sample_rate,
                 channel_count,
+                capture_ns: 0,
             };
         }
 
@@ -116,6 +119,7 @@ impl FullSystemAudioPcmBuffer {
                 sample_count: samples.len(),
                 sample_rate,
                 channel_count,
+                capture_ns: 0,
             }
         }
     }
@@ -155,6 +159,7 @@ impl FullSystemAudioPcmBuffer {
             samples,
             sample_rate,
             channel_count,
+            capture_ns: self.capture_ns,
         })
     }
 }

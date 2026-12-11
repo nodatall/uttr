@@ -52,6 +52,22 @@ pub struct ModelStateEvent {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MeetingTranscription {
+    pub text: String,
+    // Offsets in milliseconds from the start of this request.
+    pub offsets: Option<(u64, u64)>,
+}
+
+impl From<String> for MeetingTranscription {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            offsets: None,
+        }
+    }
+}
+
 enum LoadedEngine {
     Whisper(WhisperEngine),
     Parakeet(ParakeetEngine),
@@ -1065,7 +1081,7 @@ impl TranscriptionManager {
         &self,
         audio: Vec<f32>,
         settings: &AppSettings,
-    ) -> Result<String> {
+    ) -> Result<transcribe_rs::TranscriptionResult> {
         // Perform transcription with the appropriate local engine.
         // We use catch_unwind to prevent engine panics from poisoning the mutex,
         // which would make the app hang indefinitely on subsequent operations.
@@ -1084,8 +1100,9 @@ impl TranscriptionManager {
                 }
             };
 
-            // Release the lock before transcribing — no mutex held during the engine call
-            drop(engine_guard);
+            // Keep other inference workers from seeing an empty engine during
+            // simultaneous meeting speech or a quick dictation. The local call
+            // runs on the blocking pool and panics are caught below.
 
             let transcribe_result = catch_unwind(AssertUnwindSafe(
                 || -> Result<transcribe_rs::TranscriptionResult> {
@@ -1159,11 +1176,11 @@ impl TranscriptionManager {
             match transcribe_result {
                 Ok(inner_result) => {
                     // Success or normal error — put the engine back
-                    let mut engine_guard = self.lock_engine();
                     *engine_guard = Some(engine);
                     inner_result?
                 }
                 Err(panic_payload) => {
+                    drop(engine_guard);
                     // Engine panicked — do NOT put it back (it's in an unknown state).
                     // The engine is dropped here, effectively unloading it.
                     let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
@@ -1205,7 +1222,7 @@ impl TranscriptionManager {
             }
         };
 
-        Ok(result.text)
+        Ok(result)
     }
 
     fn update_last_activity(&self) {
@@ -1334,7 +1351,7 @@ impl TranscriptionManager {
         if result.is_ok() {
             log_dictation_attempt(&dictation, "local", sample_count, true);
         }
-        result.map(DictationTranscription::Text)
+        result.map(|result| DictationTranscription::Text(result.text))
     }
 
     async fn transcribe_raw_local_with_settings_async(
@@ -3006,6 +3023,68 @@ impl TranscriptionManager {
 
     pub fn cancel_generation(&self) -> u64 {
         self.cancel_generation.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn transcribe_meeting_phrase(
+        &self,
+        audio: Vec<f32>,
+        source: Option<&str>,
+    ) -> Result<Vec<MeetingTranscription>> {
+        // Quick dictation cancellation must not cancel the meeting's requests.
+        let mut manager = self.clone();
+        manager.cancel_requested = Arc::new(AtomicBool::new(false));
+        let settings = get_settings(&self.app_handle);
+        let selected = if settings.selected_model.is_empty() {
+            self.get_current_model().unwrap_or_default()
+        } else {
+            settings.selected_model.clone()
+        };
+        if is_cloud_model_id(&selected) {
+            let text = manager.transcribe_with_source(audio, source).await?;
+            return Ok(vec![text.into()]);
+        }
+
+        tauri::async_runtime::spawn_blocking(move || {
+            manager.update_last_activity();
+            manager.initiate_model_load();
+            manager.wait_for_loading_if_needed();
+            let levels = audio_levels(&audio);
+            let duration_ms = audio.len() as u64 / 16;
+            let result = manager
+                .transcribe_with_local_engine(prepare_transcription_audio(audio), &settings)?;
+            let text = manager.filter_with_audio_levels(result.text, &settings, levels, false);
+            manager.maybe_unload_immediately("meeting phrase");
+            let segments = result.segments.unwrap_or_default();
+            let mut phrases = Vec::new();
+            for segment in segments {
+                let start = (segment.start * 1000.0).round() as u64;
+                let end = ((segment.end * 1000.0).round() as u64).min(duration_ms);
+                if !segment.start.is_finite() || !segment.end.is_finite() || start >= end {
+                    return Ok(vec![text.into()]);
+                }
+                phrases.push(MeetingTranscription {
+                    text: manager.apply_transcription_filters(segment.text, &settings),
+                    offsets: Some((start, end)),
+                });
+            }
+            // Filtering can span model segment boundaries. Preserve the full
+            // filtered result and its enclosing interval in that case.
+            if phrases
+                .iter()
+                .map(|s| s.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+                != text.trim()
+            {
+                let offsets = phrases
+                    .first()
+                    .zip(phrases.last())
+                    .map(|(first, last)| (first.offsets.unwrap().0, last.offsets.unwrap().1));
+                return Ok(vec![MeetingTranscription { text, offsets }]);
+            }
+            Ok(phrases)
+        })
+        .await?
     }
 
     pub async fn transcribe_with_source(

@@ -1,6 +1,7 @@
 use crate::audio_toolkit::{
-    constants::WHISPER_SAMPLE_RATE, mix_transcription_pcm_sources, normalize_transcription_pcm,
-    DrainResult,
+    audio::{downmix_to_mono, FrameResampler, MeetingMicrophone, MonoPacket},
+    constants::WHISPER_SAMPLE_RATE,
+    mix_transcription_pcm_sources,
 };
 use crate::full_system_audio_bridge::{
     self, FullSystemAudioCaptureConfig, FullSystemAudioCapturedPcm, FullSystemAudioPermissionState,
@@ -11,7 +12,7 @@ use crate::managers::transcription::sanitize_transcription_audio;
 use anyhow::anyhow;
 use log::{debug, warn};
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
 
@@ -80,6 +81,7 @@ pub enum FullSystemTranscriptionSource {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FullSystemTranscriptionSourceSamples {
+    pub capture_ns: u64,
     pub source: FullSystemTranscriptionSource,
     pub samples: Vec<f32>,
 }
@@ -132,27 +134,32 @@ impl FullSystemSessionState {
 }
 
 pub trait MicrophoneCapture: Send + Sync {
-    fn start_microphone_capture(&self, binding_id: &str) -> Result<(), anyhow::Error>;
-    fn drain_microphone_capture(&self, binding_id: &str) -> Option<DrainResult>;
-    fn stop_microphone_capture(&self, binding_id: &str) -> Option<Vec<f32>>;
+    fn start_microphone_capture(
+        &self,
+        binding_id: &str,
+        tap: MeetingMicrophone,
+    ) -> Result<(), anyhow::Error>;
+    fn stop_microphone_capture(&self, binding_id: &str);
     fn cancel_microphone_capture(&self);
 }
 
 impl MicrophoneCapture for AudioRecordingManager {
-    fn start_microphone_capture(&self, binding_id: &str) -> Result<(), anyhow::Error> {
-        if self.try_start_recording(binding_id) {
+    fn start_microphone_capture(
+        &self,
+        binding_id: &str,
+        tap: MeetingMicrophone,
+    ) -> Result<(), anyhow::Error> {
+        if self.try_start_with_meeting_tap(binding_id, Some(tap)) {
             Ok(())
         } else {
             Err(anyhow!("Microphone capture could not start."))
         }
     }
 
-    fn drain_microphone_capture(&self, binding_id: &str) -> Option<DrainResult> {
-        self.drain_recording_delta(binding_id)
-    }
-
-    fn stop_microphone_capture(&self, binding_id: &str) -> Option<Vec<f32>> {
-        self.stop_recording(binding_id)
+    fn stop_microphone_capture(&self, binding_id: &str) {
+        // The recorder returns filtered dictation PCM. Only the raw tap belongs
+        // to the meeting, including the final packets before Stop.
+        self.stop_recording_unpadded(binding_id);
     }
 
     fn cancel_microphone_capture(&self) {
@@ -208,7 +215,8 @@ where
     bridge: Arc<B>,
     state: Arc<Mutex<FullSystemSessionState>>,
     next_session_id: Arc<AtomicU64>,
-    microphone_drained_samples: Arc<AtomicUsize>,
+    tap: MeetingMicrophone,
+    capture: Arc<Mutex<CaptureBuffers>>,
 }
 
 impl FullSystemAudioSessionManager<AudioRecordingManager, BridgeBackend> {
@@ -228,7 +236,8 @@ where
             bridge,
             state: Arc::new(Mutex::new(FullSystemSessionState::Idle)),
             next_session_id: Arc::new(AtomicU64::new(0)),
-            microphone_drained_samples: Arc::new(AtomicUsize::new(0)),
+            tap: Default::default(),
+            capture: Default::default(),
         }
     }
 
@@ -257,7 +266,8 @@ where
             let mut state = self.state.lock().unwrap();
             match &*state {
                 FullSystemSessionState::Idle => {
-                    self.microphone_drained_samples.store(0, Ordering::Relaxed);
+                    self.tap.lock().unwrap().clear();
+                    *self.capture.lock().unwrap() = CaptureBuffers::default();
                     let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
                     *state = FullSystemSessionState::Starting { session_id };
                 }
@@ -323,18 +333,20 @@ where
             )),
         };
 
-        let (microphone, microphone_error) =
-            match self.microphone.start_microphone_capture(binding_id) {
-                Ok(()) => (FullSystemSourceOutcome::active(), None),
-                Err(err) => {
-                    let message = err.to_string();
-                    warn!("Microphone capture failed to start for full-system session: {message}");
-                    (
-                        FullSystemSourceOutcome::inactive(Some(message.clone())),
-                        Some(message),
-                    )
-                }
-            };
+        let (microphone, microphone_error) = match self
+            .microphone
+            .start_microphone_capture(binding_id, self.tap.clone())
+        {
+            Ok(()) => (FullSystemSourceOutcome::active(), None),
+            Err(err) => {
+                let message = err.to_string();
+                warn!("Microphone capture failed to start for full-system session: {message}");
+                (
+                    FullSystemSourceOutcome::inactive(Some(message.clone())),
+                    Some(message),
+                )
+            }
+        };
 
         let session = if system_audio.is_active() || microphone.is_active() {
             let snapshot = FullSystemSessionSnapshot {
@@ -416,19 +428,16 @@ where
             None
         };
 
-        let microphone_samples = if snapshot.microphone.is_active() {
-            let drained_samples = self.microphone_drained_samples.swap(0, Ordering::Relaxed);
+        if snapshot.microphone.is_active() {
             self.microphone
-                .stop_microphone_capture(&snapshot.binding_id)
-                .map(|samples| microphone_stop_delta(samples, drained_samples))
-        } else {
-            None
-        };
-        let transcription_payload = build_session_transcription_samples(
-            microphone_samples,
+                .stop_microphone_capture(&snapshot.binding_id);
+        }
+        let transcription_payload = self.capture.lock().unwrap().drain(
+            std::mem::take(&mut *self.tap.lock().unwrap()),
             bridge_result
                 .as_mut()
                 .and_then(|result| result.pcm.take_samples()),
+            true,
         );
         let transcription_samples = transcription_payload.mixed.clone();
         self.cleanup_last_session();
@@ -450,41 +459,25 @@ where
         &self,
         binding_id: &str,
     ) -> Option<FullSystemSessionTranscriptionSamples> {
-        let snapshot = {
-            let state = self.state.lock().unwrap();
-            match state.clone() {
-                FullSystemSessionState::Active(snapshot) if snapshot.binding_id == binding_id => {
-                    snapshot
-                }
-                _ => return None,
-            }
+        // Serialize the destructive drains with Stop, including the native
+        // snapshot and the streaming resamplers' remaining samples.
+        let state = self.state.lock().unwrap();
+        let FullSystemSessionState::Active(snapshot) = &*state else {
+            return None;
         };
-
-        let microphone_samples = if snapshot.microphone.is_active() {
-            self.microphone
-                .drain_microphone_capture(&snapshot.binding_id)
-                .map(|delta| {
-                    self.microphone_drained_samples
-                        .store(delta.total_speech_samples, Ordering::Relaxed);
-                    delta.samples
-                })
+        if snapshot.binding_id != binding_id {
+            return None;
+        }
+        let system = if snapshot.system_audio.is_active() {
+            self.bridge.drain_capture().pcm.take_samples()
         } else {
             None
         };
-
-        let mut bridge_result = if snapshot.system_audio.is_active() {
-            Some(self.bridge.drain_capture())
-        } else {
-            None
-        };
-
-        let payload = build_session_transcription_samples(
-            microphone_samples,
-            bridge_result
-                .as_mut()
-                .and_then(|result| result.pcm.take_samples()),
+        let payload = self.capture.lock().unwrap().drain(
+            std::mem::take(&mut *self.tap.lock().unwrap()),
+            system,
+            false,
         );
-
         (payload.mixed.is_some() || !payload.sources.is_empty()).then_some(payload)
     }
 
@@ -522,7 +515,8 @@ where
 
         self.bridge.cancel_capture();
         self.microphone.cancel_microphone_capture();
-        self.microphone_drained_samples.store(0, Ordering::Relaxed);
+        self.tap.lock().unwrap().clear();
+        *self.capture.lock().unwrap() = CaptureBuffers::default();
         self.cleanup_last_session();
 
         let mut state = self.state.lock().unwrap();
@@ -543,73 +537,153 @@ where
     }
 }
 
-fn microphone_stop_delta(mut samples: Vec<f32>, drained_samples: usize) -> Vec<f32> {
-    if drained_samples <= samples.len() {
-        return samples.split_off(drained_samples);
-    }
+const SAMPLE_NS: u64 = 1_000_000_000 / WHISPER_SAMPLE_RATE as u64;
 
-    warn!(
-        "Microphone stop payload was shorter than its drain watermark; retaining the full payload"
-    );
-    samples
+#[derive(Default)]
+struct CaptureBuffers {
+    microphone: Option<TimedResampler>,
+    system: Option<TimedResampler>,
 }
 
-fn build_session_transcription_samples(
-    microphone_samples: Option<Vec<f32>>,
-    system_audio: Option<FullSystemAudioCapturedPcm>,
-) -> FullSystemSessionTranscriptionSamples {
-    let mut sources = Vec::new();
-    let mut normalized_sources = Vec::new();
-
-    if let Some(samples) = microphone_samples {
-        match normalize_transcription_pcm(&samples, WHISPER_SAMPLE_RATE, 1) {
-            Ok(normalized) if !normalized.is_empty() => {
-                let samples = sanitize_transcription_audio(normalized);
-                normalized_sources.push(samples.clone());
-                sources.push(FullSystemTranscriptionSourceSamples {
-                    source: FullSystemTranscriptionSource::Microphone,
+impl CaptureBuffers {
+    fn drain(
+        &mut self,
+        microphone: Vec<MonoPacket>,
+        system: Option<FullSystemAudioCapturedPcm>,
+        stop: bool,
+    ) -> FullSystemSessionTranscriptionSamples {
+        use FullSystemTranscriptionSource::{Microphone, SystemAudio};
+        let mut sources = Vec::new();
+        for packet in microphone {
+            TimedResampler::push(&mut self.microphone, Microphone, packet, &mut sources);
+        }
+        if let Some(system) = system.filter(|pcm| pcm.channel_count > 0) {
+            let samples = if system.channel_count == 1 {
+                system.samples
+            } else {
+                downmix_to_mono(&system.samples, system.channel_count)
+            };
+            TimedResampler::push(
+                &mut self.system,
+                SystemAudio,
+                MonoPacket {
+                    capture_ns: system.capture_ns,
+                    sample_rate: system.sample_rate,
                     samples,
-                });
+                },
+                &mut sources,
+            );
+        }
+        if stop {
+            for track in [&mut self.microphone, &mut self.system] {
+                if let Some(track) = track.take() {
+                    track.finish(&mut sources);
+                }
             }
-            Ok(_) => {}
-            Err(err) => warn!("Failed to normalize microphone samples for transcription: {err}"),
+        }
+        // A fallback for callers without the live timeline.
+        let mixed = if stop && !sources.is_empty() {
+            let refs: Vec<_> = sources.iter().map(|s| s.samples.as_slice()).collect();
+            Some(mix_transcription_pcm_sources(&refs))
+        } else {
+            None
+        };
+        FullSystemSessionTranscriptionSamples { mixed, sources }
+    }
+}
+
+// Keep one converter per continuous run. Re-anchor on a device-clock jump,
+// including the time the meeting microphone is borrowed for quick dictation.
+struct TimedResampler {
+    source: FullSystemTranscriptionSource,
+    start_ns: u64,
+    rate: u32,
+    input: u64,
+    output: u64,
+    delay: usize,
+    converter: FrameResampler,
+}
+
+impl TimedResampler {
+    fn push(
+        track: &mut Option<Self>,
+        source: FullSystemTranscriptionSource,
+        packet: MonoPacket,
+        out: &mut Vec<FullSystemTranscriptionSourceSamples>,
+    ) {
+        if packet.sample_rate == 0 || packet.samples.is_empty() {
+            return;
+        }
+        if track.as_ref().is_some_and(|t| {
+            let expected = t.start_ns + t.input * 1_000_000_000 / t.rate as u64;
+            t.rate != packet.sample_rate || expected.abs_diff(packet.capture_ns) > 5_000_000
+        }) {
+            track.take().unwrap().finish(out);
+        }
+        let t = track.get_or_insert_with(|| {
+            let converter = FrameResampler::new(
+                packet.sample_rate as usize,
+                WHISPER_SAMPLE_RATE as usize,
+                std::time::Duration::from_millis(10),
+            );
+            Self {
+                source,
+                start_ns: packet.capture_ns,
+                rate: packet.sample_rate,
+                input: 0,
+                output: 0,
+                delay: converter.output_delay(),
+                converter,
+            }
+        });
+        t.input += packet.samples.len() as u64;
+        if t.rate == WHISPER_SAMPLE_RATE {
+            t.emit(packet.samples, out);
+        } else {
+            let mut samples = Vec::new();
+            t.converter
+                .push(&packet.samples, |frame| samples.extend_from_slice(frame));
+            t.emit(samples, out);
         }
     }
 
-    if let Some(system_audio) = system_audio {
-        match normalize_transcription_pcm(
-            &system_audio.samples,
-            system_audio.sample_rate,
-            system_audio.channel_count,
-        ) {
-            Ok(normalized) if !normalized.is_empty() => {
-                let samples = sanitize_transcription_audio(normalized);
-                normalized_sources.push(samples.clone());
-                sources.push(FullSystemTranscriptionSourceSamples {
-                    source: FullSystemTranscriptionSource::SystemAudio,
-                    samples,
-                });
-            }
-            Ok(_) => {}
-            Err(err) => warn!("Failed to normalize system audio samples for transcription: {err}"),
+    fn finish(mut self, out: &mut Vec<FullSystemTranscriptionSourceSamples>) {
+        if self.rate == WHISPER_SAMPLE_RATE {
+            return;
         }
+        let mut samples = Vec::new();
+        // Flush the FFT delay too, then trim all converter padding in emit.
+        self.converter
+            .push(&[0.0; 2048], |frame| samples.extend_from_slice(frame));
+        self.converter
+            .finish(|frame| samples.extend_from_slice(frame));
+        self.emit(samples, out);
     }
 
-    let mixed = match normalized_sources.as_slice() {
-        [] => None,
-        [samples] => Some(samples.clone()),
-        _ => {
-            let source_refs: Vec<&[f32]> = normalized_sources
-                .iter()
-                .map(|samples| samples.as_slice())
-                .collect();
-            Some(mix_transcription_pcm_sources(&source_refs))
+    fn emit(&mut self, mut samples: Vec<f32>, out: &mut Vec<FullSystemTranscriptionSourceSamples>) {
+        let skip = self.delay.min(samples.len());
+        self.delay -= skip;
+        samples.drain(..skip);
+        let expected = self.input * WHISPER_SAMPLE_RATE as u64 / self.rate as u64;
+        samples.truncate(expected.saturating_sub(self.output) as usize);
+        if samples.is_empty() {
+            return;
         }
-    };
-
-    FullSystemSessionTranscriptionSamples {
-        mixed: mixed.map(sanitize_transcription_audio),
-        sources,
+        let capture_ns = self.start_ns + self.output * SAMPLE_NS;
+        self.output += samples.len() as u64;
+        let samples = sanitize_transcription_audio(samples);
+        if let Some(last) = out.last_mut().filter(|last| {
+            last.source == self.source
+                && last.capture_ns + last.samples.len() as u64 * SAMPLE_NS == capture_ns
+        }) {
+            last.samples.extend(samples);
+        } else {
+            out.push(FullSystemTranscriptionSourceSamples {
+                capture_ns,
+                source: self.source,
+                samples,
+            });
+        }
     }
 }
 
@@ -637,10 +711,9 @@ mod tests {
     #[derive(Default)]
     struct FakeMicrophone {
         start_result: Mutex<Option<Result<(), anyhow::Error>>>,
-        drain_result: Mutex<Option<DrainResult>>,
+        tap: Mutex<Option<MeetingMicrophone>>,
         stop_result: Mutex<Option<Vec<f32>>>,
         start_calls: AtomicUsize,
-        drain_calls: AtomicUsize,
         stop_calls: AtomicUsize,
         cancel_calls: AtomicUsize,
     }
@@ -667,7 +740,12 @@ mod tests {
     }
 
     impl MicrophoneCapture for FakeMicrophone {
-        fn start_microphone_capture(&self, _binding_id: &str) -> Result<(), anyhow::Error> {
+        fn start_microphone_capture(
+            &self,
+            _binding_id: &str,
+            tap: MeetingMicrophone,
+        ) -> Result<(), anyhow::Error> {
+            *self.tap.lock().unwrap() = Some(tap);
             self.start_calls.fetch_add(1, Ordering::SeqCst);
             self.start_result
                 .lock()
@@ -676,14 +754,18 @@ mod tests {
                 .unwrap_or_else(|| Ok(()))
         }
 
-        fn stop_microphone_capture(&self, _binding_id: &str) -> Option<Vec<f32>> {
+        fn stop_microphone_capture(&self, _binding_id: &str) {
             self.stop_calls.fetch_add(1, Ordering::SeqCst);
-            self.stop_result.lock().unwrap().take()
-        }
-
-        fn drain_microphone_capture(&self, _binding_id: &str) -> Option<DrainResult> {
-            self.drain_calls.fetch_add(1, Ordering::SeqCst);
-            self.drain_result.lock().unwrap().take()
+            if let Some(samples) = self.stop_result.lock().unwrap().take() {
+                self.tap
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .push(packet(0, samples));
+            }
         }
 
         fn cancel_microphone_capture(&self) {
@@ -814,19 +896,49 @@ mod tests {
         }
     }
 
-    fn drain_result(samples: &[f32]) -> DrainResult {
-        DrainResult {
-            samples: samples.to_vec(),
-            total_speech_samples: samples.len(),
-            saw_pause: false,
+    fn packet(capture_ns: u64, samples: Vec<f32>) -> MonoPacket {
+        MonoPacket {
+            capture_ns,
+            samples,
+            sample_rate: WHISPER_SAMPLE_RATE,
         }
+    }
+
+    #[test]
+    fn meeting_resampling_keeps_packet_timing_gain_and_real_gaps() {
+        let mut buffers = CaptureBuffers::default();
+        let mut output = Vec::new();
+        for i in 0..100 {
+            let packet = MonoPacket {
+                capture_ns: 1_000_000_000 + 10_000_000 * i,
+                sample_rate: 48_000,
+                samples: vec![0.25; 480],
+            };
+            let delta = buffers.drain(vec![packet], None, false);
+            for source in delta.sources {
+                assert_eq!(
+                    source.capture_ns,
+                    1_000_000_000 + output.len() as u64 * SAMPLE_NS
+                );
+                output.extend(source.samples);
+            }
+        }
+        let delta = buffers.drain(vec![packet(5_000_000_000, vec![0.5; 160])], None, true);
+        for source in delta.sources {
+            if source.capture_ns == 5_000_000_000 {
+                assert_eq!(source.samples, vec![0.5; 160]);
+            } else {
+                output.extend(source.samples);
+            }
+        }
+        assert_eq!(output.len(), 16_000);
+        assert!(output[160..15_840].iter().all(|s| (s - 0.25).abs() < 0.001));
     }
 
     #[test]
     fn stop_session_returns_only_audio_after_the_last_drain() {
         let microphone = Arc::new(FakeMicrophone {
-            drain_result: Mutex::new(Some(drain_result(&[0.2, -0.2]))),
-            stop_result: Mutex::new(Some(vec![0.2, -0.2, 0.75])),
+            stop_result: Mutex::new(Some(vec![0.75])),
             ..FakeMicrophone::default()
         });
         let bridge = Arc::new(FakeBridge {
@@ -847,9 +959,11 @@ mod tests {
                 )
                 .started
         );
-        assert!(manager
+        manager.tap.lock().unwrap().push(packet(0, vec![0.2, -0.2]));
+        let drained = manager
             .drain_session_delta_sources("transcribe_full_system_audio")
-            .is_some());
+            .unwrap();
+        assert_eq!(drained.sources[0].samples, vec![0.2, -0.2]);
 
         let stop_result = manager.stop_session();
 
@@ -857,10 +971,12 @@ mod tests {
             stop_result.transcription_source_samples,
             vec![
                 FullSystemTranscriptionSourceSamples {
+                    capture_ns: 2 * SAMPLE_NS,
                     source: FullSystemTranscriptionSource::Microphone,
                     samples: vec![0.75],
                 },
                 FullSystemTranscriptionSourceSamples {
+                    capture_ns: 2 * SAMPLE_NS,
                     source: FullSystemTranscriptionSource::SystemAudio,
                     samples: vec![0.9],
                 },
@@ -871,8 +987,7 @@ mod tests {
     #[test]
     fn repeated_start_preserves_microphone_drain_watermark() {
         let microphone = Arc::new(FakeMicrophone {
-            drain_result: Mutex::new(Some(drain_result(&[0.2, -0.2]))),
-            stop_result: Mutex::new(Some(vec![0.2, -0.2, 0.75])),
+            stop_result: Mutex::new(Some(vec![0.75])),
             ..FakeMicrophone::default()
         });
         let bridge = Arc::new(FakeBridge {
@@ -893,9 +1008,11 @@ mod tests {
                 )
                 .started
         );
-        assert!(manager
+        manager.tap.lock().unwrap().push(packet(0, vec![0.2, -0.2]));
+        let drained = manager
             .drain_session_delta_sources("transcribe_full_system_audio")
-            .is_some());
+            .unwrap();
+        assert_eq!(drained.sources[0].samples, vec![0.2, -0.2]);
         assert!(
             !manager
                 .start_session(
@@ -911,10 +1028,12 @@ mod tests {
             stop_result.transcription_source_samples,
             vec![
                 FullSystemTranscriptionSourceSamples {
+                    capture_ns: 2 * SAMPLE_NS,
                     source: FullSystemTranscriptionSource::Microphone,
                     samples: vec![0.75],
                 },
                 FullSystemTranscriptionSourceSamples {
+                    capture_ns: 2 * SAMPLE_NS,
                     source: FullSystemTranscriptionSource::SystemAudio,
                     samples: vec![0.9],
                 },

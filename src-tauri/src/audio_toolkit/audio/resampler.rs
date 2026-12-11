@@ -36,6 +36,10 @@ impl FrameResampler {
         }
     }
 
+    pub(crate) fn output_delay(&self) -> usize {
+        self.resampler.as_ref().map_or(0, |r| r.output_delay())
+    }
+
     pub fn push(&mut self, src: &[f32], mut emit: impl FnMut(&[f32])) {
         self.push_with_validity(src, |frame, _| emit(frame));
     }
