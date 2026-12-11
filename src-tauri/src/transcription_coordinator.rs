@@ -125,6 +125,7 @@ enum ProcessingFinishedAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ControlEffect {
+    EndMeetingCapture(Operation),
     DispatchMeetingStop(Operation),
     StopTrackedDictation(Operation),
     CancelStandaloneRecording(OperationId),
@@ -778,11 +779,16 @@ fn start_meeting(
     {
         return Err("Could not start the meeting.".into());
     }
-    *stage = Stage::MeetingRecording {
-        meeting: Operation::new(binding_id, "Home Start", false),
-        quick_dictation: None,
-    };
+    *stage = recording_meeting(Operation::new(binding_id, "Home Start", false));
     Ok(())
+}
+
+fn recording_meeting(meeting: Operation) -> Stage {
+    crate::actions::bind_meeting_operation(&meeting.binding_id, meeting.id);
+    Stage::MeetingRecording {
+        meeting,
+        quick_dictation: None,
+    }
 }
 
 fn handle_meeting_stop(app: &AppHandle, stage: &mut Stage) {
@@ -848,16 +854,19 @@ fn apply_meeting_stop_command(stage: &mut Stage) -> Vec<ControlEffect> {
                 Some(QuickDictationStage::Recording(operation)) => operation.clone(),
                 _ => return Vec::new(),
             };
-            defer_meeting_stop_until_quick_finishes(stage, meeting, quick.clone());
-            vec![ControlEffect::StopTrackedDictation(quick)]
+            defer_meeting_stop_until_quick_finishes(stage, meeting.clone(), quick.clone());
+            vec![
+                ControlEffect::EndMeetingCapture(meeting),
+                ControlEffect::StopTrackedDictation(quick),
+            ]
         }
         MeetingStopAction::StopMeetingAndWaitForQuick => {
             let quick = match quick_dictation.as_ref() {
                 Some(QuickDictationStage::Processing(operation)) => operation.clone(),
                 _ => return Vec::new(),
             };
-            defer_meeting_stop_until_quick_finishes(stage, meeting, quick);
-            Vec::new()
+            defer_meeting_stop_until_quick_finishes(stage, meeting.clone(), quick);
+            vec![ControlEffect::EndMeetingCapture(meeting)]
         }
         MeetingStopAction::Ignore => Vec::new(),
     }
@@ -1020,6 +1029,9 @@ fn apply_user_cancel_command(stage: &mut Stage) -> Vec<ControlEffect> {
 fn execute_control_effects(app: &AppHandle, effects: Vec<ControlEffect>) {
     for effect in effects {
         match effect {
+            ControlEffect::EndMeetingCapture(meeting) => {
+                crate::actions::end_meeting_capture(&meeting.binding_id, meeting.id);
+            }
             ControlEffect::DispatchMeetingStop(meeting) => {
                 let stop_time = Instant::now();
                 info!(
@@ -1126,10 +1138,7 @@ fn start(
 
     if transcription_session_is_active(audio_recording_active, full_system_active) {
         *stage = if binding_id == "transcribe_full_system_audio" && full_system_active {
-            Stage::MeetingRecording {
-                meeting: operation,
-                quick_dictation: None,
-            }
+            recording_meeting(operation)
         } else {
             Stage::Recording(operation)
         };
@@ -1744,6 +1753,38 @@ mod tests {
             ))))),
             MeetingStopAction::StopMeetingAndWaitForQuick
         );
+    }
+
+    #[test]
+    fn meeting_stop_ends_capture_once_before_waiting_for_quick_dictation() {
+        let meeting = operation("transcribe_full_system_audio", 1);
+        let quick = operation("transcribe", 2);
+        for quick_stage in [
+            QuickDictationStage::Recording(quick.clone()),
+            QuickDictationStage::Processing(quick.clone()),
+        ] {
+            let mut expected = vec![ControlEffect::EndMeetingCapture(meeting.clone())];
+            if matches!(quick_stage, QuickDictationStage::Recording(_)) {
+                expected.push(ControlEffect::StopTrackedDictation(quick.clone()));
+            }
+            let mut stage = Stage::MeetingRecording {
+                meeting: meeting.clone(),
+                quick_dictation: Some(quick_stage),
+            };
+            assert_eq!(
+                apply_control_command(&mut stage, &Command::StopMeeting),
+                expected
+            );
+            assert!(apply_control_command(&mut stage, &Command::StopMeeting).is_empty());
+            assert_eq!(
+                finish_processing_stage(&mut stage, &quick.binding_id, 99),
+                ProcessingFinishedAction::None
+            );
+            assert_eq!(
+                finish_processing_stage(&mut stage, &quick.binding_id, quick.id),
+                ProcessingFinishedAction::DispatchMeetingStop(meeting.clone())
+            );
+        }
     }
 
     #[test]

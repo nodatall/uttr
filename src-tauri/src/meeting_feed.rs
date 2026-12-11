@@ -348,7 +348,10 @@ impl MeetingFeed {
     }
 
     pub fn stop_screen(&self) {
-        let ns = host_time_ns();
+        self.stop_screen_at(host_time_ns());
+    }
+
+    pub(crate) fn stop_screen_at(&self, ns: u64) {
         if self
             .stop_ns
             .compare_exchange(0, ns, Ordering::Relaxed, Ordering::Relaxed)

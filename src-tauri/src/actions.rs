@@ -45,7 +45,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 use tauri::async_runtime::JoinHandle;
@@ -159,6 +159,7 @@ struct SessionWindowStatePayload {
 
 struct FullSystemLiveRuntime {
     origin_ns: u64,
+    capture_end_ns: OnceLock<u64>,
     feed: Option<MeetingFeed>,
     screen_requested: bool,
     stop_requested: AtomicBool,
@@ -179,6 +180,7 @@ impl FullSystemLiveRuntime {
     fn new() -> Self {
         Self {
             origin_ns: 0,
+            capture_end_ns: OnceLock::new(),
             feed: None,
             screen_requested: false,
             stop_requested: AtomicBool::new(false),
@@ -195,10 +197,21 @@ impl FullSystemLiveRuntime {
             last_transcript_source: Mutex::new(None),
         }
     }
+
+    fn end_capture(&self, stop_ns: u64) {
+        // The worker keeps draining during quick dictation processing. Only
+        // samples captured before the first Stop belong to this meeting.
+        if self.capture_end_ns.set(stop_ns).is_ok() {
+            if let Some(feed) = &self.feed {
+                feed.stop_screen_at(stop_ns);
+            }
+        }
+    }
 }
 
 struct FullSystemLiveSession {
     binding_id: String,
+    operation_id: Option<OperationId>,
     runtime: Arc<FullSystemLiveRuntime>,
     worker_handle: JoinHandle<()>,
 }
@@ -2044,7 +2057,16 @@ fn append_full_system_live_audio_delta(
         ready,
         ..
     } = &mut *state;
-    for block in delta.sources {
+    for mut block in delta.sources {
+        if let Some(stop_ns) = runtime.capture_end_ns.get() {
+            let keep = stop_ns
+                .saturating_sub(block.capture_ns)
+                .div_ceil(meeting_speech::SAMPLE_NS);
+            block.samples.truncate(keep as usize);
+            if block.samples.is_empty() {
+                continue;
+            }
+        }
         // Commit the continuous WAV before any speech checks or provider work.
         meeting_speech::mix(
             &mut runtime.recorded_samples.lock().unwrap(),
@@ -3694,25 +3716,43 @@ fn start_full_system_live_session(
     }
     *guard = Some(FullSystemLiveSession {
         binding_id: binding_id.to_string(),
+        operation_id: None,
         runtime,
         worker_handle,
     });
     true
 }
 
-fn signal_full_system_live_session_stop(binding_id: &str) {
-    let guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
-    if let Some(session) = guard.as_ref() {
-        if session.binding_id == binding_id {
-            session
-                .runtime
-                .stop_requested
-                .store(true, Ordering::Relaxed);
-            if let Some(feed) = &session.runtime.feed {
-                feed.stop_screen();
-            }
-        }
+// Both Home and shortcut starts can adopt an already active session after
+// coordinator recovery. Only that operation can end capture before finalization.
+pub(crate) fn bind_meeting_operation(binding_id: &str, operation_id: OperationId) {
+    let mut guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
+    if let Some(session) = guard.as_mut().filter(|s| s.binding_id == binding_id) {
+        session.operation_id = Some(operation_id);
     }
+}
+
+pub(crate) fn end_meeting_capture(binding_id: &str, operation_id: OperationId) {
+    let guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
+    if let Some(session) = guard
+        .as_ref()
+        .filter(|s| s.binding_id == binding_id && s.operation_id == Some(operation_id))
+    {
+        session.runtime.end_capture(host_time_ns());
+    }
+}
+
+fn signal_full_system_live_session_stop(binding_id: &str) -> bool {
+    let guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
+    let Some(session) = guard.as_ref().filter(|s| s.binding_id == binding_id) else {
+        return false;
+    };
+    session.runtime.end_capture(host_time_ns());
+    session
+        .runtime
+        .stop_requested
+        .store(true, Ordering::Relaxed);
+    true
 }
 
 async fn await_full_system_live_worker_stop(
@@ -5399,6 +5439,7 @@ impl ShortcutAction for FullSystemTranscribeAction {
             binding_id
         );
 
+        let has_live_session = signal_full_system_live_session_stop(binding_id);
         let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
@@ -5416,7 +5457,6 @@ impl ShortcutAction for FullSystemTranscribeAction {
         rm.remove_mute();
         play_feedback_sound(app, SoundType::Stop);
 
-        signal_full_system_live_session_stop(binding_id);
         let stop_result: FullSystemSessionStopResult = full_system_audio.stop_session();
         log::info!(
             "[latency] full-system samples retrieved binding={} sample_count={} elapsed_ms={}",
@@ -5429,16 +5469,17 @@ impl ShortcutAction for FullSystemTranscribeAction {
             stop_time.elapsed().as_millis()
         );
 
-        let fallback_samples = stop_result.transcription_samples.clone();
-        let live_tail_samples =
-            if fallback_samples.is_some() || !stop_result.transcription_source_samples.is_empty() {
-                Some(FullSystemSessionTranscriptionSamples {
-                    mixed: stop_result.transcription_samples,
-                    sources: stop_result.transcription_source_samples,
-                })
-            } else {
-                None
-            };
+        // The untimed fallback mix can include audio after a deferred Stop.
+        // Even an empty live timeline must never send it for transcription.
+        let fallback_samples = if has_live_session {
+            None
+        } else {
+            stop_result.transcription_samples
+        };
+        let live_tail_samples = Some(FullSystemSessionTranscriptionSamples {
+            mixed: None,
+            sources: stop_result.transcription_source_samples,
+        });
         let live_app = app.clone();
         let live_binding_id = binding_id.to_string();
         let live_tm = Arc::clone(&tm);
@@ -6754,6 +6795,49 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Live source transcription failed for chunk 1"));
+    }
+
+    #[test]
+    fn deferred_meeting_stop_keeps_only_pre_stop_speech_and_audio_from_late_packets() {
+        use super::meeting_speech::SAMPLE_NS;
+        use FullSystemTranscriptionSource::{Microphone, SystemAudio};
+
+        let root = tempfile::tempdir().unwrap();
+        let origin_ns = 1_000_000_000;
+        let runtime = FullSystemLiveRuntime {
+            origin_ns,
+            feed: Some(super::MeetingFeed::start(root.path(), origin_ns, None).unwrap()),
+            ..FullSystemLiveRuntime::new()
+        };
+        let stop_ns = origin_ns + 480 * SAMPLE_NS;
+        runtime.end_capture(stop_ns);
+        runtime.end_capture(stop_ns + 10_000_000_000);
+        assert_eq!(
+            runtime.feed.as_ref().unwrap().recording().duration_ns,
+            stop_ns - origin_ns
+        );
+        let late = |source, value| FullSystemSessionTranscriptionSamples {
+            mixed: Some(vec![0.9; 960]),
+            sources: vec![
+                FullSystemTranscriptionSourceSamples {
+                    capture_ns: origin_ns,
+                    source,
+                    samples: [vec![value; 480], vec![0.9; 480]].concat(),
+                },
+                FullSystemTranscriptionSourceSamples {
+                    capture_ns: stop_ns,
+                    source,
+                    samples: vec![0.8; 480],
+                },
+            ],
+        };
+        append_full_system_live_audio_delta(&runtime, late(Microphone, 0.25));
+        let chunks =
+            take_full_system_live_finalization_chunks(&runtime, Some(late(SystemAudio, 0.5)));
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chunk.source_samples[0].samples, vec![0.25; 480]);
+        assert_eq!(chunks[1].chunk.source_samples[0].samples, vec![0.5; 480]);
+        assert_eq!(*runtime.recorded_samples.lock().unwrap(), vec![0.75; 480]);
     }
 
     #[tokio::test]
