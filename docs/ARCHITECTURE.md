@@ -13,6 +13,14 @@ This document records the repo boundaries that are easy to blur during desktop f
 - During full-system meeting capture, `src-tauri/src/transcription_coordinator.rs` may run normal dictation as a nested quick action. `src-tauri/src/managers/audio.rs` owns microphone borrow, sample boundary, and restore behavior; full-system session lifecycle stays owned by `src-tauri/src/managers/full_system_audio.rs`.
 - `src-tauri/src/scribe_live/` owns ElevenLabs streaming for standalone dictation. The shortcut listener confirms a continuous plain Fn push-to-talk hold before its operation can send audio. The recorder supplies audio by sample position, and the dictation action owns cancellation, final speech checks, history, and paste.
 
+## Meeting Recordings
+
+- `HomeWorkspace.tsx` passes one display ID through `commands/audio.rs` and the coordinator for a single Start. Shortcuts carry no display ID. `src-tauri/swift/meeting_displays.swift` owns previews and the temporary monitor outline.
+- `src-tauri/swift/meeting_screen.swift` captures one whole display with ScreenCaptureKit. It writes fragmented H.264 video, samples the pointer and prepares JPEGs on a separate queue. A static screen holds its last frame. A known interruption leaves a blank interval. Losing a display never switches capture to another monitor.
+- `managers/full_system_audio.rs` aligns microphone and system audio to the same monotonic clock as the screen, preserving silence and gaps during quick dictation. `actions/meeting_speech.rs` detects phrases per source. `actions.rs` publishes results independently of summaries.
+- `src-tauri/src/meeting_feed.rs` owns the [local meeting feed](MEETING_FEED.md). Its bounded queue lets capture continue when the writer falls behind. Readers only access files.
+- On Stop, `actions.rs` ends capture, drains pending speech and closes the feed before saving. Valid video survives silence or transcription failure. `managers/history.rs` saves the mixed WAV, requests MP4 export and manages retention of the WAV and matching meeting folder together.
+
 ## Overlay And Floating Panels
 
 - `src-tauri/src/overlay.rs` owns native always-on-top windows, screen positioning, monitor clamping, show/hide events, and mic-level forwarding.

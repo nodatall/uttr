@@ -177,6 +177,14 @@ A full-system session window should prioritize the live summary and meeting/sess
 
 Meeting raw transcripts may show compact source labels when source information is available. Use `Me` for local microphone audio and `Them` for captured system audio. Keep older unlabeled transcripts readable as plain text.
 
+## Meeting Screen Capture
+
+On macOS 15 or later, start each meeting with **Record screen** off. Turning it on selects a sole monitor or opens a preview grid. Hover or keyboard focus outlines the matching physical monitor in green. Clear the outline when the pointer or focus leaves and dismiss all previews before capture.
+
+Show the chosen name and offer **Change…** for multiple monitors. Cancel keeps the previous choice, including audio only. Apply the choice to one **Start**. Shortcut starts always use audio only.
+
+Keep screen status and **Copy feed folder** beside **Live summary**. If capture pauses, fails or loses its monitor, say what happened and that audio continues. In History, let a click or keyboard selection on a timed phrase seek the recording and play from that point.
+
 # Do's and Don'ts
 
 Do:
