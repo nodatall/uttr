@@ -91,7 +91,10 @@ final class MeetingVideo {
     private func write(_ pixels: CVPixelBuffer, at pts: CMTime) -> Bool {
         guard let adaptor, writer?.status == .writing else { failed = true; return false }
         guard !lastTime.isValid || pts > lastTime, adaptor.assetWriterInput.isReadyForMoreMediaData,
-              adaptor.append(pixels, withPresentationTime: pts) else { return false }
+              adaptor.append(pixels, withPresentationTime: pts) else {
+            failed = writer?.status != .writing
+            return false
+        }
         lastFrame = pixels
         lastTime = pts
         return true
@@ -153,6 +156,7 @@ final class MeetingVideo {
 
     func waitUntilFinished() {
         closing.wait()
+        if let writer, writer.status != .completed { failed = true }
     }
 
     // Only called on a blocking worker. Encode the WAV as AAC and copy the
@@ -354,9 +358,7 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
                 send(.videoStarted, ns)
             }
         } else if video.failed {
-            retryFrame = nil
-            if !videoFailed { send(.videoFailed, ns) }
-            videoFailed = true
+            reportVideoFailure(ns)
         } else {
             // Coalesce to the newest surface (also held by latest) until the
             // encoder is ready, including a lone frame on a static display.
@@ -364,13 +366,22 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func reportVideoFailure(_ ns: UInt64) {
+        guard video.failed, !videoFailed else { return }
+        retryFrame = nil
+        videoFailed = true
+        send(.videoFailed, ns)
+    }
+
     private var tickCount = 0
     private func tick() {
+        guard timer != nil else { return }
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         if let (pixels, ns) = retryFrame {
             record(pixels, at: ns)
         } else {
             video.tick(now)
+            reportVideoFailure(now)
         }
         guard !ended else { return }
         guard meetingDisplayIsActive(id) else { end(.disconnected); return }
@@ -444,8 +455,12 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop(_ ns: UInt64) { output.async { self.finish(ns) } }
 
     func close() {
-        output.sync { finish(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
-        video.waitUntilFinished()
+        output.sync {
+            let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+            finish(now)
+            video.waitUntilFinished()
+            reportVideoFailure(now)
+        }
     }
 }
 #endif
