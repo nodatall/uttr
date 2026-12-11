@@ -24,7 +24,7 @@ import { toast } from "sonner";
 import { commands } from "@/bindings";
 import { Button } from "@/components/ui/Button";
 import { HistorySettings } from "@/components/settings/history/HistorySettings";
-import type { HistoryEntry } from "@/bindings";
+import type { HistoryEntry, MeetingFeedStatus } from "@/bindings";
 import { MeetingScreen, type ScreenChoice } from "./MeetingScreen";
 
 export type SessionWindowStage =
@@ -718,7 +718,106 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
   );
 };
 
+const MeetingFeedControls: React.FC = () => {
+  const { t } = useTranslation();
+  const [feed, setFeed] = useState<MeetingFeedStatus | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let timer: number;
+    async function refresh() {
+      try {
+        const next = await commands.getMeetingFeedStatus();
+        if (active) setFeed(next);
+      } catch {
+        // Keep the current status across transient IPC failures.
+      }
+      if (active) timer = window.setTimeout(refresh, 1000);
+    }
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  async function copyFolder() {
+    try {
+      const current = await commands.getMeetingFeedStatus();
+      if (!current?.folder || current.folder !== feed?.folder) return;
+      await writeText(current.folder);
+      toast.success(
+        t("workspace.home.feedCopied", { defaultValue: "Feed folder copied" }),
+      );
+    } catch {
+      toast.error(
+        t("workspace.home.feedCopyFailed", {
+          defaultValue: "Could not copy the feed folder",
+        }),
+      );
+    }
+  }
+
+  if (!feed) return null;
+  const status = {
+    off: "",
+    starting: t("workspace.home.screenStarting", {
+      defaultValue: "Starting screen capture…",
+    }),
+    recording: t("workspace.home.screenRecording", {
+      defaultValue: "Recording screen",
+    }),
+    interrupted: t("workspace.home.screenInterrupted", {
+      defaultValue: "Screen paused · Audio continues",
+    }),
+    failed: t("workspace.home.screenFailed", {
+      defaultValue: "Screen unavailable · Audio continues",
+    }),
+    disconnected: t("workspace.home.screenDisconnected", {
+      defaultValue: "Monitor disconnected · Audio continues",
+    }),
+  }[feed.screen];
+  const warning = ["interrupted", "failed", "disconnected"].includes(
+    feed.screen,
+  );
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      {status && (
+        <span
+          role="status"
+          className={
+            warning ? "text-sm text-amber-200" : "text-sm text-text/65"
+          }
+        >
+          {status}
+        </span>
+      )}
+      {feed.folder ? (
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={copyFolder}
+          className="flex items-center gap-2 rounded-full"
+        >
+          <Copy className="h-3.5 w-3.5" />
+          {t("workspace.home.copyFeedFolder", {
+            defaultValue: "Copy feed folder",
+          })}
+        </Button>
+      ) : (
+        <span role="status" className="text-sm text-amber-200">
+          {t("workspace.home.feedUnavailable", {
+            defaultValue: "Feed unavailable",
+          })}
+        </span>
+      )}
+    </div>
+  );
+};
+
 interface SessionSummaryPanelProps {
+  recording: boolean;
   live: boolean;
   complete: boolean;
   isStarting: boolean;
@@ -730,6 +829,7 @@ interface SessionSummaryPanelProps {
 }
 
 const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
+  recording,
   live,
   complete,
   isStarting,
@@ -759,6 +859,7 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
                   </span>
                 </div>
               )}
+              {recording && <MeetingFeedControls />}
               {complete && hasRawTranscript && (
                 <Button
                   type="button"
@@ -1176,6 +1277,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         />
       ) : (
         <SessionSummaryPanel
+          recording={recording}
           live={live}
           complete={complete}
           isStarting={isStarting}

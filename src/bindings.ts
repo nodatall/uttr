@@ -756,6 +756,9 @@ async getMeetingDisplays() : Promise<Result<MeetingDisplay[], string>> {
 async setMeetingDisplayOutline(displayId: number | null, close: boolean) : Promise<void> {
     await TAURI_INVOKE("set_meeting_display_outline", { displayId, close });
 },
+async getMeetingFeedStatus() : Promise<MeetingFeedStatus | null> {
+    return await TAURI_INVOKE("get_meeting_feed_status");
+},
 async startFullSystemAudioSession(displayId: number | null) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("start_full_system_audio_session", { displayId }) };
@@ -931,6 +934,7 @@ export type InstallAccessSnapshot = { install_id: string; device_fingerprint_has
 export type KeyboardImplementation = "tauri" | "handy_keys"
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
 export type MeetingDisplay = { id: number; name: string; thumbnail: string | null }
+export type MeetingFeedStatus = { folder: string | null; screen: ScreenStatus }
 export type ModelInfo = { id: string; name: string; description: string; filename: string; url: string | null; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; is_custom: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }
 export type ModelUnloadTimeout = "never" | "immediately" | "min_2" | "min_5" | "min_10" | "min_15" | "hour_1" | "sec_5"
@@ -939,6 +943,7 @@ export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
 export type SavedFileTranscription = { file_name: string; transcription_text: string; post_processed_text?: string | null; source_path?: string | null }
+export type ScreenStatus = "off" | "starting" | "recording" | "interrupted" | "failed" | "disconnected"
 export type ShortcutBinding = { id: string; name: string; description: string; default_binding: string; current_binding: string }
 export type SoundTheme = "marimba" | "pop" | "custom"
 export type TrialState = "new" | "trialing" | "expired" | "linked"

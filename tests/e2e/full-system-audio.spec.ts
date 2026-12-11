@@ -90,6 +90,7 @@ type FullSystemAudioTestState = {
     post_process_prompt: string | null;
     recording_source: string;
   }>;
+  meetingFeed?: { folder: string | null; screen: string };
   meetingDisplays?: Array<{
     id: number;
     name: string;
@@ -480,6 +481,8 @@ async function installBrowserMocks(
               support: e2eState.fullSystemAudio.supportStatus,
               readiness: e2eState.fullSystemAudio.readinessStatus,
             };
+          case "get_meeting_feed_status":
+            return e2eState.meetingFeed ?? null;
           case "get_meeting_displays":
             return e2eState.meetingDisplays;
           case "set_meeting_display_outline":
@@ -1013,6 +1016,56 @@ test.describe("full-system audio settings", () => {
         ),
       )
       .toBe(1);
+  });
+
+  test("copies the active feed after re-entry and reports screen loss without stopping audio", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.sessionWindowState = {
+      stage: "active",
+      title: "Live session",
+      subtitle: "",
+      progressLabel: "Recording",
+      progressValue: 0,
+      summaryText: null,
+      rawTranscriptText: null,
+      historyEntryId: null,
+    };
+    state.stopFullSystemAudioSessionEvent = {
+      ...state.sessionWindowState,
+      stage: "complete",
+    };
+    const folder =
+      "/Users/test/Library/Application Support/Uttr/recordings/meeting-123";
+    state.meetingFeed = { folder, screen: "recording" };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await expect(
+      page.getByText("Recording screen", { exact: true }),
+    ).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("live-feed.png") });
+    await page.getByRole("button", { name: /Settings/i }).click();
+    await page.getByRole("button", { name: /^Meetings$/i }).click();
+    const copy = page.getByRole("button", { name: "Copy feed folder" });
+    await copy.click();
+    await expect(page.getByText("Feed folder copied")).toBeVisible();
+    const copied = await page.evaluate(() => {
+      const mock = (
+        window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+      ).__UTTR_E2E__;
+      mock.meetingFeed!.screen = "disconnected";
+      return mock.invokedCommands.find(
+        ({ cmd }) => cmd === "plugin:clipboard-manager|write_text",
+      )?.args.text;
+    });
+    expect(copied).toBe(folder);
+    await expect(
+      page.getByText("Monitor disconnected · Audio continues"),
+    ).toBeVisible();
+    await expect(copy).toBeEnabled();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(copy).toHaveCount(0);
   });
 
   test("keeps the live meeting timer when switching tabs", async ({ page }) => {

@@ -249,9 +249,11 @@ fn build_full_system_audio_bridge() {
 
     const REAL_SWIFT_FILE: &str = "swift/full_system_audio.swift";
     const STUB_SWIFT_FILE: &str = "swift/full_system_audio_stub.swift";
+    const SCREEN_CAPTURE: &str = "swift/meeting_screen.swift";
     const DISPLAY_PICKER: &str = "swift/meeting_displays.swift";
     const BRIDGE_HEADER: &str = "swift/full_system_audio_bridge.h";
 
+    println!("cargo:rerun-if-changed={SCREEN_CAPTURE}");
     println!("cargo:rerun-if-changed={DISPLAY_PICKER}");
     println!("cargo:rerun-if-changed={REAL_SWIFT_FILE}");
     println!("cargo:rerun-if-changed={STUB_SWIFT_FILE}");
@@ -331,6 +333,7 @@ fn build_full_system_audio_bridge() {
             "-c",
             source_file,
             DISPLAY_PICKER,
+            SCREEN_CAPTURE,
             "-o",
             object_path
                 .to_str()

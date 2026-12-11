@@ -16,6 +16,7 @@ mod input;
 mod llm_client;
 mod managers;
 mod meeting_displays;
+mod meeting_feed;
 mod overlay;
 mod scribe_live;
 mod settings;
@@ -447,6 +448,7 @@ pub fn run() {
         commands::audio::set_record_full_system_audio_enabled,
         commands::audio::get_meeting_displays,
         meeting_displays::set_meeting_display_outline,
+        actions::get_meeting_feed_status,
         commands::audio::start_full_system_audio_session,
         commands::audio::stop_full_system_audio_session,
         commands::audio::set_clamshell_microphone,

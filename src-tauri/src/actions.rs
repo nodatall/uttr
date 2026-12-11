@@ -19,6 +19,7 @@ use crate::managers::model::is_cloud_model_id;
 use crate::managers::transcription::{
     is_accidental_fn_tap, DictationRequestContext, DictationTranscription, TranscriptionManager,
 };
+use crate::meeting_feed::{host_time_ns, MeetingFeed, MeetingFeedStatus, ScreenStatus};
 use crate::settings::{
     get_settings, normalize_custom_vocabulary_terms, write_settings, AppSettings,
     CleaningPromptPreset, PostProcessProvider, APPLE_INTELLIGENCE_PROVIDER_ID,
@@ -164,6 +165,8 @@ struct SessionWindowStatePayload {
 
 #[derive(Debug)]
 struct FullSystemLiveRuntime {
+    feed: Option<MeetingFeed>,
+    screen_requested: bool,
     stop_requested: AtomicBool,
     final_transcription_timed_out: AtomicBool,
     final_transcription_failed: AtomicBool,
@@ -181,6 +184,8 @@ struct FullSystemLiveRuntime {
 impl FullSystemLiveRuntime {
     fn new() -> Self {
         Self {
+            feed: None,
+            screen_requested: false,
             stop_requested: AtomicBool::new(false),
             final_transcription_timed_out: AtomicBool::new(false),
             final_transcription_failed: AtomicBool::new(false),
@@ -3738,7 +3743,33 @@ fn existing_full_system_live_start_decision(
     })
 }
 
-fn start_full_system_live_session(app: &AppHandle, binding_id: &str) -> bool {
+#[tauri::command]
+#[specta::specta]
+pub fn get_meeting_feed_status() -> Option<MeetingFeedStatus> {
+    let guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
+    let runtime = &guard.as_ref()?.runtime;
+    if runtime.stop_requested.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(match &runtime.feed {
+        Some(feed) => feed.status(),
+        None => MeetingFeedStatus {
+            folder: None,
+            screen: if runtime.screen_requested {
+                ScreenStatus::Failed
+            } else {
+                ScreenStatus::Off
+            },
+        },
+    })
+}
+
+fn start_full_system_live_session(
+    app: &AppHandle,
+    binding_id: &str,
+    origin_ns: u64,
+    display_id: Option<u32>,
+) -> bool {
     let mut guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
     if guard
         .as_ref()
@@ -3751,7 +3782,17 @@ fn start_full_system_live_session(app: &AppHandle, binding_id: &str) -> bool {
         return false;
     }
 
-    let runtime = Arc::new(FullSystemLiveRuntime::new());
+    let feed = app.path().app_data_dir().ok().and_then(|dir| {
+        MeetingFeed::start(&dir.join("recordings"), origin_ns, display_id).ok()
+    });
+    if feed.is_none() {
+        warn!("Could not start meeting feed. Continuing with audio.");
+    }
+    let runtime = Arc::new(FullSystemLiveRuntime {
+        feed,
+        screen_requested: display_id.is_some(),
+        ..FullSystemLiveRuntime::new()
+    });
     let worker_runtime = Arc::clone(&runtime);
     let worker_app = app.clone();
     let worker_binding = binding_id.to_string();
@@ -3799,6 +3840,9 @@ fn start_full_system_live_session(app: &AppHandle, binding_id: &str) -> bool {
             .runtime
             .stop_requested
             .store(true, Ordering::Relaxed);
+        if let Some(feed) = &previous.runtime.feed {
+            feed.stop_screen();
+        }
         previous.worker_handle.abort();
     }
     *guard = Some(FullSystemLiveSession {
@@ -3817,6 +3861,9 @@ fn signal_full_system_live_session_stop(binding_id: &str) {
                 .runtime
                 .stop_requested
                 .store(true, Ordering::Relaxed);
+            if let Some(feed) = &session.runtime.feed {
+                feed.stop_screen();
+            }
         }
     }
 }
@@ -3905,7 +3952,18 @@ async fn finish_full_system_live_session(
         }
     }
 
-    snapshot_full_system_live_runtime(&session.runtime)
+    let snapshot = snapshot_full_system_live_runtime(&session.runtime);
+    let discard = !snapshot.as_ref().is_some_and(should_persist_full_system_live_final);
+    let runtime = session.runtime;
+    if runtime.feed.is_some() {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if let Some(feed) = &runtime.feed {
+                feed.finish(discard);
+            }
+        })
+        .await;
+    }
+    snapshot
 }
 
 fn append_full_system_stop_tail_samples(
@@ -5428,12 +5486,14 @@ impl FullSystemTranscribeAction {
 
         let start_config = crate::full_system_audio_bridge::FullSystemAudioCaptureConfig::default();
         let recording_start_time = Instant::now();
+        let origin_ns = host_time_ns();
         let start_result = full_system_audio.start_session(&binding_id, start_config);
         let start_decision = full_system_live_start_decision(&binding_id, &start_result);
         let recording_started = start_decision.recording_started;
 
         if start_decision.initialize_live_runtime {
-            start_full_system_live_session(app, &binding_id);
+            let requested_screen = display_id.filter(|_| start_result.new_session_started);
+            start_full_system_live_session(app, &binding_id, origin_ns, requested_screen);
         }
 
         if start_decision.perform_start_side_effects {
