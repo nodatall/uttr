@@ -44,6 +44,7 @@ pub enum ScreenStatus {
     Off,
     Starting,
     Recording,
+    VideoFailed,
     Interrupted,
     Failed,
     Disconnected,
@@ -113,9 +114,11 @@ impl Publisher {
                 json!({"type":"screen_start","capture_ms":ms})
             }
             2 if !bytes.is_empty() => {
-                if !self.video_failed.load(Ordering::Relaxed) {
-                    *self.screen.lock().unwrap() = ScreenStatus::Recording;
+                let mut screen = self.screen.lock().unwrap();
+                if matches!(*screen, ScreenStatus::Interrupted) {
+                    *screen = ScreenStatus::Recording;
                 }
+                drop(screen);
                 self.publish(Message::Image(ms, bytes.to_vec()));
                 return;
             }
@@ -140,7 +143,6 @@ impl Publisher {
             }
             9 => {
                 self.video_failed.store(true, Ordering::Relaxed);
-                *self.screen.lock().unwrap() = ScreenStatus::Failed;
                 json!({"type":"video_error","capture_ms":ms})
             }
             _ => {
@@ -310,10 +312,17 @@ impl MeetingFeed {
     }
 
     pub fn status(&self) -> MeetingFeedStatus {
+        // Movie finalization can fail even after screen capture has ended.
+        let screen = match *self.publisher.screen.lock().unwrap() {
+            ScreenStatus::Recording if self.publisher.video_failed.load(Ordering::Relaxed) => {
+                ScreenStatus::VideoFailed
+            }
+            status => status,
+        };
         MeetingFeedStatus {
             folder: (!self.publisher.queue.failed.load(Ordering::Relaxed))
                 .then(|| self.folder.clone()),
-            screen: *self.publisher.screen.lock().unwrap(),
+            screen,
         }
     }
 
@@ -550,6 +559,32 @@ mod tests {
         other.publisher.screen_event(2, ns, 0., 0., &jpeg);
         assert!(!other.folder.exists());
         assert!(feed.folder.exists());
+    }
+
+    #[test]
+    fn video_failure_only_warns_about_screenshots_while_capture_is_active() {
+        let temp = tempfile::tempdir().unwrap();
+        for (end, status) in [(5, "off"), (6, "failed"), (7, "disconnected")] {
+            let feed = MeetingFeed::start(temp.path(), host_time_ns(), None).unwrap();
+            let send = |kind, bytes: &[u8]| {
+                feed.publisher
+                    .screen_event(kind, host_time_ns(), 0., 0., bytes);
+            };
+            let screen = || json!(feed.status().screen);
+            send(1, &[]);
+            send(9, &[]);
+            assert_eq!(screen(), "video_failed");
+            send(2, &[42]);
+            assert_eq!(screen(), "video_failed");
+            send(4, &[]);
+            assert_eq!(screen(), "interrupted");
+            send(2, &[42]);
+            assert_eq!(screen(), "video_failed");
+            send(end, &[]);
+            assert_eq!(screen(), status);
+            send(9, &[]);
+            assert_eq!(screen(), status);
+        }
     }
 
     #[test]

@@ -772,6 +772,13 @@ const MeetingFeedControls: React.FC = () => {
     recording: t("workspace.home.screenRecording", {
       defaultValue: "Recording screen",
     }),
+    video_failed: feed.folder
+      ? t("workspace.home.videoFailedWithFeed", {
+          defaultValue: "Video failed · Screenshots and audio continue",
+        })
+      : t("workspace.home.videoFailed", {
+          defaultValue: "Video failed · Audio continues",
+        }),
     interrupted: t("workspace.home.screenInterrupted", {
       defaultValue: "Screen paused · Audio continues",
     }),
@@ -782,9 +789,12 @@ const MeetingFeedControls: React.FC = () => {
       defaultValue: "Monitor disconnected · Audio continues",
     }),
   }[feed.screen];
-  const warning = ["interrupted", "failed", "disconnected"].includes(
-    feed.screen,
-  );
+  const warning = [
+    "video_failed",
+    "interrupted",
+    "failed",
+    "disconnected",
+  ].includes(feed.screen);
   return (
     <div className="flex flex-wrap items-center gap-3">
       {status && (

@@ -183,7 +183,7 @@ On macOS 15 or later, start each meeting with **Record screen** off. Turning it 
 
 Show the chosen name and offer **Change…** for multiple monitors. Cancel keeps the previous choice, including audio only. Apply the choice to one **Start**. Shortcut starts always use audio only.
 
-Keep screen status and **Copy feed folder** beside **Live summary**. If capture pauses, fails or loses its monitor, say what happened and that audio continues. In History, let a click or keyboard selection on a timed phrase seek the recording and play from that point.
+Keep screen status and **Copy feed folder** beside **Live summary**. If capture pauses, fails or loses its monitor, say what happened and that audio continues. If video fails while the feed still captures screenshots, make clear that screenshots and audio continue. In History, let a click or keyboard selection on a timed phrase seek the recording and play from that point.
 
 # Do's and Don'ts
 

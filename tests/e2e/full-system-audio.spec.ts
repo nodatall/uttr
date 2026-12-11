@@ -1058,12 +1058,34 @@ test.describe("full-system audio settings", () => {
       const mock = (
         window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
       ).__UTTR_E2E__;
-      mock.meetingFeed!.screen = "disconnected";
       return mock.invokedCommands.find(
         ({ cmd }) => cmd === "plugin:clipboard-manager|write_text",
       )?.args.text;
     });
     expect(copied).toBe(folder);
+    const updateFeed = (screen: string, path: string | null) =>
+      page.evaluate(
+        (feed) => {
+          const mock = (
+            window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+          ).__UTTR_E2E__;
+          mock.meetingFeed = feed;
+        },
+        { screen, folder: path },
+      );
+    await updateFeed("video_failed", folder);
+    await expect(
+      page.getByText("Video failed · Screenshots and audio continue"),
+    ).toBeVisible();
+    await expect(copy).toBeEnabled();
+    await page.screenshot({ path: testInfo.outputPath("video-failed.png") });
+    await updateFeed("video_failed", null);
+    await expect(
+      page.getByText("Video failed · Audio continues"),
+    ).toBeVisible();
+    await expect(page.getByText("Feed unavailable")).toBeVisible();
+    await expect(copy).toHaveCount(0);
+    await updateFeed("disconnected", folder);
     await expect(
       page.getByText("Monitor disconnected · Audio continues"),
     ).toBeVisible();
