@@ -79,3 +79,15 @@ pub fn prepare_capture(display_id: Option<u32>) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::native;
+
+    #[test]
+    fn rejects_zero_and_unknown_display_ids() {
+        for id in [0, u32::MAX] {
+            assert_eq!(unsafe { native::uttr_meeting_display_is_active(id) }, 0);
+        }
+    }
+}

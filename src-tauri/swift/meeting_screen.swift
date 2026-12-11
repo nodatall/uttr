@@ -272,9 +272,9 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self else { return }
             self.output.async {
                 guard !self.ended else { return }
+                guard meetingDisplayIsActive(self.id) else { self.end(.disconnected); return }
                 guard let content else { self.end(.failed); return }
-                guard let display = content.displays.first(where: { $0.displayID == self.id }),
-                      CGDisplayIsActive(self.id) != 0 else {
+                guard let display = content.displays.first(where: { $0.displayID == self.id }) else {
                     self.end(.disconnected)
                     return
                 }
@@ -310,7 +310,7 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         output.async {
-            self.end(CGDisplayIsActive(self.id) == 0 ? .disconnected : .failed)
+            self.end(meetingDisplayIsActive(self.id) ? .failed : .disconnected)
         }
     }
 
@@ -373,7 +373,7 @@ private final class MeetingScreen: NSObject, SCStreamOutput, SCStreamDelegate {
             video.tick(now)
         }
         guard !ended else { return }
-        guard CGDisplayIsActive(id) != 0 else { end(.disconnected); return }
+        guard meetingDisplayIsActive(id) else { end(.disconnected); return }
         guard started else {
             if now - requested > 8_000_000_000 { end(.failed) }
             return

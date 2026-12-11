@@ -153,9 +153,14 @@ public func uttrMeetingDisplayOutline(_ id: CGDirectDisplayID, _ close: Int32) {
     }
 }
 
+func meetingDisplayIsActive(_ id: CGDirectDisplayID) -> Bool {
+    // Core Graphics can return -1 for an unknown display.
+    id != 0 && CGDisplayIsActive(id) == 1
+}
+
 @_cdecl("uttr_meeting_display_is_active")
 public func uttrMeetingDisplayIsActive(_ id: CGDirectDisplayID) -> Int32 {
-    if #available(macOS 15.0, *), id != 0, CGDisplayIsActive(id) != 0,
+    if #available(macOS 15.0, *), meetingDisplayIsActive(id),
        CGPreflightScreenCaptureAccess() { return 1 }
     return 0
 }
