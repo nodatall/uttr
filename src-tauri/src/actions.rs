@@ -204,6 +204,7 @@ struct FullSystemLiveSession {
 }
 
 struct FullSystemLiveFinal {
+    recording: Option<crate::meeting_feed::MeetingRecording>,
     transcript_text: String,
     summary_text: Option<String>,
     summary_provider: Option<String>,
@@ -1973,7 +1974,14 @@ fn snapshot_full_system_live_runtime(
     let transcript_text = runtime.transcript_text.lock().unwrap().clone();
     let summary_text = runtime.summary_text.lock().unwrap().clone();
     let summary_provider = runtime.summary_provider.lock().unwrap().clone();
-    let recorded_samples = runtime.recorded_samples.lock().unwrap().clone();
+    let mut recorded_samples = std::mem::take(&mut *runtime.recorded_samples.lock().unwrap());
+    let recording = runtime.feed.as_ref().map(MeetingFeed::recording);
+    if let Some(video) = recording.filter(|recording| recording.has_video) {
+        // No source callbacks after a disconnect (or throughout silence) must
+        // still yield a full-length clock for both WAV and video playback.
+        let samples = video.duration_ns.div_ceil(meeting_speech::SAMPLE_NS) as usize;
+        recorded_samples.resize(recorded_samples.len().max(samples).max(1), 0.0);
+    }
     let chunk_count = runtime.chunk_count.load(Ordering::Relaxed);
 
     if transcript_text.trim().is_empty() && recorded_samples.is_empty() {
@@ -1981,6 +1989,7 @@ fn snapshot_full_system_live_runtime(
     }
 
     Some(FullSystemLiveFinal {
+        recording,
         transcript_text,
         summary_text,
         summary_provider,
@@ -1994,7 +2003,10 @@ fn snapshot_full_system_live_runtime(
 }
 
 fn should_persist_full_system_live_final(live_final: &FullSystemLiveFinal) -> bool {
-    !live_final.transcript_text.trim().is_empty()
+    live_final
+        .recording
+        .is_some_and(|recording| recording.has_video)
+        || !live_final.transcript_text.trim().is_empty()
         || ((live_final.final_transcription_timed_out || live_final.final_transcription_failed)
             && !live_final.recorded_samples.is_empty())
 }
@@ -2004,8 +2016,9 @@ async fn persist_full_system_live_final(
     live_final: &FullSystemLiveFinal,
 ) -> anyhow::Result<i64> {
     history_manager
-        .save_transcription(
-            live_final.recorded_samples.clone(),
+        .save_meeting(
+            live_final.recording,
+            &live_final.recorded_samples,
             live_final.transcript_text.clone(),
             live_final.summary_text.clone(),
             Some(format!(
@@ -2016,7 +2029,6 @@ async fn persist_full_system_live_final(
                     .unwrap_or_else(|| "live summary".to_string()),
                 live_final.chunk_count
             )),
-            "full_system_audio",
         )
         .await
 }
@@ -3789,20 +3801,28 @@ async fn finish_full_system_live_session(
     {
         mark_full_system_live_transcription_failure(&session.runtime, false);
     }
-    let snapshot = snapshot_full_system_live_runtime(&session.runtime);
-    let discard = !snapshot
-        .as_ref()
-        .is_some_and(should_persist_full_system_live_final);
     let runtime = session.runtime;
-    if runtime.feed.is_some() {
-        let _ = tauri::async_runtime::spawn_blocking(move || {
-            if let Some(feed) = &runtime.feed {
-                feed.finish(discard);
-            }
-        })
-        .await;
-    }
-    snapshot
+    tauri::async_runtime::spawn_blocking(move || {
+        // Fence the last frame before deciding whether this silent meeting is
+        // empty. The encoder and feed may still be draining after Stop.
+        if let Some(feed) = &runtime.feed {
+            feed.close_screen();
+        }
+        let snapshot = snapshot_full_system_live_runtime(&runtime);
+        if let Some(feed) = &runtime.feed {
+            feed.finish(
+                !snapshot
+                    .as_ref()
+                    .is_some_and(should_persist_full_system_live_final),
+            );
+        }
+        snapshot
+    })
+    .await
+    .unwrap_or_else(|error| {
+        warn!("Could not close meeting recording: {error}");
+        None
+    })
 }
 
 fn cancel_incremental_for_completion(
@@ -5451,7 +5471,10 @@ impl ShortcutAction for FullSystemTranscribeAction {
                     return;
                 }
 
-                if live_final.transcript_text.trim().is_empty() {
+                if live_final.transcript_text.trim().is_empty()
+                    && (live_final.final_transcription_timed_out
+                        || live_final.final_transcription_failed)
+                {
                     let failure_kind = if live_final.final_transcription_timed_out {
                         "final transcription timeout"
                     } else {
@@ -6978,6 +7001,35 @@ mod tests {
 
         assert!(runtime.transcript_text.lock().unwrap().is_empty());
         assert_eq!(runtime.chunk_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn silent_meeting_video_survives_stop_without_any_audio_or_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let history = HistoryManager::new_for_test(root.path()).unwrap();
+        let feed = super::MeetingFeed::start(&root.path().join("recordings"), 100, None).unwrap();
+        let folder = feed.folder.clone();
+        feed.simulate_video_stop(2_000_000_000);
+        let runtime = FullSystemLiveRuntime {
+            feed: Some(feed),
+            ..FullSystemLiveRuntime::new()
+        };
+
+        let snapshot = snapshot_full_system_live_runtime(&runtime).expect("video alone is enough");
+        assert!(should_persist_full_system_live_final(&snapshot));
+        runtime.feed.as_ref().unwrap().finish(false);
+        let id = persist_full_system_live_final(&history, &snapshot)
+            .await
+            .unwrap();
+        let row = history.get_entry_by_id(id).await.unwrap().unwrap();
+        let audio = history.get_audio_file_path(&row.file_name);
+        assert_eq!(audio, folder.with_extension("wav"));
+        assert_eq!(hound::WavReader::open(&audio).unwrap().duration(), 32_000);
+
+        std::fs::write(folder.join("recording.mp4"), b"video").unwrap();
+        history.delete_entry(id).await.unwrap();
+        assert!(!audio.exists() && !folder.exists());
+        assert!(history.get_entry_by_id(id).await.unwrap().is_none());
     }
 
     #[tokio::test]

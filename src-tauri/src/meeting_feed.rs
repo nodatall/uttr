@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc::{sync_channel, Receiver, SyncSender},
     Arc, Mutex,
 };
@@ -74,6 +74,8 @@ struct Publisher {
     queue: Arc<QueueState>,
     sender: Mutex<Option<SyncSender<(usize, Message)>>>,
     screen: Mutex<ScreenStatus>,
+    video_started: AtomicBool,
+    video_failed: AtomicBool,
 }
 
 impl Publisher {
@@ -111,7 +113,9 @@ impl Publisher {
                 json!({"type":"screen_start","capture_ms":ms})
             }
             2 if !bytes.is_empty() => {
-                *self.screen.lock().unwrap() = ScreenStatus::Recording;
+                if !self.video_failed.load(Ordering::Relaxed) {
+                    *self.screen.lock().unwrap() = ScreenStatus::Recording;
+                }
                 self.publish(Message::Image(ms, bytes.to_vec()));
                 return;
             }
@@ -130,6 +134,15 @@ impl Publisher {
                 };
                 json!({"type":"screen_end","capture_ms":ms,"reason":reason})
             }
+            8 => {
+                self.video_started.store(true, Ordering::Relaxed);
+                json!({"type":"video_start","capture_ms":ms})
+            }
+            9 => {
+                self.video_failed.store(true, Ordering::Relaxed);
+                *self.screen.lock().unwrap() = ScreenStatus::Failed;
+                json!({"type":"video_error","capture_ms":ms})
+            }
             _ => {
                 *self.screen.lock().unwrap() = ScreenStatus::Interrupted;
                 json!({"type":"gap","capture_ms":ms,"reason":"screen"})
@@ -142,15 +155,20 @@ impl Publisher {
 #[cfg(target_os = "macos")]
 mod native {
     use super::Publisher;
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void, CString};
+    use std::path::Path;
 
     extern "C" {
         fn uttr_meeting_screen_start(
             id: u32,
+            folder: *const c_char,
+            origin_ns: u64,
             callback: unsafe extern "C" fn(usize, i32, u64, f64, f64, *const u8, usize),
             context: usize,
         ) -> *mut c_void;
-        fn uttr_meeting_screen_stop(handle: *mut c_void);
+        fn uttr_meeting_screen_stop(handle: *mut c_void, ns: u64);
+        fn uttr_meeting_screen_close(handle: *mut c_void);
+        fn uttr_meeting_screen_mux(folder: *const c_char, audio: *const c_char) -> bool;
     }
 
     unsafe extern "C" fn receive(
@@ -171,21 +189,53 @@ mod native {
         (*(context as *const Publisher)).screen_event(kind, ns, x, y, bytes);
     }
 
-    pub(super) fn start(id: u32, publisher: &Publisher) -> Option<usize> {
-        let handle =
-            unsafe { uttr_meeting_screen_start(id, receive, publisher as *const _ as usize) };
+    pub(super) fn start(id: u32, folder: &Path, publisher: &Publisher) -> Option<usize> {
+        let folder = CString::new(folder.to_str()?).ok()?;
+        let handle = unsafe {
+            uttr_meeting_screen_start(
+                id,
+                folder.as_ptr(),
+                publisher.origin_ns,
+                receive,
+                publisher as *const _ as usize,
+            )
+        };
         (!handle.is_null()).then_some(handle as usize)
     }
 
-    pub(super) fn stop(handle: usize) {
-        unsafe { uttr_meeting_screen_stop(handle as *mut _) }
+    pub(super) fn stop(handle: usize, ns: u64) {
+        unsafe { uttr_meeting_screen_stop(handle as *mut _, ns) }
     }
+
+    pub(super) fn close(handle: usize) {
+        unsafe { uttr_meeting_screen_close(handle as *mut _) }
+    }
+
+    pub(crate) fn mux(folder: &Path, audio: &Path) -> bool {
+        let path = |p: &Path| CString::new(p.to_str()?).ok();
+        let (Some(folder), Some(audio)) = (path(folder), path(audio)) else {
+            return false;
+        };
+        unsafe { uttr_meeting_screen_mux(folder.as_ptr(), audio.as_ptr()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use native::mux;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MeetingRecording {
+    pub id: Uuid,
+    pub has_video: bool,
+    pub duration_ns: u64,
 }
 
 #[derive(Debug)]
 pub struct MeetingFeed {
     pub folder: PathBuf,
-    // Stable address until stop_screen fences all native callbacks.
+    id: Uuid,
+    stop_ns: AtomicU64,
+    // Stable address until close_screen fences all native callbacks.
     publisher: Arc<Publisher>,
     #[cfg(target_os = "macos")]
     capture: Mutex<Option<usize>>,
@@ -198,7 +248,11 @@ impl MeetingFeed {
         origin_ns: u64,
         display_id: Option<u32>,
     ) -> io::Result<Self> {
-        let folder = recordings_dir.join(format!("meeting-{}", Uuid::new_v4()));
+        if !recordings_dir.symlink_metadata()?.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let id = Uuid::new_v4();
+        let folder = recordings_dir.join(format!("meeting-{id}"));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
@@ -226,6 +280,8 @@ impl MeetingFeed {
             origin_ns,
             queue,
             sender: Mutex::new(Some(sender)),
+            video_started: AtomicBool::new(false),
+            video_failed: AtomicBool::new(false),
             screen: Mutex::new(if display_id.is_some() {
                 ScreenStatus::Starting
             } else {
@@ -233,13 +289,15 @@ impl MeetingFeed {
             }),
         });
         #[cfg(target_os = "macos")]
-        let capture = display_id.and_then(|id| native::start(id, &publisher));
+        let capture = display_id.and_then(|id| native::start(id, &folder, &publisher));
         #[cfg(target_os = "macos")]
         if display_id.is_some() && capture.is_none() {
             publisher.screen_event(6, host_time_ns(), 0., 0., &[]);
         }
         Ok(Self {
             folder,
+            id,
+            stop_ns: AtomicU64::new(0),
             publisher,
             #[cfg(target_os = "macos")]
             capture: Mutex::new(capture),
@@ -281,14 +339,49 @@ impl MeetingFeed {
     }
 
     pub fn stop_screen(&self) {
+        let ns = host_time_ns();
+        if self
+            .stop_ns
+            .compare_exchange(0, ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
         #[cfg(target_os = "macos")]
-        if let Some(handle) = self.capture.lock().unwrap().take() {
-            native::stop(handle);
+        if let Some(handle) = *self.capture.lock().unwrap() {
+            native::stop(handle, ns);
         }
     }
 
-    pub fn finish(&self, discard: bool) {
+    pub(crate) fn close_screen(&self) {
         self.stop_screen();
+        #[cfg(target_os = "macos")]
+        if let Some(handle) = self.capture.lock().unwrap().take() {
+            native::close(handle);
+        }
+    }
+
+    pub(crate) fn recording(&self) -> MeetingRecording {
+        MeetingRecording {
+            id: self.id,
+            has_video: self.publisher.video_started.load(Ordering::Relaxed),
+            duration_ns: self
+                .stop_ns
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.origin_ns()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_video_stop(&self, duration_ns: u64) {
+        self.publisher
+            .screen_event(8, self.origin_ns(), 0., 0., &[]);
+        self.stop_ns
+            .store(self.origin_ns() + duration_ns, Ordering::Relaxed);
+    }
+
+    pub fn finish(&self, discard: bool) {
+        self.close_screen();
         let mut writer = self.writer.lock().unwrap();
         if let Some(worker) = writer.take() {
             self.publisher.sender.lock().unwrap().take();
@@ -468,6 +561,8 @@ mod tests {
             origin_ns: host_time_ns(),
             queue: queue.clone(),
             sender: Mutex::new(Some(sender)),
+            video_started: AtomicBool::new(false),
+            video_failed: AtomicBool::new(false),
             screen: Mutex::new(ScreenStatus::Off),
         };
         for _ in 0..MAX_PENDING {

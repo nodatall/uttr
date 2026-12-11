@@ -11,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::audio_toolkit::save_wav_file;
+use crate::meeting_feed::MeetingRecording;
 
 /// Database migrations for transcription history.
 /// Each migration is applied in order. The library tracks which migrations
@@ -214,13 +215,75 @@ impl HistoryManager {
         post_process_prompt: Option<String>,
         recording_source: &str,
     ) -> Result<i64> {
-        let timestamp = Utc::now().timestamp();
-        let file_name = recording_file_name(timestamp);
-        let title = self.format_timestamp_title(timestamp);
+        self.save_recording(
+            None,
+            &audio_samples,
+            transcription_text,
+            post_processed_text,
+            post_process_prompt,
+            recording_source,
+        )
+        .await
+    }
 
-        // Save WAV file
+    pub(crate) async fn save_meeting(
+        &self,
+        recording: Option<MeetingRecording>,
+        audio_samples: &[f32],
+        transcription_text: String,
+        summary: Option<String>,
+        prompt: Option<String>,
+    ) -> Result<i64> {
+        self.save_recording(
+            recording,
+            audio_samples,
+            transcription_text,
+            summary,
+            prompt,
+            "full_system_audio",
+        )
+        .await
+    }
+
+    async fn save_recording(
+        &self,
+        recording: Option<MeetingRecording>,
+        audio_samples: &[f32],
+        transcription_text: String,
+        post_processed_text: Option<String>,
+        post_process_prompt: Option<String>,
+        recording_source: &str,
+    ) -> Result<i64> {
+        let timestamp = Utc::now().timestamp();
+        let file_name = match recording {
+            Some(recording) => format!("meeting-{}.wav", recording.id),
+            None => recording_file_name(timestamp),
+        };
+        let title = self.format_timestamp_title(timestamp);
+        if !self.recordings_dir.symlink_metadata()?.is_dir() {
+            bail!("invalid recordings directory");
+        }
         let file_path = self.recordings_dir.join(&file_name);
-        save_wav_file(file_path.clone(), &audio_samples).await?;
+        save_wav_file(file_path.clone(), audio_samples).await?;
+
+        #[cfg(target_os = "macos")]
+        if recording.is_some_and(|recording| recording.has_video) {
+            let folder = file_path.with_extension("");
+            let audio = file_path.clone();
+            let muxed = tokio::task::spawn_blocking(move || {
+                folder.symlink_metadata().is_ok_and(|m| m.is_dir())
+                    && folder
+                        .join("screen.mov")
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+                    && audio.symlink_metadata().is_ok_and(|m| m.is_file())
+                    && crate::meeting_feed::mux(&folder, &audio)
+            })
+            .await;
+            if !matches!(muxed, Ok(true)) {
+                log::warn!("Could not combine meeting tracks. Keeping original media.");
+            }
+        }
 
         // Save to database
         let entry_id = match self.save_to_database(
@@ -233,6 +296,8 @@ impl HistoryManager {
             recording_source.to_string(),
         ) {
             Ok(entry_id) => entry_id,
+            // Leave the WAV, video and feed recoverable together on DB failure.
+            Err(save_error) if recording_source == "full_system_audio" => return Err(save_error),
             Err(save_error) => {
                 if let Err(remove_error) = fs::remove_file(&file_path) {
                     error!(
@@ -601,12 +666,26 @@ fn delete_entry_and_audio_with_connection(
             bail!("refusing to roll back meeting history entry {id}");
         }
 
-        let file_path = recordings_dir.join(&file_name);
-        if file_path.exists() {
-            if let Err(e) = fs::remove_file(&file_path) {
-                error!("Failed to delete audio file {}: {}", file_name, e);
-            }
+        if !recordings_dir.symlink_metadata()?.is_dir()
+            || Path::new(&file_name)
+                .file_name()
+                .and_then(|name| name.to_str())
+                != Some(&file_name)
+            || !file_name.ends_with(".wav")
+        {
+            bail!("invalid recording file name");
         }
+        if let Some(folder) = meeting_folder(recordings_dir, &file_name) {
+            if recording_source != "full_system_audio" {
+                bail!("refusing to remove meeting files for another source");
+            }
+            // remove_dir_all does not follow symlinks. Keep the row on I/O
+            // errors so the user can retry, including after a partial delete.
+            remove_if_present(fs::remove_dir_all(folder))?;
+        } else if file_name.starts_with("meeting-") {
+            bail!("invalid meeting recording name");
+        }
+        remove_if_present(fs::remove_file(recordings_dir.join(&file_name)))?;
     }
 
     conn.execute(
@@ -614,6 +693,19 @@ fn delete_entry_and_audio_with_connection(
         params![id],
     )?;
     Ok(())
+}
+
+fn remove_if_present(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+pub(crate) fn meeting_folder(recordings_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let stem = file_name.strip_suffix(".wav")?;
+    let id = stem.strip_prefix("meeting-")?;
+    (Uuid::parse_str(id).ok()?.to_string() == id).then(|| recordings_dir.join(stem))
 }
 
 fn recording_file_name(timestamp: i64) -> String {
@@ -699,6 +791,76 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn meeting_insert_failure_preserves_audio_and_feed_for_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let feed =
+            crate::meeting_feed::MeetingFeed::start(&manager.recordings_dir, 0, None).unwrap();
+        feed.finish(false);
+        manager
+            .get_connection()
+            .unwrap()
+            .execute("DROP TABLE transcription_history", [])
+            .unwrap();
+        assert!(manager
+            .save_meeting(
+                Some(feed.recording()),
+                &[0.2; 1600],
+                "meeting".into(),
+                None,
+                None
+            )
+            .await
+            .is_err());
+        let audio = feed.folder.with_extension("wav");
+        assert_eq!(hound::WavReader::open(audio).unwrap().duration(), 1600);
+        assert!(feed.folder.join("events.jsonl").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn meeting_deletion_requires_an_exact_name_and_never_follows_links() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let feed =
+            crate::meeting_feed::MeetingFeed::start(&manager.recordings_dir, 0, None).unwrap();
+        feed.finish(false);
+        let unrelated = root.path().join("unrelated.wav");
+        fs::write(&unrelated, b"keep").unwrap();
+        let audio = feed.folder.with_extension("wav");
+        std::os::unix::fs::symlink(&unrelated, &audio).unwrap();
+        assert!(manager
+            .save_meeting(Some(feed.recording()), &[0.2], "meeting".into(), None, None)
+            .await
+            .is_err());
+        fs::remove_file(&audio).unwrap();
+
+        let id = manager
+            .save_meeting(Some(feed.recording()), &[0.2], "meeting".into(), None, None)
+            .await
+            .unwrap();
+        let conn = manager.get_connection().unwrap();
+        for invalid in ["../unrelated.wav", "meeting-unknown.wav"] {
+            conn.execute(
+                "UPDATE transcription_history SET file_name=?1 WHERE id=?2",
+                params![invalid, id],
+            )
+            .unwrap();
+            assert!(manager.delete_entry(id).await.is_err());
+            assert!(feed.folder.exists() && audio.exists());
+        }
+        conn.execute(
+            "UPDATE transcription_history SET file_name=?1 WHERE id=?2",
+            params![audio.file_name().unwrap().to_str().unwrap(), id],
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.path(), feed.folder.join("redirect")).unwrap();
+        manager.delete_entry(id).await.unwrap();
+        assert!(!feed.folder.exists() && !audio.exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
     }
 
     #[test]
