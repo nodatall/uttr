@@ -123,6 +123,7 @@ const devCsp = [
   `script-src '\''self'\'' '\''unsafe-inline'\'' ${origin}`,
   `style-src '\''self'\'' '\''unsafe-inline'\'' https://fonts.googleapis.com ${origin}`,
   "font-src '\''self'\'' https://fonts.gstatic.com data:",
+  "media-src '\''self'\'' asset: http://asset.localhost blob:",
   `img-src '\''self'\'' asset: http://asset.localhost data: blob: ${origin}`,
   "connect-src ipc: http://ipc.localhost http://localhost:* ws://localhost:*",
   "object-src '\''none'\''",

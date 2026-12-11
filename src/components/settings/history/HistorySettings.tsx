@@ -535,8 +535,14 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   const { t, i18n } = useTranslation();
   const [showCopied, setShowCopied] = useState(false);
   const displayText = entry.post_processed_text || entry.transcription_text;
-  const previewText = formatHistoryPreviewText(displayText);
   const isSession = entry.recording_source === "full_system_audio";
+  const previewText =
+    formatHistoryPreviewText(displayText) ||
+    (isSession
+      ? t("settings.history.meetingRecording", {
+          defaultValue: "Meeting recording",
+        })
+      : "");
 
   const handleLoadAudio = useCallback(
     () => getAudioUrl(entry.file_name),

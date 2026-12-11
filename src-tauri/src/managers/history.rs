@@ -5,7 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rusqlite_migration::{Migrations, M};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
@@ -609,6 +610,17 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    pub async fn get_meeting_playback(&self, id: i64) -> Option<MeetingPlayback> {
+        let entry = self.get_entry_by_id(id).await.ok()??;
+        if entry.recording_source != "full_system_audio" {
+            return None;
+        }
+        let root = self.recordings_dir.clone();
+        tokio::task::spawn_blocking(move || meeting_playback(&root, &entry.file_name))
+            .await
+            .ok()?
+    }
+
     pub async fn delete_entry(&self, id: i64) -> Result<()> {
         self.delete_entry_and_audio(id, false)
     }
@@ -702,6 +714,87 @@ fn remove_if_present(result: std::io::Result<()>) -> std::io::Result<()> {
     }
 }
 
+#[derive(Serialize, Type)]
+pub struct MeetingPlayback {
+    video_path: Option<String>,
+    audio_path: Option<String>,
+    turns: Vec<MeetingTurn>,
+}
+
+#[derive(Serialize, Deserialize, Type)]
+struct MeetingTurn {
+    source: String,
+    start_ms: u32,
+    end_ms: u32,
+    approximate: bool,
+    text: String,
+}
+
+fn meeting_playback(root: &Path, file_name: &str) -> Option<MeetingPlayback> {
+    let folder = meeting_folder(root, file_name)?;
+    if !root.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let audio = root.join(file_name);
+    let video = folder.join("recording.mp4");
+    let events = folder.join("events.jsonl");
+    let has_folder = folder.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let has_video = has_folder && video.symlink_metadata().is_ok_and(|m| m.is_file());
+    let has_audio = audio.symlink_metadata().is_ok_and(|m| m.is_file());
+    if !has_video && !has_audio {
+        return None;
+    }
+    let turns = if has_folder && events.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        File::open(events)
+            .map(read_meeting_turns)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Some(MeetingPlayback {
+        video_path: has_video.then(|| video.to_string_lossy().into_owned()),
+        audio_path: has_audio.then(|| audio.to_string_lossy().into_owned()),
+        turns,
+    })
+}
+
+fn read_meeting_turns(file: File) -> Vec<MeetingTurn> {
+    // Stream the feed, bounding even a damaged line. Only complete, final
+    // speech events can supply timing. Media paths never come from the feed.
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut turns = Vec::new();
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(256 * 1024)
+            .read_until(b'\n', &mut line)
+            .is_err()
+            || !line.ends_with(b"\n")
+        {
+            break;
+        }
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if event["type"] != "transcript" || event["final"] != true {
+            continue;
+        }
+        let Ok(turn) = serde_json::from_value::<MeetingTurn>(event) else {
+            continue;
+        };
+        if matches!(turn.source.as_str(), "microphone" | "system_audio")
+            && turn.start_ms < turn.end_ms
+            && !turn.text.trim().is_empty()
+        {
+            turns.push(turn);
+        }
+    }
+    turns.sort_by_key(|turn| turn.start_ms);
+    turns
+}
+
 pub(crate) fn meeting_folder(recordings_dir: &Path, file_name: &str) -> Option<PathBuf> {
     let stem = file_name.strip_suffix(".wav")?;
     let id = stem.strip_prefix("meeting-")?;
@@ -791,6 +884,99 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn meeting_playback_uses_only_the_saved_meetings_final_speech_and_media() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let file = format!("meeting-{}.wav", Uuid::new_v4());
+        let audio = manager.get_audio_file_path(&file);
+        let folder = audio.with_extension("");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&audio, b"audio").unwrap();
+        fs::write(folder.join("recording.mp4"), b"video").unwrap();
+        let row = |name: &str, source: &str| {
+            manager
+                .save_to_database(
+                    name.into(),
+                    1,
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                    source.into(),
+                )
+                .unwrap()
+        };
+        for id in [
+            0,
+            row(&file, "dictation"),
+            row(&format!("../{file}"), "full_system_audio"),
+            row("meeting-other.wav", "full_system_audio"),
+        ] {
+            assert!(manager.get_meeting_playback(id).await.is_none());
+        }
+        let id = row(&file, "full_system_audio");
+        let mut events = String::from("malformed\n");
+        let turn = serde_json::json!({"type":"transcript","final":true,"source":"microphone","text":"first","start_ms":10,"end_ms":200,"approximate":false});
+        for fields in [
+            serde_json::json!({"source":"system_audio","text":"second","start_ms":1250,"end_ms":1800,"approximate":true}),
+            serde_json::json!({"type":"image","path":"../../other"}),
+            serde_json::json!({"final":false}),
+            serde_json::json!({"source":"other"}),
+            serde_json::json!({"start_ms":-1}),
+            serde_json::json!({"start_ms":201}),
+            serde_json::json!({"end_ms":u64::MAX}),
+            serde_json::json!({}),
+        ] {
+            let mut event = turn.clone();
+            event
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            events.push_str(&format!("{event}\n"));
+        }
+        events.push_str(&turn.to_string()); // Missing newline at an interrupted write.
+        fs::write(folder.join("events.jsonl"), events).unwrap();
+        let playback = manager.get_meeting_playback(id).await.unwrap();
+        assert_eq!(playback.audio_path.as_deref(), audio.to_str());
+        assert_eq!(
+            playback.video_path.as_deref(),
+            folder.join("recording.mp4").to_str()
+        );
+        assert_eq!(playback.turns.len(), 2);
+        assert_eq!(playback.turns[0].text, "first");
+        assert!(playback.turns[1].approximate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn meeting_playback_rejects_links_and_keeps_regular_wav_fallback() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("recordings");
+        let file = format!("meeting-{}.wav", Uuid::new_v4());
+        let folder = root.join(&file).with_extension("");
+        fs::create_dir_all(&folder).unwrap();
+        let audio = root.join(&file);
+        fs::write(&audio, b"audio").unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        assert!(meeting_playback(&alias, &file).is_none());
+        symlink(&audio, folder.join("recording.mp4")).unwrap();
+        let outside = temp.path().join("outside");
+        fs::write(&outside, br#"{"type":"transcript","final":true,"source":"microphone","text":"outside","start_ms":10,"end_ms":200,"approximate":false}
+"#).unwrap();
+        symlink(&outside, folder.join("events.jsonl")).unwrap();
+        let playback = meeting_playback(&root, &file).unwrap();
+        assert!(playback.video_path.is_none() && playback.turns.is_empty());
+        fs::remove_file(&audio).unwrap();
+        symlink(&outside, &audio).unwrap();
+        fs::rename(&folder, temp.path().join("old")).unwrap();
+        fs::write(temp.path().join("recording.mp4"), b"outside").unwrap();
+        symlink(temp.path(), &folder).unwrap();
+        assert!(meeting_playback(&root, &file).is_none());
     }
 
     #[tokio::test]

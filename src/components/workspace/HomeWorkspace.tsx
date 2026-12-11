@@ -6,6 +6,7 @@ import React, {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { platform, version } from "@tauri-apps/plugin-os";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -24,7 +25,11 @@ import { toast } from "sonner";
 import { commands } from "@/bindings";
 import { Button } from "@/components/ui/Button";
 import { HistorySettings } from "@/components/settings/history/HistorySettings";
-import type { HistoryEntry, MeetingFeedStatus } from "@/bindings";
+import type {
+  HistoryEntry,
+  MeetingFeedStatus,
+  MeetingPlayback,
+} from "@/bindings";
 import { MeetingScreen, type ScreenChoice } from "./MeetingScreen";
 
 export type SessionWindowStage =
@@ -821,11 +826,11 @@ interface SessionSummaryPanelProps {
   live: boolean;
   complete: boolean;
   isStarting: boolean;
-  hasRawTranscript: boolean;
+  historyEntryId?: number | null;
+  rawTranscript: string;
   sessionBody: string;
   summaryPreamble: string;
   summarySections: SummarySection[];
-  onOpenRawTranscript: () => void;
 }
 
 const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
@@ -833,13 +838,31 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
   live,
   complete,
   isStarting,
-  hasRawTranscript,
+  historyEntryId,
+  rawTranscript,
   sessionBody,
   summaryPreamble,
   summarySections,
-  onOpenRawTranscript,
 }) => {
   const { t } = useTranslation();
+  const [playback, setPlayback] = useState<MeetingPlayback | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+
+  useEffect(() => {
+    if (!complete || historyEntryId == null) return;
+    let active = true;
+    commands
+      .getMeetingPlayback(historyEntryId)
+      .then((result) => {
+        if (active) setPlayback(result);
+      })
+      .catch(() => {
+        // The saved transcript is still available without the local files.
+      });
+    return () => {
+      active = false;
+    };
+  }, [complete, historyEntryId]);
 
   return (
     <div className="grid gap-4">
@@ -860,19 +883,35 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
                 </div>
               )}
               {recording && <MeetingFeedControls />}
-              {complete && hasRawTranscript && (
+              {complete && (rawTranscript || playback) && (
                 <Button
                   type="button"
                   variant="secondary"
                   size="sm"
-                  onClick={onOpenRawTranscript}
+                  onClick={() => setReviewOpen(true)}
                   className="flex items-center gap-2 rounded-full"
                 >
-                  <FileText className="h-3.5 w-3.5" />
+                  {playback ? (
+                    <Play className="h-3.5 w-3.5" />
+                  ) : (
+                    <FileText className="h-3.5 w-3.5" />
+                  )}
                   <span>
-                    {t("workspace.home.viewRawTranscript", {
-                      defaultValue: "Raw transcript",
-                    })}
+                    {playback?.video_path
+                      ? rawTranscript
+                        ? t("workspace.home.videoTranscript", {
+                            defaultValue: "Raw transcript and video",
+                          })
+                        : t("workspace.home.watchRecording", {
+                            defaultValue: "Watch recording",
+                          })
+                      : rawTranscript
+                        ? t("workspace.home.viewRawTranscript", {
+                            defaultValue: "Raw transcript",
+                          })
+                        : t("workspace.home.playRecording", {
+                            defaultValue: "Play recording",
+                          })}
                   </span>
                 </Button>
               )}
@@ -934,22 +973,157 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
           </div>
         )}
       </section>
+      {complete && reviewOpen && (
+        <RawTranscriptDialog
+          rawTranscript={rawTranscript}
+          playback={playback}
+          onClose={() => setReviewOpen(false)}
+        />
+      )}
     </div>
+  );
+};
+
+const MeetingPlayer = ({
+  playback,
+  children,
+}: React.PropsWithChildren<{
+  playback: MeetingPlayback | null;
+}>) => {
+  const { t } = useTranslation();
+  const media = useRef<HTMLMediaElement | null>(null);
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [audioFailed, setAudioFailed] = useState(false);
+  const [position, setPosition] = useState(0);
+  const [duration, setDuration] = useState(0);
+  if (!playback) return children;
+
+  const video = !videoFailed && playback.video_path;
+  const path = video || (!audioFailed && playback.audio_path);
+  const Player = video ? "video" : "audio";
+  const seek = (startMs: number) => {
+    const player = media.current;
+    if (!player) return;
+    player.currentTime = startMs / 1000;
+    void player.play().catch((error) => {
+      if (error.name !== "AbortError") {
+        toast.error(
+          t("workspace.home.playFailed", {
+            defaultValue: "Could not play the recording.",
+          }),
+        );
+      }
+    });
+  };
+
+  return (
+    <>
+      {path && (
+        <Player
+          ref={(element) => {
+            media.current = element;
+          }}
+          src={convertFileSrc(path, "asset")}
+          controls
+          playsInline
+          preload="metadata"
+          className={
+            video
+              ? "max-h-[40vh] w-full shrink-0 bg-black"
+              : "w-full shrink-0 px-5 pt-3"
+          }
+          onLoadedMetadata={(event) =>
+            setDuration(event.currentTarget.duration * 1000)
+          }
+          onTimeUpdate={(event) =>
+            setPosition(event.currentTarget.currentTime * 1000)
+          }
+          onError={() => {
+            setDuration(0);
+            if (video) setVideoFailed(true);
+            else setAudioFailed(true);
+          }}
+        />
+      )}
+      {!path && (
+        <p role="alert" className="p-5 text-sm text-amber-200">
+          {t("workspace.home.playFailed", {
+            defaultValue: "Could not play the recording.",
+          })}
+        </p>
+      )}
+      {path && playback.turns.length > 0 ? (
+        <div className="overflow-auto p-3">
+          {playback.turns.map((turn, index) => {
+            const active = position >= turn.start_ms && position < turn.end_ms;
+            return (
+              <button
+                key={index}
+                type="button"
+                data-start-ms={turn.start_ms}
+                disabled={turn.start_ms >= duration}
+                onClick={() => seek(turn.start_ms)}
+                aria-current={active ? "time" : undefined}
+                className="grid w-full cursor-pointer grid-cols-[6rem_minmax(0,1fr)] gap-3 rounded-xl px-3 py-2 text-left text-sm hover:bg-white/[0.045] focus-visible:outline-logo-primary disabled:cursor-default disabled:opacity-60 aria-[current=time]:bg-logo-primary/10"
+              >
+                <span className="flex flex-col text-xs leading-5 text-text/60">
+                  <span
+                    className={
+                      turn.source === "microphone"
+                        ? "font-semibold text-logo-primary"
+                        : "font-semibold text-text/85"
+                    }
+                  >
+                    {turn.source === "microphone" ? "Me" : "Them"}
+                  </span>
+                  <span className="tabular-nums">
+                    {formatElapsedTime(turn.start_ms)}
+                  </span>
+                  {turn.approximate &&
+                    t("workspace.home.approximate", {
+                      defaultValue: "Approximate",
+                    })}
+                </span>
+                <span className="whitespace-pre-wrap break-words leading-6 text-text/85">
+                  {turn.text}
+                </span>
+              </button>
+            );
+          })}
+          {children && (
+            <details className="mt-2 border-t border-white/8">
+              <summary className="cursor-pointer px-3 py-2 text-sm text-text/70">
+                {t("workspace.home.fullTranscript", {
+                  defaultValue: "Full transcript",
+                })}
+              </summary>
+              {children}
+            </details>
+          )}
+        </div>
+      ) : (
+        children
+      )}
+    </>
   );
 };
 
 interface RawTranscriptDialogProps {
   rawTranscript: string;
-  labeledTranscriptTurns: RawTranscriptTurn[];
+  playback: MeetingPlayback | null;
   onClose: () => void;
 }
 
 const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
   rawTranscript,
-  labeledTranscriptTurns,
+  playback,
   onClose,
 }) => {
   const { t } = useTranslation();
+  const labeledTranscriptTurns = useMemo(
+    () => parseLabeledRawTranscript(rawTranscript),
+    [rawTranscript],
+  );
   const [copied, setCopied] = useState(false);
   const copiedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
@@ -1016,77 +1190,100 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
               id="raw-transcript-title"
               className="text-base font-semibold text-text"
             >
-              {t("workspace.home.rawTranscriptTitle", {
-                defaultValue: "Raw transcript",
-              })}
+              {rawTranscript
+                ? t("workspace.home.rawTranscriptTitle", {
+                    defaultValue: "Raw transcript",
+                  })
+                : t("settings.history.meetingRecording", {
+                    defaultValue: "Meeting recording",
+                  })}
             </h2>
-            <p className="text-xs text-text/50">
-              {t("workspace.home.rawTranscriptDescription", {
-                defaultValue: "Unedited text captured from the session audio.",
-              })}
-            </p>
+            {rawTranscript && (
+              <p className="text-xs text-text/50">
+                {playback?.turns.length
+                  ? t("workspace.home.seekTranscript", {
+                      defaultValue: "Select a line to play from that point.",
+                    })
+                  : t("workspace.home.rawTranscriptDescription", {
+                      defaultValue:
+                        "Unedited text captured from the session audio.",
+                    })}
+              </p>
+            )}
           </div>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={copyRawTranscript}
-              data-copy-state={copied ? "copied" : "idle"}
-              className={`group grid h-9 w-9 cursor-pointer place-items-center rounded-full border transition-all duration-150 ${
-                copied
-                  ? "border-logo-primary/35 bg-logo-primary/12 text-logo-primary shadow-[inset_0_0_0_1px_rgba(103,215,163,0.12)]"
-                  : "border-white/10 bg-white/[0.04] text-text/70 hover:border-white/20 hover:bg-white/[0.09] hover:text-text"
-              }`}
-              aria-label={t("workspace.home.copyRawTranscript", {
-                defaultValue: "Copy raw transcript",
-              })}
-            >
-              <Copy
-                className={`h-4 w-4 transition-transform duration-150 ${
-                  copied ? "scale-110" : "group-hover:scale-110"
+            {rawTranscript && (
+              <button
+                type="button"
+                onClick={copyRawTranscript}
+                data-copy-state={copied ? "copied" : "idle"}
+                className={`group grid h-9 w-9 cursor-pointer place-items-center rounded-full border transition-all duration-150 ${
+                  copied
+                    ? "border-logo-primary/35 bg-logo-primary/12 text-logo-primary shadow-[inset_0_0_0_1px_rgba(103,215,163,0.12)]"
+                    : "border-white/10 bg-white/[0.04] text-text/70 hover:border-white/20 hover:bg-white/[0.09] hover:text-text"
                 }`}
-              />
-            </button>
+                aria-label={t("workspace.home.copyRawTranscript", {
+                  defaultValue: "Copy raw transcript",
+                })}
+              >
+                <Copy
+                  className={`h-4 w-4 transition-transform duration-150 ${
+                    copied ? "scale-110" : "group-hover:scale-110"
+                  }`}
+                />
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
               className="grid h-9 w-9 cursor-pointer place-items-center rounded-full border border-white/10 bg-white/[0.04] text-text/70 transition hover:bg-white/[0.08] hover:text-text"
-              aria-label={t("workspace.home.closeRawTranscript", {
-                defaultValue: "Close raw transcript",
-              })}
+              aria-label={
+                rawTranscript
+                  ? t("workspace.home.closeRawTranscript", {
+                      defaultValue: "Close raw transcript",
+                    })
+                  : t("workspace.home.closeRecording", {
+                      defaultValue: "Close recording",
+                    })
+              }
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
-        <div className="overflow-auto p-5">
-          {labeledTranscriptTurns.length > 0 ? (
-            <div className="grid gap-4">
-              {labeledTranscriptTurns.map((turn, index) => (
-                <article
-                  key={`${turn.speaker}-${index}`}
-                  className="grid grid-cols-[4.25rem_minmax(0,1fr)] items-start gap-3 max-sm:grid-cols-1 max-sm:gap-2"
-                >
-                  <span
-                    className={`inline-grid min-h-7 place-items-center justify-self-start rounded-full border px-3 text-xs font-semibold ${
-                      turn.speaker === "Me"
-                        ? "border-logo-primary/25 bg-logo-primary/12 text-logo-primary"
-                        : "border-white/10 bg-white/[0.045] text-text/68"
-                    }`}
-                  >
-                    {turn.speaker}
-                  </span>
-                  <p className="whitespace-pre-wrap text-sm leading-7 text-text/72">
-                    {turn.text}
-                  </p>
-                </article>
-              ))}
+        <MeetingPlayer playback={playback}>
+          {rawTranscript && (
+            <div className="overflow-auto p-5">
+              {labeledTranscriptTurns.length > 0 ? (
+                <div className="grid gap-4">
+                  {labeledTranscriptTurns.map((turn, index) => (
+                    <article
+                      key={`${turn.speaker}-${index}`}
+                      className="grid grid-cols-[4.25rem_minmax(0,1fr)] items-start gap-3 max-sm:grid-cols-1 max-sm:gap-2"
+                    >
+                      <span
+                        className={`inline-grid min-h-7 place-items-center justify-self-start rounded-full border px-3 text-xs font-semibold ${
+                          turn.speaker === "Me"
+                            ? "border-logo-primary/25 bg-logo-primary/12 text-logo-primary"
+                            : "border-white/10 bg-white/[0.045] text-text/68"
+                        }`}
+                      >
+                        {turn.speaker}
+                      </span>
+                      <p className="whitespace-pre-wrap text-sm leading-7 text-text/72">
+                        {turn.text}
+                      </p>
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                <p className="whitespace-pre-wrap text-sm leading-7 text-text/72">
+                  {rawTranscript}
+                </p>
+              )}
             </div>
-          ) : (
-            <p className="whitespace-pre-wrap text-sm leading-7 text-text/72">
-              {rawTranscript}
-            </p>
           )}
-        </div>
+        </MeetingPlayer>
       </div>
     </div>
   );
@@ -1103,7 +1300,6 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     pending: null,
   });
   const [screen, setScreen] = useState<ScreenChoice | null>(null);
-  const [isTranscriptModalOpen, setIsTranscriptModalOpen] = useState(false);
   const [selectedMeetingView, setSelectedMeetingView] =
     useState<MeetingView>("record");
   const { recordingStartedAt, recordingStoppedAt, clockNow } = sessionClock;
@@ -1126,25 +1322,24 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
           ? t("workspace.home.complete", { defaultValue: "Complete" })
           : t("workspace.home.readyTitle", { defaultValue: "Ready to start" }));
   const rawTranscript = sessionState.rawTranscriptText?.trim() ?? "";
-  const hasRawTranscript = rawTranscript.length > 0;
   const sessionBody =
     sessionState.summaryText?.trim() ||
-    (complete
-      ? t("workspace.home.summaryUnavailable", {
-          defaultValue:
-            "Summary is unavailable for this session. Open the raw transcript to review what was captured.",
+    (complete && !rawTranscript
+      ? t("workspace.home.noTranscript", {
+          defaultValue: "No transcript was captured for this session.",
         })
-      : t("workspace.home.liveBody", {
-          defaultValue:
-            "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
-        }));
+      : complete
+        ? t("workspace.home.summaryUnavailable", {
+            defaultValue:
+              "Summary is unavailable for this session. Open the raw transcript to review what was captured.",
+          })
+        : t("workspace.home.liveBody", {
+            defaultValue:
+              "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
+          }));
   const parsedSummary = useMemo(
     () => parseSummarySections(sessionBody),
     [sessionBody],
-  );
-  const labeledTranscriptTurns = useMemo(
-    () => parseLabeledRawTranscript(rawTranscript),
-    [rawTranscript],
   );
   const meetingView = live ? "record" : selectedMeetingView;
   const showingHistory = meetingView === "history";
@@ -1277,23 +1472,16 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         />
       ) : (
         <SessionSummaryPanel
+          key={sessionState.historyEntryId}
           recording={recording}
           live={live}
           complete={complete}
           isStarting={isStarting}
-          hasRawTranscript={hasRawTranscript}
+          historyEntryId={sessionState.historyEntryId}
+          rawTranscript={rawTranscript}
           sessionBody={sessionBody}
           summaryPreamble={parsedSummary.preamble}
           summarySections={parsedSummary.sections}
-          onOpenRawTranscript={() => setIsTranscriptModalOpen(true)}
-        />
-      )}
-
-      {isTranscriptModalOpen && hasRawTranscript && (
-        <RawTranscriptDialog
-          rawTranscript={rawTranscript}
-          labeledTranscriptTurns={labeledTranscriptTurns}
-          onClose={() => setIsTranscriptModalOpen(false)}
         />
       )}
     </div>

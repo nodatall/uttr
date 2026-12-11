@@ -853,6 +853,9 @@ async getAudioFilePath(fileName: string) : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async getMeetingPlayback(id: number) : Promise<MeetingPlayback | null> {
+    return await TAURI_INVOKE("get_meeting_playback", { id });
+},
 async deleteHistoryEntry(id: number) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("delete_history_entry", { id }) };
@@ -935,6 +938,8 @@ export type KeyboardImplementation = "tauri" | "handy_keys"
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
 export type MeetingDisplay = { id: number; name: string; thumbnail: string | null }
 export type MeetingFeedStatus = { folder: string | null; screen: ScreenStatus }
+export type MeetingPlayback = { video_path: string | null; audio_path: string | null; turns: MeetingTurn[] }
+export type MeetingTurn = { source: string; start_ms: number; end_ms: number; approximate: boolean; text: string }
 export type ModelInfo = { id: string; name: string; description: string; filename: string; url: string | null; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; is_custom: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }
 export type ModelUnloadTimeout = "never" | "immediately" | "min_2" | "min_5" | "min_10" | "min_15" | "hour_1" | "sec_5"

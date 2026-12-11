@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { MeetingPlayback } from "../../src/bindings";
 
 type SessionWindowState = {
   stage: string;
@@ -91,6 +92,7 @@ type FullSystemAudioTestState = {
     recording_source: string;
   }>;
   meetingFeed?: { folder: string | null; screen: string };
+  meetingPlayback?: Record<number, MeetingPlayback>;
   meetingDisplays?: Array<{
     id: number;
     name: string;
@@ -459,6 +461,8 @@ async function installBrowserMocks(
               : e2eState.installAccess;
           case "get_history_entries":
             return e2eState.historyEntries;
+          case "get_meeting_playback":
+            return e2eState.meetingPlayback?.[Number(args.id)] ?? null;
           case "check_custom_sounds":
             return e2eState.customSounds;
           case "get_available_microphones":
@@ -1375,6 +1379,116 @@ test.describe("full-system audio settings", () => {
           "raw session words about bitcoin confidence returning over time.",
         ),
     ).toBeVisible();
+  });
+
+  test("seeks the saved meeting video from speech and opens a silent recording", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    const meeting = {
+      id: 7,
+      file_name: "meeting.wav",
+      timestamp: 1_717_200_000,
+      saved: false,
+      title: "Session",
+      transcription_text:
+        "Me: Start here.\n\nThem: Move to the green slide.\n\nMe: Untimed closing note.",
+      post_processed_text: "Slide review",
+      post_process_prompt: null,
+      recording_source: "full_system_audio",
+    };
+    state.historyEntries = [
+      meeting,
+      {
+        ...meeting,
+        id: 8,
+        file_name: "silent.wav",
+        transcription_text: "",
+        post_processed_text: null,
+      },
+    ];
+    // Two 160x90 JPEGs each of blue, green and rose, piped in that order:
+    // ffmpeg -f image2pipe -vcodec mjpeg -framerate 1 -i pipe:0 -c:v libvpx-vp9 -pix_fmt yuv420p -g 1 meeting.webm
+    const video = "/tests/e2e/fixtures/meeting.webm";
+    state.meetingPlayback = {
+      7: {
+        video_path: video,
+        audio_path: "/meeting.wav",
+        turns: [
+          {
+            source: "microphone",
+            start_ms: 250,
+            end_ms: 1800,
+            approximate: false,
+            text: "Start here.",
+          },
+          {
+            source: "system_audio",
+            start_ms: 2250,
+            end_ms: 3900,
+            approximate: true,
+            text: "Move to the green slide.",
+          },
+        ],
+      },
+      8: { video_path: video + "?silent", audio_path: null, turns: [] },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const history = page.getByRole("button", { name: "History", exact: true });
+    await history.click();
+    await page.getByRole("button", { name: "Slide review" }).click();
+    await page
+      .getByRole("button", { name: /Raw transcript and video/i })
+      .click();
+    const dialog = page.getByRole("dialog");
+    const player = dialog.locator("video");
+    const frameColor = () =>
+      player.evaluate((media: HTMLVideoElement) => {
+        const context = document.createElement("canvas").getContext("2d")!;
+        context.drawImage(media, 0, 0);
+        const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+        return green > blue && green > red
+          ? "green"
+          : blue > red
+            ? "blue"
+            : "rose";
+      });
+    await expect(dialog.locator("audio")).toHaveCount(0);
+    const later = dialog.getByRole("button", {
+      name: /Them.*0:02.*Approximate.*green slide/,
+    });
+    await later.click();
+    await expect(later).toHaveAttribute("aria-current", "time");
+    await expect(player).toHaveJSProperty("paused", false);
+    await expect.poll(frameColor).toBe("green");
+    await page.screenshot({
+      path: testInfo.outputPath("meeting-playback.png"),
+    });
+    const earlier = dialog.getByRole("button", {
+      name: /Me.*0:00.*Start here/,
+    });
+    await earlier.press("Enter");
+    await expect(earlier).toHaveAttribute("aria-current", "time");
+    await expect.poll(frameColor).toBe("blue");
+    // A dropped feed event must not hide text retained in the history row.
+    await dialog.getByText("Full transcript", { exact: true }).click();
+    await expect(dialog.getByText("Untimed closing note.")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await history.click();
+    await page.getByRole("button", { name: "Meeting recording" }).click();
+    await page.getByRole("button", { name: "Watch recording" }).click();
+    await expect(player).toHaveAttribute("src", video + "?silent");
+    await expect(player).toHaveJSProperty("duration", 6);
+    await player.evaluate((media: HTMLVideoElement) => media.play());
+    await expect(player).toHaveJSProperty("paused", false);
+    await expect(dialog.locator("[data-start-ms]")).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: /Copy raw/i })).toHaveCount(
+      0,
+    );
+    await page.screenshot({
+      path: testInfo.outputPath("silent-recording.png"),
+    });
   });
 
   test("keeps meetings on Meetings and dictations on Transcriptions", async ({
