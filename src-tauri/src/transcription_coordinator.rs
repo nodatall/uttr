@@ -61,7 +61,6 @@ fn next_operation_id() -> OperationId {
 }
 
 /// Commands processed sequentially by the coordinator thread.
-#[derive(Clone)]
 enum Command {
     Input {
         binding_id: String,
@@ -71,6 +70,10 @@ enum Command {
         received_at: Instant,
         fn_press: Option<FnPress>,
         observed_fn_hold: Option<Duration>,
+    },
+    StartMeeting {
+        display_id: Option<u32>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     StopMeeting,
     UserCancel,
@@ -625,6 +628,10 @@ impl TranscriptionCoordinator {
                             }
                         }
                     }
+                    Command::StartMeeting { display_id, reply } => {
+                        let result = start_meeting(&app, &mut stage, display_id);
+                        let _ = reply.send(result);
+                    }
                     Command::StopMeeting => {
                         handle_meeting_stop(&app, &mut stage);
                         sync_cancel_shortcut(&app, &stage);
@@ -674,12 +681,10 @@ impl TranscriptionCoordinator {
     }
 
     fn send_with_recovery(&self, command: Command) {
-        let retry_command = command.clone();
         let mut sender = self.tx.lock().unwrap();
-
-        if sender.send(command).is_ok() {
+        let Err(mpsc::SendError(retry_command)) = sender.send(command) else {
             return;
-        }
+        };
 
         warn!("Transcription coordinator channel closed; restarting worker");
         *sender = Self::spawn_worker(self.app.clone());
@@ -729,6 +734,14 @@ impl TranscriptionCoordinator {
         });
     }
 
+    pub async fn request_meeting_start(&self, display_id: Option<u32>) -> Result<(), String> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.send_with_recovery(Command::StartMeeting { display_id, reply });
+        result
+            .await
+            .map_err(|_| "Could not start the meeting.".to_string())?
+    }
+
     pub fn request_meeting_stop(&self) {
         self.send_with_recovery(Command::StopMeeting);
     }
@@ -747,6 +760,29 @@ impl TranscriptionCoordinator {
             operation_id,
         });
     }
+}
+
+fn start_meeting(
+    app: &AppHandle,
+    stage: &mut Stage,
+    display_id: Option<u32>,
+) -> Result<(), String> {
+    if !matches!(stage, Stage::Idle) {
+        return Err("A recording or transcription is already in progress.".into());
+    }
+    let binding_id = "transcribe_full_system_audio";
+    crate::actions::FullSystemTranscribeAction::start_recording(app, binding_id, display_id)?;
+    if !app
+        .state::<Arc<FullSystemAudioSessionManager>>()
+        .is_active()
+    {
+        return Err("Could not start the meeting.".into());
+    }
+    *stage = Stage::MeetingRecording {
+        meeting: Operation::new(binding_id, "Home Start", false),
+        quick_dictation: None,
+    };
+    Ok(())
 }
 
 fn handle_meeting_stop(app: &AppHandle, stage: &mut Stage) {
@@ -783,7 +819,7 @@ fn apply_control_command(stage: &mut Stage, command: &Command) -> Vec<ControlEff
             effects.push(ControlEffect::ReleaseDictationOperation(*operation_id));
             effects
         }
-        Command::Input { .. } => Vec::new(),
+        Command::Input { .. } | Command::StartMeeting { .. } => Vec::new(),
     }
 }
 

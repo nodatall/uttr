@@ -459,7 +459,37 @@ pub async fn set_record_full_system_audio_enabled(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn start_full_system_audio_session(app: AppHandle) -> Result<(), String> {
+pub async fn get_meeting_displays(
+    app: AppHandle,
+) -> Result<Vec<crate::meeting_displays::MeetingDisplay>, String> {
+    if !crate::meeting_displays::meeting_screen_supported() {
+        return Err("Screen recording is available on macOS 15 or later.".into());
+    }
+    if !install_access_allows_premium_features(&get_install_access_snapshot(&app)) {
+        return Err(premium_feature_access_message().to_string());
+    }
+    let mut permission = full_system_audio_bridge::preflight_permission();
+    if permission != FullSystemAudioPermissionState::Granted {
+        permission = full_system_audio_bridge::request_permission();
+    }
+    if let Some(reason) =
+        readiness_reason_from_permission(&full_system_audio_support_status(), Some(permission))
+    {
+        return Err(reason);
+    }
+    let displays = crate::meeting_displays::displays().await;
+    if displays.is_empty() {
+        return Err("No monitors available. Try again or start with audio only.".into());
+    }
+    Ok(displays)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn start_full_system_audio_session(
+    app: AppHandle,
+    display_id: Option<u32>,
+) -> Result<(), String> {
     let access = refresh_entitlement_state(&app)
         .await
         .unwrap_or_else(|_| get_install_access_snapshot(&app));
@@ -477,15 +507,7 @@ pub async fn start_full_system_audio_session(app: AppHandle) -> Result<(), Strin
     let coordinator = app
         .try_state::<TranscriptionCoordinator>()
         .ok_or_else(|| "Transcription coordinator is not initialized.".to_string())?;
-    coordinator.send_input(
-        "transcribe_full_system_audio",
-        "Home Start",
-        true,
-        false,
-        None,
-    );
-
-    Ok(())
+    coordinator.request_meeting_start(display_id).await
 }
 
 trait MeetingStopRequest {

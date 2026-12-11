@@ -90,6 +90,11 @@ type FullSystemAudioTestState = {
     post_process_prompt: string | null;
     recording_source: string;
   }>;
+  meetingDisplays?: Array<{
+    id: number;
+    name: string;
+    thumbnail: string | null;
+  }>;
   startFullSystemAudioSessionEvent?: SessionWindowState;
   stopFullSystemAudioSessionEvent?: SessionWindowState;
   sessionWindowState?: SessionWindowState;
@@ -283,7 +288,7 @@ async function installBrowserMocks(
       family: "unix",
       arch: "aarch64",
       eol: "\n",
-      version: "14.0",
+      version: testState.meetingDisplays ? "15.0" : "14.0",
       exe_extension: "",
     };
     (
@@ -475,6 +480,10 @@ async function installBrowserMocks(
               support: e2eState.fullSystemAudio.supportStatus,
               readiness: e2eState.fullSystemAudio.readinessStatus,
             };
+          case "get_meeting_displays":
+            return e2eState.meetingDisplays;
+          case "set_meeting_display_outline":
+            return null;
           case "start_full_system_audio_session":
             e2eState.startedFullSystemAudioSessions += 1;
             if (e2eState.startFullSystemAudioSessionEvent) {
@@ -730,6 +739,157 @@ test.describe("full-system audio settings", () => {
     await expect(apiKeys).toBeVisible();
   });
 
+  test("confirms one monitor for one explicit meeting start only", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    const preview = (color: string) =>
+      page.evaluate((background) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 440;
+        canvas.height = 275;
+        const ctx = canvas.getContext("2d")!;
+        ctx.fillStyle = background;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(48, 36, 344, 203);
+        ctx.fillStyle = background;
+        for (const x of [68, 128, 188, 248, 308]) {
+          const height = (x % 120) + 38;
+          ctx.fillRect(x, 215 - height, 42, height);
+        }
+        return canvas.toDataURL("image/jpeg").split(",")[1];
+      }, color);
+    state.meetingDisplays = [
+      { id: 81, name: "Studio Display", thumbnail: await preview("#3169a1") },
+      { id: 42, name: "Side display", thumbnail: await preview("#377268") },
+      { id: 17, name: "Built-in Retina", thumbnail: null },
+    ];
+    state.startFullSystemAudioSessionEvent = {
+      stage: "active",
+      title: "Live session",
+      subtitle: "",
+      progressLabel: "Recording",
+      progressValue: 0,
+      summaryText: null,
+      rawTranscriptText: null,
+      historyEntryId: null,
+    };
+    state.stopFullSystemAudioSessionEvent = {
+      ...state.startFullSystemAudioSessionEvent,
+      stage: "idle",
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const toggle = page.getByRole("switch", { name: "Record screen" });
+    const dialog = page.getByRole("dialog", { name: "Choose a monitor" });
+    const confirm = dialog.getByRole("button", { name: "Select monitor" });
+    const side = dialog.getByRole("radio", { name: "Side display" });
+    const lastOutline = () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+          ).__UTTR_E2E__.invokedCommands
+            .filter(({ cmd }) => cmd === "set_meeting_display_outline")
+            .at(-1)?.args,
+      );
+    await expect(toggle).not.toBeChecked();
+    await toggle.click();
+    await expect(dialog.getByRole("radio")).toHaveCount(3);
+    await expect(confirm).toBeDisabled();
+    await expect(dialog.locator("img")).toHaveCount(2);
+    await side.hover();
+    await page.screenshot({ path: testInfo.outputPath("picker-hover.png") });
+    await expect.poll(lastOutline).toEqual({ displayId: 42, close: false });
+    await dialog.getByRole("heading").hover();
+    await expect.poll(lastOutline).toEqual({ displayId: null, close: false });
+    await side.focus();
+    await expect.poll(lastOutline).toEqual({ displayId: 42, close: false });
+    await page.keyboard.press("Escape");
+    await expect.poll(lastOutline).toEqual({ displayId: null, close: true });
+    await expect(toggle).not.toBeChecked();
+    await toggle.click();
+    await side.check();
+    await confirm.click();
+    await expect(toggle).toBeChecked();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("selected.png"),
+    });
+    await page.getByRole("button", { name: "Change…" }).click();
+    await expect(side).toBeChecked();
+    await dialog.getByRole("radio", { name: "Studio Display" }).check();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByText("Side display", { exact: true })).toBeVisible();
+    const start = page.getByRole("button", { name: "Start", exact: true });
+    await start.click();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(toggle).not.toBeChecked();
+    await start.click();
+    await expect(
+      page.getByRole("button", { name: "Stop", exact: true }),
+    ).toBeVisible();
+    expect(
+      await page.evaluate(() =>
+        (
+          window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+        ).__UTTR_E2E__.invokedCommands
+          .filter(({ cmd }) => cmd === "start_full_system_audio_session")
+          .map(({ args }) => args.displayId),
+      ),
+    ).toEqual([42, null]);
+  });
+
+  test("chooses the only monitor directly and clears it if disconnected", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.meetingDisplays = [
+      { id: 47, name: "Studio Display", thumbnail: null },
+    ];
+    state.commandFailures = {
+      start_full_system_audio_session: {
+        error:
+          "The selected monitor is unavailable. Choose another monitor or start with audio only.",
+      },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const toggle = page.getByRole("switch", { name: "Record screen" });
+    await toggle.click();
+    await expect(toggle).toBeChecked();
+    await expect(page.getByText("Studio Display")).toBeVisible();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("sole-monitor.png"),
+    });
+    await expect(page.getByRole("button", { name: "Change…" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Start", exact: true }).click();
+    await expect(
+      page.getByText(/Choose another monitor or start with audio only/),
+    ).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    await expect(
+      page.getByRole("button", { name: "Start", exact: true }),
+    ).toBeEnabled();
+  });
+
+  test("keeps video off when macOS denies screen access", async ({ page }) => {
+    const state = createTestState(false, true);
+    state.meetingDisplays = [];
+    const error =
+      "Grant Screen Recording access in System Settings to enable full-system audio recording.";
+    state.commandFailures = { get_meeting_displays: { error } };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const toggle = page.getByRole("switch", { name: "Record screen" });
+    await toggle.click();
+    await expect(page.getByText(error)).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
   test("starts a full-system session from Home without file or side cards", async ({
     page,
   }) => {
@@ -751,6 +911,9 @@ test.describe("full-system audio settings", () => {
     await expect(workspace.getByText("Past meetings")).toHaveCount(0);
     await expect(workspace.getByText("Capture")).toHaveCount(0);
     await expect(workspace.getByText("Recent surfaces")).toHaveCount(0);
+    await expect(
+      workspace.getByRole("switch", { name: "Record screen" }),
+    ).toHaveCount(0);
 
     await workspace.getByRole("button", { name: /^Start$/i }).click();
 

@@ -512,7 +512,7 @@ struct TranscribeAction {
     completion_mode: TranscriptionCompletionMode,
 }
 
-struct FullSystemTranscribeAction {
+pub(crate) struct FullSystemTranscribeAction {
     post_process: bool,
 }
 
@@ -5366,15 +5366,15 @@ impl ShortcutAction for TranscribeAction {
     }
 }
 
-impl ShortcutAction for FullSystemTranscribeAction {
-    fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+impl FullSystemTranscribeAction {
+    pub(crate) fn start_recording(
+        app: &AppHandle,
+        binding_id: &str,
+        display_id: Option<u32>,
+    ) -> Result<(), String> {
         let access = get_install_access_snapshot(app);
         if !install_access_allows_premium_features(&access) {
-            let _ = app.emit(
-                "transcription-error",
-                premium_feature_access_message().to_string(),
-            );
-            return;
+            return Err(premium_feature_access_message().to_string());
         }
 
         let start_time = Instant::now();
@@ -5413,9 +5413,10 @@ impl ShortcutAction for FullSystemTranscribeAction {
                 live_session_status,
                 start_time.elapsed().as_millis()
             );
-            return;
+            return Ok(());
         }
 
+        crate::meeting_displays::prepare_capture(display_id)?;
         let tm = app.state::<Arc<TranscriptionManager>>();
         tm.clear_cancel_request();
         let settings = get_settings(app);
@@ -5504,6 +5505,15 @@ impl ShortcutAction for FullSystemTranscribeAction {
             recording_started,
             start_time.elapsed().as_millis()
         );
+        Ok(())
+    }
+}
+
+impl ShortcutAction for FullSystemTranscribeAction {
+    fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        if let Err(message) = Self::start_recording(app, binding_id, None) {
+            let _ = app.emit("transcription-error", message);
+        }
     }
 
     fn stop(

@@ -6,6 +6,7 @@ import React, {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { platform, version } from "@tauri-apps/plugin-os";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
@@ -24,6 +25,7 @@ import { commands } from "@/bindings";
 import { Button } from "@/components/ui/Button";
 import { HistorySettings } from "@/components/settings/history/HistorySettings";
 import type { HistoryEntry } from "@/bindings";
+import { MeetingScreen, type ScreenChoice } from "./MeetingScreen";
 
 export type SessionWindowStage =
   | "idle"
@@ -999,6 +1001,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     observedState: sessionState,
     pending: null,
   });
+  const [screen, setScreen] = useState<ScreenChoice | null>(null);
   const [isTranscriptModalOpen, setIsTranscriptModalOpen] = useState(false);
   const [selectedMeetingView, setSelectedMeetingView] =
     useState<MeetingView>("record");
@@ -1049,6 +1052,11 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const isStarting = pendingAction === "start";
   const isStopping = pendingAction === "stop";
 
+  // A shortcut can start an audio-only meeting while a screen is selected.
+  useEffect(() => {
+    if (live) setScreen(null);
+  }, [live]);
+
   const handleStartSession = useCallback(async () => {
     if (live || isStarting) {
       return;
@@ -1059,7 +1067,10 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       pending: "start",
     });
     try {
-      const result = await commands.startFullSystemAudioSession();
+      setScreen(null);
+      const result = await commands.startFullSystemAudioSession(
+        screen?.id ?? null,
+      );
       if (result.status === "error") {
         setSessionAction((current) => ({ ...current, pending: null }));
         toast.error(
@@ -1082,7 +1093,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         },
       );
     }
-  }, [isStarting, live, sessionState, t]);
+  }, [isStarting, live, screen, sessionState, t]);
 
   const handleOpenMeetingEntry = useCallback(
     (entry: HistoryEntry) => {
@@ -1148,6 +1159,14 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         onSelectRecord={() => setSelectedMeetingView("record")}
         onSelectHistory={() => setSelectedMeetingView("history")}
       />
+
+      {!showingHistory &&
+        !live &&
+        !isStarting &&
+        platform() === "macos" &&
+        Number.parseInt(version(), 10) >= 15 && (
+          <MeetingScreen choice={screen} onChange={setScreen} />
+        )}
 
       {showingHistory ? (
         <HistorySettings
