@@ -6,11 +6,20 @@ const RESAMPLER_CHUNK_SIZE: usize = 512;
 
 pub struct FrameResampler {
     resampler: Option<FftFixedIn<f32>>,
+    input_hz: usize,
+    output_hz: usize,
+    isolated: Option<IsolatedRun>,
     chunk_in: usize,
     in_buf: Vec<f32>,
     frame_samples: usize,
     pending: Vec<f32>,
     failed: bool,
+}
+
+struct IsolatedRun {
+    delay: usize,
+    input: usize,
+    output: usize,
 }
 
 impl FrameResampler {
@@ -28,6 +37,9 @@ impl FrameResampler {
 
         Self {
             resampler,
+            input_hz: in_hz,
+            output_hz: out_hz,
+            isolated: None,
             chunk_in,
             in_buf: Vec::with_capacity(chunk_in),
             frame_samples,
@@ -38,6 +50,28 @@ impl FrameResampler {
 
     pub(crate) fn output_delay(&self) -> usize {
         self.resampler.as_ref().map_or(0, |r| r.output_delay())
+    }
+
+    pub(crate) fn reset(&mut self) {
+        if let Some(resampler) = &mut self.resampler {
+            resampler.reset();
+        }
+        self.in_buf.clear();
+        self.pending.clear();
+        self.failed = false;
+        self.isolated = None;
+    }
+
+    /// A private dictation cannot rely on a future recording to flush its FFT tail.
+    pub(crate) fn begin_isolated_run(&mut self) {
+        self.reset();
+        if self.resampler.is_some() {
+            self.isolated = Some(IsolatedRun {
+                delay: self.output_delay(),
+                input: 0,
+                output: 0,
+            });
+        }
     }
 
     pub fn push(&mut self, src: &[f32], mut emit: impl FnMut(&[f32])) {
@@ -56,6 +90,9 @@ impl FrameResampler {
         if self.resampler.is_none() {
             self.emit_frames(src, &mut emit);
             return;
+        }
+        if let Some(run) = &mut self.isolated {
+            run.input += src.len();
         }
 
         while !src.is_empty() {
@@ -89,18 +126,26 @@ impl FrameResampler {
     }
 
     pub fn finish_with_validity(&mut self, mut emit: impl FnMut(&[f32], Option<usize>)) {
-        // Process any remaining input samples
-        if let Some(ref mut resampler) = self.resampler {
-            if !self.in_buf.is_empty() {
-                // Pad with zeros to reach chunk size
-                self.in_buf.resize(self.chunk_in, 0.0);
-                if let Ok(out) = resampler.process(&[&self.in_buf[..]], None) {
-                    self.emit_frames(&out[0], &mut emit);
-                } else {
-                    self.failed = true;
-                }
-                // Do not resubmit this input. Rubato retains its own delayed audio.
-                self.in_buf.clear();
+        // Only isolated runs flush delayed samples. Continuous streams keep
+        // their FFT history and stop after submitting the final input chunk.
+        while !self.in_buf.is_empty()
+            || (!self.failed
+                && self
+                    .isolated
+                    .as_ref()
+                    .is_some_and(|run| run.output < run.input * self.output_hz / self.input_hz))
+        {
+            self.in_buf.resize(self.chunk_in, 0.0);
+            let out = self
+                .resampler
+                .as_mut()
+                .unwrap()
+                .process(&[&self.in_buf[..]], None);
+            self.in_buf.clear();
+            if let Ok(out) = out {
+                self.emit_frames(&out[0], &mut emit);
+            } else {
+                self.failed = true;
             }
         }
 
@@ -118,6 +163,13 @@ impl FrameResampler {
     }
 
     fn emit_frames(&mut self, mut data: &[f32], emit: &mut impl FnMut(&[f32], Option<usize>)) {
+        if let Some(run) = &mut self.isolated {
+            let skip = run.delay.min(data.len());
+            run.delay -= skip;
+            let remaining = run.input * self.output_hz / self.input_hz - run.output;
+            data = &data[skip..][..remaining.min(data.len() - skip)];
+            run.output += data.len();
+        }
         while !data.is_empty() {
             let space = self.frame_samples - self.pending.len();
             let take = space.min(data.len());

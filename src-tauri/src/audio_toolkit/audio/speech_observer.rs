@@ -233,6 +233,12 @@ pub struct SpeechObserver {
 }
 
 impl SpeechObserver {
+    #[cfg(test)]
+    pub(super) fn without_worker() -> Self {
+        let (tx, _) = mpsc::sync_channel(0);
+        Self { tx }
+    }
+
     pub fn new(model_path: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel(QUEUED_FRAMES);
         std::thread::spawn(move || run_worker(model_path, rx));
