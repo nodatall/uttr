@@ -766,18 +766,7 @@ impl AudioRecordingManager {
         from_binding_id: &str,
         to_binding_id: &str,
     ) -> bool {
-        if !self.is_recording_binding(from_binding_id) {
-            self.invalidate_analysis_for_binding(to_binding_id);
-            return false;
-        }
-
-        // Clear any audio captured for the previous owner so the borrowed
-        // recording starts from a fresh sample boundary.
-        let Some(boundary) = self.observation_boundary(
-            from_binding_id,
-            true,
-            self.analysis_for_binding(to_binding_id),
-        ) else {
+        let Some(drained) = self.observation_boundary(from_binding_id, to_binding_id, true) else {
             self.invalidate_analysis_for_binding(to_binding_id);
             warn!(
                 "Unable to borrow recording from '{}' to '{}' because the sample boundary drain failed",
@@ -785,28 +774,13 @@ impl AudioRecordingManager {
             );
             return false;
         };
-        let drained_sample_count = boundary.samples.len();
-
-        let mut state = self.state.lock().unwrap();
-        match *state {
-            RecordingState::Recording {
-                binding_id: ref active,
-            } if active == from_binding_id => {
-                *state = RecordingState::Recording {
-                    binding_id: to_binding_id.to_string(),
-                };
-                *self.recording_started_at.lock().unwrap() = Some(Instant::now());
-                info!(
-                    "Borrowed active recording binding from '{}' to '{}' after draining {} sample(s)",
-                    from_binding_id, to_binding_id, drained_sample_count
-                );
-                true
-            }
-            _ => {
-                self.invalidate_analysis_for_binding(to_binding_id);
-                false
-            }
-        }
+        info!(
+            "Borrowed active recording binding from '{}' to '{}' after draining {} sample(s)",
+            from_binding_id,
+            to_binding_id,
+            drained.len()
+        );
+        true
     }
 
     pub fn finish_borrowed_recording_and_restore(
@@ -814,34 +788,12 @@ impl AudioRecordingManager {
         borrowed_binding_id: &str,
         restore_binding_id: &str,
     ) -> Option<Vec<f32>> {
-        let is_borrowed_recording = self.is_recording_binding(borrowed_binding_id);
-        if !is_borrowed_recording {
-            return None;
-        }
-
-        let samples = self
-            .observation_boundary(borrowed_binding_id, false, None)
-            .map(|delta| delta.samples)
-            .unwrap_or_default();
-
-        let mut state = self.state.lock().unwrap();
-        match *state {
-            RecordingState::Recording {
-                binding_id: ref active,
-            } if active == borrowed_binding_id => {
-                *state = RecordingState::Recording {
-                    binding_id: restore_binding_id.to_string(),
-                };
-                *self.recording_started_at.lock().unwrap() = Some(Instant::now());
-                *self.is_recording.lock().unwrap() = true;
-                info!(
-                    "Finished borrowed recording '{}' and restored microphone binding '{}'",
-                    borrowed_binding_id, restore_binding_id
-                );
-                Some(pad_short_recording_samples(samples))
-            }
-            _ => None,
-        }
+        let samples = self.observation_boundary(borrowed_binding_id, restore_binding_id, false)?;
+        info!(
+            "Finished borrowed recording '{}' and restored microphone binding '{}'",
+            borrowed_binding_id, restore_binding_id
+        );
+        Some(pad_short_recording_samples(samples))
     }
 
     pub fn transfer_recording_binding(&self, from_binding_id: &str, to_binding_id: &str) -> bool {
@@ -912,15 +864,6 @@ impl AudioRecordingManager {
         *self.recording_started_at.lock().unwrap()
     }
 
-    pub fn is_recording_binding(&self, binding_id: &str) -> bool {
-        matches!(
-            *self.state.lock().unwrap(),
-            RecordingState::Recording {
-                binding_id: ref active
-            } if active == binding_id
-        )
-    }
-
     pub(crate) fn read_dictation_samples(
         &self,
         binding_id: &str,
@@ -982,22 +925,45 @@ impl AudioRecordingManager {
 
     fn observation_boundary(
         &self,
-        binding_id: &str,
+        from_binding_id: &str,
+        to_binding_id: &str,
         borrowed: bool,
-        analysis: Option<DictationAnalysis>,
-    ) -> Option<DrainResult> {
-        if !self.is_recording_binding(binding_id) {
+    ) -> Option<Vec<f32>> {
+        // Serialize ownership changes with Stop and cancellation across the
+        // recorder handshake. The worker never needs this lock to reply.
+        let mut state = self.state.lock().unwrap();
+        let RecordingState::Recording { binding_id } = &mut *state else {
+            return None;
+        };
+        if binding_id != from_binding_id {
             return None;
         }
-        let recorder = self.recorder.try_lock().ok()?;
-        match recorder.as_ref()?.observation_boundary(borrowed, analysis) {
-            Ok(delta) => Some(delta),
-            Err(error) => {
-                self.invalidate_analysis_for_binding(binding_id);
-                warn!("Dictation observation boundary failed: {error}");
-                None
+        let (recorder, analysis) = if borrowed {
+            (
+                self.recorder.try_lock().ok()?,
+                self.analysis_for_binding(to_binding_id),
+            )
+        } else {
+            // A concurrent drain may own the recorder briefly. Cancellation
+            // must still dispatch Restore before handing back the binding.
+            (self.recorder.lock().unwrap(), None)
+        };
+        let samples = match recorder.as_ref()?.observation_boundary(borrowed, analysis) {
+            Ok(delta) => delta.samples,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !borrowed => {
+                self.invalidate_analysis_for_binding(from_binding_id);
+                warn!("Microphone restore queued but dictation samples timed out");
+                Vec::new()
             }
-        }
+            Err(error) => {
+                self.invalidate_analysis_for_binding(from_binding_id);
+                warn!("Dictation observation boundary failed: {error}");
+                return None;
+            }
+        };
+        *binding_id = to_binding_id.to_string();
+        *self.recording_started_at.lock().unwrap() = Some(Instant::now());
+        Some(samples)
     }
 
     /// Cancel any ongoing recording without returning audio samples

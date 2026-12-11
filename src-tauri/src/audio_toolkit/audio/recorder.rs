@@ -34,7 +34,11 @@ pub type MeetingMicrophone = Arc<Mutex<Vec<MonoPacket>>>;
 enum Cmd {
     Start(Option<MeetingMicrophone>),
     StartObserved(DictationAnalysis),
-    ObservationBoundary(bool, Option<DictationAnalysis>, mpsc::Sender<DrainResult>),
+    ObservationBoundary(
+        bool,
+        Option<DictationAnalysis>,
+        mpsc::SyncSender<DrainResult>,
+    ),
     Drain(mpsc::Sender<DrainResult>),
     ReadDictation {
         operation_id: u64,
@@ -437,14 +441,17 @@ impl AudioRecorder {
         &self,
         borrowed: bool,
         analysis: Option<DictationAnalysis>,
-    ) -> Result<DrainResult, Box<dyn std::error::Error>> {
-        let (reply_tx, reply_rx) = mpsc::channel();
+    ) -> Result<DrainResult, mpsc::RecvTimeoutError> {
+        // A zero-capacity send succeeds only when recv_timeout accepts the
+        // borrow, even if the receiver is still alive after timing out.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
         let tx = self
             .cmd_tx
             .as_ref()
-            .ok_or_else(|| Error::new(std::io::ErrorKind::BrokenPipe, "Recorder is not open"))?;
-        tx.send(Cmd::ObservationBoundary(borrowed, analysis, reply_tx))?;
-        Ok(reply_rx.recv_timeout(Duration::from_millis(75))?)
+            .ok_or(mpsc::RecvTimeoutError::Disconnected)?;
+        tx.send(Cmd::ObservationBoundary(borrowed, analysis, reply_tx))
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)?;
+        reply_rx.recv_timeout(Duration::from_millis(75))
     }
 
     pub fn stop(&self) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
@@ -947,8 +954,7 @@ fn run_consumer(
                 false
             }
             Cmd::ObservationBoundary(is_borrowed, next, reply_tx) => {
-                // Ownership is explicit even when dictation analysis is disabled.
-                *accept_from_ns = (!is_borrowed).then(crate::meeting_feed::host_time_ns);
+                let resume_from_ns = (!is_borrowed).then(crate::meeting_feed::host_time_ns);
                 let mut delta = drain_recording(
                     *recording,
                     processed_samples,
@@ -964,6 +970,12 @@ fn run_consumer(
                     }
                     previous.analysis.finish();
                 }
+                // A rejected borrow leaves the meeting tap untouched. A restore
+                // always resumes it, even if the dictation samples arrived late.
+                if reply_tx.send(delta).is_err() && is_borrowed {
+                    return false;
+                }
+                *accept_from_ns = resume_from_ns;
                 if let Some(analysis) = next {
                     if *recording {
                         *observation = Some(RecordingObservation {
@@ -975,7 +987,6 @@ fn run_consumer(
                         analysis.invalidate();
                     }
                 }
-                let _ = reply_tx.send(delta);
                 false
             }
             Cmd::ReadDictation {
@@ -1168,6 +1179,43 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
+    fn meeting_microphone_keeps_recording_after_a_timed_out_borrow() {
+        use super::{run_consumer, MeetingMicrophone, MonoPacket};
+        use std::sync::mpsc;
+
+        let (input, samples) = mpsc::channel();
+        let (commands, control) = mpsc::channel();
+        let tap = MeetingMicrophone::default();
+        let mut recorder = AudioRecorder::new().unwrap();
+        recorder.cmd_tx = Some(commands);
+        recorder
+            .start_with_analysis(None, Some(tap.clone()))
+            .unwrap();
+
+        // Keep the worker stopped until the caller gives up on the queued borrow.
+        assert_eq!(
+            recorder.observation_boundary(true, None),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let worker = std::thread::spawn(move || run_consumer(16_000, None, samples, control, None));
+        recorder.drain().unwrap(); // Both queued commands have now run.
+        let capture_ns = crate::meeting_feed::host_time_ns();
+        input
+            .send(MonoPacket {
+                capture_ns,
+                sample_rate: 16_000,
+                samples: vec![0.2; 960],
+            })
+            .unwrap();
+        drop(input);
+        worker.join().unwrap();
+        let packets = tap.lock().unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].capture_ns, capture_ns);
+        assert_eq!(packets[0].samples, vec![0.2; 960]);
+    }
+
+    #[test]
     fn meeting_microphone_keeps_raw_silence_and_excludes_preroll_and_borrowed_audio() {
         use super::{run_consumer, Cmd, MeetingMicrophone, MonoPacket};
         use std::{
@@ -1198,7 +1246,7 @@ mod tests {
             processed.recv_timeout(Duration::from_secs(1)).unwrap();
         };
         let boundary = |borrowed| {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(0);
             commands
                 .send(Cmd::ObservationBoundary(borrowed, None, tx))
                 .unwrap();
@@ -1216,13 +1264,28 @@ mod tests {
         send(0, 0.8); // queued before Restore, delivered after it
         let resumed = crate::meeting_feed::host_time_ns();
         send(resumed, 0.2);
+
+        // Even if the caller has stopped waiting for dictation samples,
+        // a queued restore must still return the microphone to the meeting.
+        boundary(true);
+        send(crate::meeting_feed::host_time_ns(), 0.7);
+        let (tx, rx) = mpsc::sync_channel(0);
+        drop(rx);
+        commands
+            .send(Cmd::ObservationBoundary(false, None, tx))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        commands.send(Cmd::Drain(tx)).unwrap();
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        send(crate::meeting_feed::host_time_ns(), 0.3);
         commands.send(Cmd::Shutdown).unwrap();
         worker.join().unwrap();
         let packets = tap.lock().unwrap();
-        assert_eq!(packets.len(), 2);
+        assert_eq!(packets.len(), 3);
         assert_eq!(packets[0].samples, vec![0.0; 960]);
         assert_eq!(packets[1].capture_ns, resumed);
         assert_eq!(packets[1].samples, vec![0.2; 960]);
+        assert_eq!(packets[2].samples, vec![0.3; 960]);
     }
 
     #[test]
