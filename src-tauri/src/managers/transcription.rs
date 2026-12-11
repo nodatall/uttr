@@ -794,6 +794,30 @@ fn live_chunk_unique_audio_seconds(chunk: ChunkRange, current_chunk: u32) -> u32
     }
 }
 
+// A shortcut must not wait behind either a pending load or an active inference.
+// Only reserve the background load if we can inspect both states immediately.
+fn try_reserve_model_preload<T>(is_loading: &Mutex<bool>, engine: &Mutex<Option<T>>) -> bool {
+    let Ok(mut loading) = is_loading.try_lock() else {
+        return false;
+    };
+    if *loading {
+        return false;
+    }
+    let engine = match engine.try_lock() {
+        Ok(engine) => engine,
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            warn!("Engine mutex was poisoned by a previous panic, recovering");
+            poisoned.into_inner()
+        }
+    };
+    if engine.is_some() {
+        return false;
+    }
+    *loading = true;
+    true
+}
+
 #[derive(Clone)]
 pub struct TranscriptionManager {
     engine: Arc<Mutex<Option<LoadedEngine>>>,
@@ -1334,7 +1358,7 @@ impl TranscriptionManager {
         }
 
         let audio = prepare_transcription_audio(audio);
-        self.wait_for_loading_if_needed();
+        self.ensure_local_model_loaded();
 
         let engine_guard = self.lock_engine();
         if engine_guard.is_none() {
@@ -2311,14 +2335,30 @@ impl TranscriptionManager {
         Ok(())
     }
 
-    /// Kicks off the model loading in a background thread if it's not already loaded
+    /// Best-effort preload from the recording coordinator.
     pub fn initiate_model_load(&self) {
-        let mut is_loading = self.is_loading.lock().unwrap();
-        if *is_loading || self.is_model_loaded() {
-            return;
+        if try_reserve_model_preload(&self.is_loading, &self.engine) {
+            self.spawn_model_load();
         }
+    }
 
-        *is_loading = true;
+    /// Only blocking transcription workers may wait for a busy engine. Retry
+    /// the load decision here in case the coordinator had to skip preloading.
+    fn ensure_local_model_loaded(&self) {
+        {
+            let mut is_loading = self.is_loading.lock().unwrap();
+            if !*is_loading
+                && !self.is_model_loaded()
+                && !self.cancel_requested.load(Ordering::Relaxed)
+            {
+                *is_loading = true;
+                self.spawn_model_load();
+            }
+        }
+        self.wait_for_loading_if_needed();
+    }
+
+    fn spawn_model_load(&self) {
         let is_loading_flag = Arc::clone(&self.is_loading);
         let loading_condvar = Arc::clone(&self.loading_condvar);
         let self_clone = self.clone();
@@ -3046,8 +3086,7 @@ impl TranscriptionManager {
 
         tauri::async_runtime::spawn_blocking(move || {
             manager.update_last_activity();
-            manager.initiate_model_load();
-            manager.wait_for_loading_if_needed();
+            manager.ensure_local_model_loaded();
             let levels = audio_levels(&audio);
             let duration_ms = audio.len() as u64 / 16;
             let result = manager
@@ -3235,6 +3274,32 @@ impl Drop for TranscriptionManager {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn model_preload_skips_busy_locks_and_reserves_only_an_idle_empty_engine() {
+        let loading = Mutex::new(false);
+        let engine = Mutex::new(None);
+        for hold_engine in [false, true] {
+            thread::scope(|scope| {
+                let _loading_guard = (!hold_engine).then(|| loading.lock().unwrap());
+                let _engine_guard = hold_engine.then(|| engine.lock().unwrap());
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (loading, engine) = (&loading, &engine);
+                scope.spawn(move || {
+                    tx.send(try_reserve_model_preload(loading, engine)).unwrap();
+                });
+                // The competing lock remains held until the preload has returned.
+                assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(false));
+            });
+            assert!(!*loading.lock().unwrap());
+        }
+        *engine.lock().unwrap() = Some(());
+        assert!(!try_reserve_model_preload(&loading, &engine));
+        *engine.lock().unwrap() = None;
+        assert!(try_reserve_model_preload(&loading, &engine));
+        assert!(*loading.lock().unwrap());
+        assert!(!try_reserve_model_preload(&loading, &engine));
+    }
 
     #[test]
     fn successful_transcripts_are_not_written_to_logs() {
