@@ -20,6 +20,8 @@ interface DownloadStats {
 
 const BACKGROUND_PARAKEET_MODEL_ID = "parakeet-tdt-0.6b-v3";
 let initializePromise: Promise<void> | null = null;
+let modelRevision = 0;
+let lastSelection = Promise.resolve(true);
 
 const clearDownloadState = (
   state: Pick<
@@ -41,6 +43,7 @@ const clearDownloadState = (
 interface ModelsStore {
   models: ModelInfo[];
   currentModel: string;
+  pendingModel: string | null;
   downloadingModels: Record<string, true>;
   extractingModels: Record<string, true>;
   downloadProgress: Record<string, DownloadProgress>;
@@ -64,6 +67,7 @@ export const useModelStore = create<ModelsStore>()(
   subscribeWithSelector((set, get) => ({
     models: [],
     currentModel: "",
+    pendingModel: null,
     downloadingModels: {},
     extractingModels: {},
     downloadProgress: {},
@@ -113,9 +117,11 @@ export const useModelStore = create<ModelsStore>()(
     },
 
     loadCurrentModel: async () => {
+      if (get().pendingModel !== null) return;
+      const revision = ++modelRevision;
       try {
         const result = await commands.getCurrentModel();
-        if (result.status === "ok") {
+        if (result.status === "ok" && revision === modelRevision) {
           set({ currentModel: result.data });
         }
       } catch (err) {
@@ -123,21 +129,32 @@ export const useModelStore = create<ModelsStore>()(
       }
     },
 
-    selectModel: async (modelId: string) => {
-      try {
-        set({ error: null });
-        const result = await commands.setActiveModel(modelId);
-        if (result.status === "ok") {
+    selectModel: (modelId: string) => {
+      const { currentModel, pendingModel } = get();
+      if (modelId === pendingModel) return lastSelection;
+      if (pendingModel === null && modelId === currentModel) {
+        return Promise.resolve(true);
+      }
+
+      const revision = ++modelRevision;
+      set({ pendingModel: modelId, error: null });
+      // Persist in click order. A superseded choice still in the queue can be skipped.
+      lastSelection = lastSelection.then(async () => {
+        if (revision !== modelRevision) return true;
+        try {
+          const result = await commands.setActiveModel(modelId);
+          if (result.status === "error") throw result.error;
           set({ currentModel: modelId });
           return true;
-        } else {
-          set({ error: `Failed to switch to model: ${result.error}` });
+        } catch (err) {
+          if (revision !== modelRevision) return true;
+          set({ error: String(err) });
           return false;
+        } finally {
+          if (revision === modelRevision) set({ pendingModel: null });
         }
-      } catch (err) {
-        set({ error: `Failed to switch to model: ${err}` });
-        return false;
-      }
+      });
+      return lastSelection;
     },
 
     downloadModel: async (modelId: string) => {
@@ -389,9 +406,10 @@ export const useModelStore = create<ModelsStore>()(
           get().loadCurrentModel();
         });
 
-        listen("model-state-changed", () => {
-          get().loadModels();
-          get().loadCurrentModel();
+        listen("model-state-changed", (event) => {
+          // A unit payload signals a saved preference. Engine load/unload events
+          // have a payload and can arrive before that preference is written.
+          if (event.payload == null) void get().loadCurrentModel();
         });
 
         set({ initialized: true });

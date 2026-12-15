@@ -6,7 +6,9 @@ pub(crate) use fn_hold::FnPress;
 pub(crate) use fn_timing::FnTimingMonitor;
 
 use crate::{
-    byok_secrets, groq_client,
+    byok_secrets,
+    dictation_fallback::ProviderFailure,
+    groq_client,
     managers::{audio::AudioRecordingManager, transcription::DictationRequestContext},
     settings::AppSettings,
 };
@@ -114,7 +116,7 @@ impl Session {
             .and_then(|result| result);
         result.map_err(|reason| {
             log::warn!("Scribe finalization failed: {reason:?}");
-            anyhow::anyhow!(reason.message())
+            anyhow::Error::new(ProviderFailure::ElevenLabs(reason.message()))
         })
     }
 }
@@ -248,5 +250,60 @@ pub(crate) fn take_for_stop(operation: u64) -> Option<Session> {
 pub(crate) fn cancel(operation: u64) {
     if let Some(slot) = SESSIONS.lock().unwrap().remove(&operation) {
         slot.abort.abort();
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_scribe_session_retries_the_retained_recording_only_after_admission() {
+    use crate::dictation_fallback::{retry_with_groq, GroqFallback};
+    use crate::managers::transcription::DictationTranscription;
+
+    let samples = vec![0.1, -0.3, 0.2];
+    let groq = GroqFallback::for_recording(false);
+    for (operation, gate, admitted) in [
+        (u64::MAX - 300, LiveGate::Open, true),
+        (u64::MAX - 301, LiveGate::Fn(None), false),
+    ] {
+        spawn_session(operation, gate, Instant::now(), |finished| async move {
+            let _samples = finished.await.unwrap();
+            Err(Failure::Quota)
+        });
+        let failed = take_for_stop(operation)
+            .unwrap()
+            .finish(samples.clone())
+            .await;
+        let outcome = retry_with_groq(
+            failed.map(DictationTranscription::Text),
+            groq,
+            &samples,
+            |audio| async move {
+                assert!(admitted);
+                assert_eq!(audio, [0.1, -0.3, 0.2]);
+                Ok(DictationTranscription::Text("Recovered words".to_string()))
+            },
+        )
+        .await;
+        if admitted {
+            let (text, notice) = outcome.unwrap();
+            assert!(
+                matches!(text, DictationTranscription::Text(value) if value == "Recovered words")
+            );
+            let notice = notice.unwrap();
+            assert_eq!(
+                notice.model_id(),
+                crate::managers::model::ELEVENLABS_MODEL_SCRIBE_V3_LIVE
+            );
+            assert!(groq
+                .recovery_message(notice, Ok(true))
+                .contains("is now your dictation model"));
+        } else {
+            assert!(outcome
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("verify the Fn hold"));
+        }
+        cancel(operation);
     }
 }

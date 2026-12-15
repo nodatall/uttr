@@ -86,11 +86,13 @@ private func makeEmptyPcmBuffer(
         samples: nil,
         sample_count: 0,
         sample_rate: sampleRate,
-        channel_count: channelCount
+        channel_count: channelCount,
+        capture_ns: 0
     )
 }
 
 private func makePcmBuffer(
+    captureNs: UInt64,
     samples: [Float],
     sampleRate: Int32,
     channelCount: Int32
@@ -114,7 +116,8 @@ private func makePcmBuffer(
         samples: samplePointer,
         sample_count: UInt(samples.count),
         sample_rate: sampleRate,
-        channel_count: channelCount
+        channel_count: channelCount,
+        capture_ns: captureNs
     )
 }
 
@@ -153,6 +156,7 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
     private let stateLock = NSLock()
     private var stream: SCStream?
     private var capturedSamples: [Float] = []
+    private var captureNs: UInt64 = 0
     private var capturedSampleRate: Int32 = 0
     private var capturedChannelCount: Int32 = 0
 
@@ -217,6 +221,7 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
 
     func stop() -> UttrFullSystemAudioStopResult {
         stopStream()
+        outputQueue.sync {}
         return drain(stopped: 1)
     }
 
@@ -232,6 +237,7 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
             channelCount: snapshot.channelCount,
             frameCount: frameCount,
             pcm: makePcmBuffer(
+                captureNs: snapshot.captureNs,
                 samples: snapshot.samples,
                 sampleRate: snapshot.sampleRate,
                 channelCount: snapshot.channelCount
@@ -299,9 +305,10 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
         stateLock.unlock()
     }
 
-    private func takeSnapshot() -> (samples: [Float], sampleRate: Int32, channelCount: Int32) {
+    private func takeSnapshot() -> (captureNs: UInt64, samples: [Float], sampleRate: Int32, channelCount: Int32) {
         stateLock.lock()
         let snapshot = (
+            captureNs: captureNs,
             samples: capturedSamples,
             sampleRate: capturedSampleRate,
             channelCount: max(capturedChannelCount, 1)
@@ -351,6 +358,9 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
             return
         }
 
+        // The AudioBufferList borrows memory owned by this retained block.
+        // Keep it alive until the channel copies have completed in release builds.
+        defer { withExtendedLifetime(blockBuffer) {} }
         let frameCount = Int(CMSampleBufferGetNumSamples(sampleBuffer))
         guard frameCount > 0 else {
             return
@@ -359,9 +369,11 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
         let formatFlags = streamDescription.mFormatFlags
         let bitsPerChannel = Int(streamDescription.mBitsPerChannel)
         let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
-        guard !buffers.isEmpty else {
-            return
-        }
+        guard !buffers.isEmpty,
+              buffers.count == 1 || buffers.count == channelCount,
+              buffers.allSatisfy({ Int($0.mDataByteSize) >=
+                  frameCount * (buffers.count == 1 ? channelCount : 1) * (bitsPerChannel / 8)
+              }) else { return }
 
         let samples: [Float]
         if buffers.count > 1 {
@@ -387,7 +399,21 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
 
         emitLiveLevels(samples: samples)
 
+        // Preserve the first frame's host time plus any discontinuity inside
+        // this drain. Between drains Rust uses the same clock as the video.
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isNumeric, pts.value >= 0 else { return }
+        let ns = UInt64(CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .default).value)
         stateLock.lock()
+        if capturedSamples.isEmpty {
+            captureNs = ns
+        } else if ns >= captureNs {
+            let offset = Int((Double(ns - captureNs) * streamDescription.mSampleRate / 1e9).rounded())
+            let missing = offset - capturedSamples.count / channelCount
+            if missing > 0 {
+                capturedSamples.append(contentsOf: repeatElement(0, count: missing * channelCount))
+            }
+        }
         capturedSamples.append(contentsOf: samples)
         if capturedSampleRate == 0 {
             capturedSampleRate = Int32(streamDescription.mSampleRate.rounded())

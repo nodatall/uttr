@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import type { MeetingPlayback } from "../../src/bindings";
 
 type SessionWindowState = {
   stage: string;
@@ -14,6 +15,7 @@ type SessionWindowState = {
 type FullSystemAudioTestState = {
   useSettingsIpc?: boolean;
   savedElevenLabsKey?: boolean;
+  holdTurboSave?: boolean;
   settings: {
     record_full_system_audio: boolean;
     always_on_microphone: boolean;
@@ -79,6 +81,7 @@ type FullSystemAudioTestState = {
   }>;
   startedFullSystemAudioSessions: number;
   stoppedFullSystemAudioSessions: number;
+  historyDelayMs?: number;
   historyEntries: Array<{
     id: number;
     file_name: string;
@@ -89,6 +92,14 @@ type FullSystemAudioTestState = {
     post_processed_text: string | null;
     post_process_prompt: string | null;
     recording_source: string;
+    has_video?: boolean;
+  }>;
+  meetingFeed?: { folder: string | null; screen: string };
+  meetingPlayback?: Record<number, MeetingPlayback>;
+  meetingDisplays?: Array<{
+    id: number;
+    name: string;
+    thumbnail: string | null;
   }>;
   startFullSystemAudioSessionEvent?: SessionWindowState;
   stopFullSystemAudioSessionEvent?: SessionWindowState;
@@ -240,6 +251,7 @@ async function installBrowserMocks(
     >();
     let nextCallbackId = 1;
     let nextEventId = 1;
+    let turboSaveInProgress = false;
     const hasElevenLabsKey = () =>
       localStorage.getItem("mock-elevenlabs-saved") === null
         ? Boolean(testState.savedElevenLabsKey)
@@ -283,7 +295,7 @@ async function installBrowserMocks(
       family: "unix",
       arch: "aarch64",
       eol: "\n",
-      version: "14.0",
+      version: testState.meetingDisplays ? "15.0" : "14.0",
       exe_extension: "",
     };
     (
@@ -354,17 +366,45 @@ async function installBrowserMocks(
             return null;
           case "plugin:clipboard-manager|write_text":
             return null;
-          case "get_current_model":
-            return (
+          case "get_current_model": {
+            const saved =
               localStorage.getItem("mock-selected-model") ??
-              "parakeet-tdt-0.6b-v3"
-            );
+              "parakeet-tdt-0.6b-v3";
+            if (turboSaveInProgress) {
+              // Deliver an engine-triggered read after the new preference has been committed.
+              await new Promise((resolve) =>
+                window.addEventListener("release-stale-model", resolve, {
+                  once: true,
+                }),
+              );
+            }
+            return saved;
+          }
           case "set_active_model":
+            if (
+              e2eState.holdTurboSave &&
+              args.modelId === "groq-whisper-large-v3-turbo"
+            ) {
+              await new Promise((resolve) =>
+                window.addEventListener("commit-model", resolve, {
+                  once: true,
+                }),
+              );
+              turboSaveInProgress = true;
+            }
+            if (args.modelId !== "elevenlabs-scribe-v3-live") {
+              dispatchTauriEvent("model-state-changed", {
+                event_type: "loading_started",
+                model_id: args.modelId,
+              });
+            }
             localStorage.setItem("mock-selected-model", String(args.modelId));
+            turboSaveInProgress = false;
             dispatchTauriEvent("settings-changed", {
               setting: "scribe_live_dictation",
               value: args.modelId === "elevenlabs-scribe-v3-live",
             });
+            dispatchTauriEvent("model-state-changed", null);
             return null;
           case "get_post_process_api_key_statuses":
             return { elevenlabs: hasElevenLabsKey() };
@@ -405,14 +445,14 @@ async function installBrowserMocks(
                   "Higher quality.",
                 ],
                 [
-                  "groq-whisper-large-v3-turbo",
-                  "Groq Whisper Large V3 Turbo",
-                  "Extremely fast.",
-                ],
-                [
                   "openai-gpt-4o-transcribe",
                   "OpenAI GPT-4o Transcribe",
                   "Accuracy-first dictation.",
+                ],
+                [
+                  "groq-whisper-large-v3-turbo",
+                  "Groq Whisper Large V3 Turbo",
+                  "Extremely fast.",
                 ],
                 [
                   "elevenlabs-scribe-v3-live",
@@ -452,7 +492,14 @@ async function installBrowserMocks(
                 }
               : e2eState.installAccess;
           case "get_history_entries":
+            if (e2eState.historyDelayMs) {
+              await new Promise((resolve) =>
+                setTimeout(resolve, e2eState.historyDelayMs),
+              );
+            }
             return e2eState.historyEntries;
+          case "get_meeting_playback":
+            return e2eState.meetingPlayback?.[Number(args.id)] ?? null;
           case "check_custom_sounds":
             return e2eState.customSounds;
           case "get_available_microphones":
@@ -475,6 +522,12 @@ async function installBrowserMocks(
               support: e2eState.fullSystemAudio.supportStatus,
               readiness: e2eState.fullSystemAudio.readinessStatus,
             };
+          case "get_meeting_feed_status":
+            return e2eState.meetingFeed ?? null;
+          case "get_meeting_displays":
+            return e2eState.meetingDisplays;
+          case "set_meeting_display_outline":
+            return null;
           case "start_full_system_audio_session":
             e2eState.startedFullSystemAudioSessions += 1;
             if (e2eState.startFullSystemAudioSessionEvent) {
@@ -672,6 +725,9 @@ test.describe("full-system audio settings", () => {
       }),
     });
     await models.click();
+    await expect(
+      groq.locator("xpath=following-sibling::*[1]").getByRole("heading"),
+    ).toHaveText("Groq Whisper Large V3 Turbo");
     await expect(scribe).toContainText("Cloud");
     await scribe.click();
     await expect(scribe).toContainText("Active");
@@ -703,6 +759,103 @@ test.describe("full-system audio settings", () => {
     await expect(groq).toContainText("Active");
   });
 
+  test("switches to Groq Turbo without a loading flash or a stale active card", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.settings.debug_mode = true;
+    state.useSettingsIpc = true;
+    state.holdTurboSave = true;
+    await installBrowserMocks(page, state);
+    await page.addInitScript(() => {
+      localStorage.setItem("mock-selected-model", "elevenlabs-scribe-v3-live");
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    const turbo = page.getByRole("button", {
+      name: /Groq Whisper Large V3 Turbo/,
+    });
+    const scribe = page.getByRole("button", {
+      name: /ElevenLabs Scribe v3 Live/,
+    });
+    await expect(scribe).toContainText("Active");
+    await turbo.click();
+    await page.screenshot({ path: testInfo.outputPath("turbo-pending.png") });
+    await expect(page.getByText("Switching...", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(turbo).toContainText("Active");
+    await page.evaluate(() => window.dispatchEvent(new Event("commit-model")));
+    await expect
+      .poll(() =>
+        page.evaluate(() => localStorage.getItem("mock-selected-model")),
+      )
+      .toBe("groq-whisper-large-v3-turbo");
+    await page.evaluate(async () => {
+      window.dispatchEvent(new Event("release-stale-model"));
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    });
+    await expect(turbo).toContainText("Active");
+    await expect(scribe).not.toContainText("Active");
+    await page.screenshot({ path: testInfo.outputPath("turbo-selected.png") });
+  });
+
+  test("saves the last cloud model clicked while a previous switch is pending", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    state.settings.debug_mode = true;
+    state.useSettingsIpc = true;
+    state.holdTurboSave = true;
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    const turbo = page.getByRole("button", {
+      name: /Groq Whisper Large V3 Turbo/,
+    });
+    const scribe = page.getByRole("button", {
+      name: /ElevenLabs Scribe v3 Live/,
+    });
+    await turbo.click();
+    await scribe.click();
+    await expect(scribe).toContainText("Active");
+    await page.evaluate(() => window.dispatchEvent(new Event("commit-model")));
+    await expect
+      .poll(() =>
+        page.evaluate(() => localStorage.getItem("mock-selected-model")),
+      )
+      .toBe("elevenlabs-scribe-v3-live");
+    await page.reload();
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    await expect(scribe).toContainText("Active");
+  });
+
+  test("restores the saved model when selecting Groq Turbo fails", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    state.settings.debug_mode = true;
+    state.useSettingsIpc = true;
+    state.commandFailures = {
+      set_active_model: { error: "Could not save the selected model." },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    const local = page.getByRole("button", { name: /Parakeet V3/ });
+    const turbo = page.getByRole("button", {
+      name: /Groq Whisper Large V3 Turbo/,
+    });
+    await expect(local).toContainText("Active");
+    await turbo.click();
+    await expect(
+      page.getByText("Could not save the selected model."),
+    ).toBeVisible();
+    await expect(local).toContainText("Active");
+    await expect(turbo).not.toContainText("Active");
+  });
+
   test("keeps model and key settings available after clearing the only key while Scribe is selected", async ({
     page,
   }) => {
@@ -730,6 +883,157 @@ test.describe("full-system audio settings", () => {
     await expect(apiKeys).toBeVisible();
   });
 
+  test("confirms one monitor for one explicit meeting start only", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    const preview = (color: string) =>
+      page.evaluate((background) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 440;
+        canvas.height = 275;
+        const ctx = canvas.getContext("2d")!;
+        ctx.fillStyle = background;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(48, 36, 344, 203);
+        ctx.fillStyle = background;
+        for (const x of [68, 128, 188, 248, 308]) {
+          const height = (x % 120) + 38;
+          ctx.fillRect(x, 215 - height, 42, height);
+        }
+        return canvas.toDataURL("image/jpeg").split(",")[1];
+      }, color);
+    state.meetingDisplays = [
+      { id: 81, name: "Studio Display", thumbnail: await preview("#3169a1") },
+      { id: 42, name: "Side display", thumbnail: await preview("#377268") },
+      { id: 17, name: "Built-in Retina", thumbnail: null },
+    ];
+    state.startFullSystemAudioSessionEvent = {
+      stage: "active",
+      title: "Live session",
+      subtitle: "",
+      progressLabel: "Recording",
+      progressValue: 0,
+      summaryText: null,
+      rawTranscriptText: null,
+      historyEntryId: null,
+    };
+    state.stopFullSystemAudioSessionEvent = {
+      ...state.startFullSystemAudioSessionEvent,
+      stage: "idle",
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const toggle = page.getByRole("switch", { name: "Record screen" });
+    const dialog = page.getByRole("dialog", { name: "Choose a monitor" });
+    const confirm = dialog.getByRole("button", { name: "Select monitor" });
+    const side = dialog.getByRole("radio", { name: "Side display" });
+    const lastOutline = () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+          ).__UTTR_E2E__.invokedCommands
+            .filter(({ cmd }) => cmd === "set_meeting_display_outline")
+            .at(-1)?.args,
+      );
+    await expect(toggle).not.toBeChecked();
+    await toggle.click();
+    await expect(dialog.getByRole("radio")).toHaveCount(3);
+    await expect(confirm).toBeDisabled();
+    await expect(dialog.locator("img")).toHaveCount(2);
+    await side.hover();
+    await page.screenshot({ path: testInfo.outputPath("picker-hover.png") });
+    await expect.poll(lastOutline).toEqual({ displayId: 42, close: false });
+    await dialog.getByRole("heading").hover();
+    await expect.poll(lastOutline).toEqual({ displayId: null, close: false });
+    await side.focus();
+    await expect.poll(lastOutline).toEqual({ displayId: 42, close: false });
+    await page.keyboard.press("Escape");
+    await expect.poll(lastOutline).toEqual({ displayId: null, close: true });
+    await expect(toggle).not.toBeChecked();
+    await toggle.click();
+    await side.check();
+    await confirm.click();
+    await expect(toggle).toBeChecked();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("selected.png"),
+    });
+    await page.getByRole("button", { name: "Change…" }).click();
+    await expect(side).toBeChecked();
+    await dialog.getByRole("radio", { name: "Studio Display" }).check();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByText("Side display", { exact: true })).toBeVisible();
+    const start = page.getByRole("button", { name: "Start", exact: true });
+    await start.click();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(toggle).not.toBeChecked();
+    await start.click();
+    await expect(
+      page.getByRole("button", { name: "Stop", exact: true }),
+    ).toBeVisible();
+    expect(
+      await page.evaluate(() =>
+        (
+          window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+        ).__UTTR_E2E__.invokedCommands
+          .filter(({ cmd }) => cmd === "start_full_system_audio_session")
+          .map(({ args }) => args.displayId),
+      ),
+    ).toEqual([42, null]);
+  });
+
+  test("chooses the only monitor directly and clears it if disconnected", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.meetingDisplays = [
+      { id: 47, name: "Studio Display", thumbnail: null },
+    ];
+    state.commandFailures = {
+      start_full_system_audio_session: {
+        error:
+          "The selected monitor is unavailable. Choose another monitor or start with audio only.",
+      },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const toggle = page.getByRole("switch", { name: "Record screen" });
+    await toggle.click();
+    await expect(toggle).toBeChecked();
+    await expect(page.getByText("Studio Display")).toBeVisible();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("sole-monitor.png"),
+    });
+    await expect(page.getByRole("button", { name: "Change…" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Start", exact: true }).click();
+    await expect(
+      page.getByText(/Choose another monitor or start with audio only/),
+    ).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    await expect(
+      page.getByRole("button", { name: "Start", exact: true }),
+    ).toBeEnabled();
+  });
+
+  test("keeps video off when macOS denies screen access", async ({ page }) => {
+    const state = createTestState(false, true);
+    state.meetingDisplays = [];
+    const error =
+      "Grant Screen Recording access in System Settings to enable full-system audio recording.";
+    state.commandFailures = { get_meeting_displays: { error } };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const toggle = page.getByRole("switch", { name: "Record screen" });
+    await toggle.click();
+    await expect(page.getByText(error)).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
   test("starts a full-system session from Home without file or side cards", async ({
     page,
   }) => {
@@ -751,6 +1055,9 @@ test.describe("full-system audio settings", () => {
     await expect(workspace.getByText("Past meetings")).toHaveCount(0);
     await expect(workspace.getByText("Capture")).toHaveCount(0);
     await expect(workspace.getByText("Recent surfaces")).toHaveCount(0);
+    await expect(
+      workspace.getByRole("switch", { name: "Record screen" }),
+    ).toHaveCount(0);
 
     await workspace.getByRole("button", { name: /^Start$/i }).click();
 
@@ -850,6 +1157,78 @@ test.describe("full-system audio settings", () => {
         ),
       )
       .toBe(1);
+  });
+
+  test("copies the active feed after re-entry and reports screen loss without stopping audio", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.sessionWindowState = {
+      stage: "active",
+      title: "Live session",
+      subtitle: "",
+      progressLabel: "Recording",
+      progressValue: 0,
+      summaryText: null,
+      rawTranscriptText: null,
+      historyEntryId: null,
+    };
+    state.stopFullSystemAudioSessionEvent = {
+      ...state.sessionWindowState,
+      stage: "complete",
+    };
+    const folder =
+      "/Users/test/Library/Application Support/Uttr/recordings/meeting-123";
+    state.meetingFeed = { folder, screen: "recording" };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await expect(
+      page.getByText("Recording screen", { exact: true }),
+    ).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("live-feed.png") });
+    await page.getByRole("button", { name: /Settings/i }).click();
+    await page.getByRole("button", { name: /^Meetings$/i }).click();
+    const copy = page.getByRole("button", { name: "Copy feed folder" });
+    await copy.click();
+    await expect(page.getByText("Feed folder copied")).toBeVisible();
+    const copied = await page.evaluate(() => {
+      const mock = (
+        window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+      ).__UTTR_E2E__;
+      return mock.invokedCommands.find(
+        ({ cmd }) => cmd === "plugin:clipboard-manager|write_text",
+      )?.args.text;
+    });
+    expect(copied).toBe(folder);
+    const updateFeed = (screen: string, path: string | null) =>
+      page.evaluate(
+        (feed) => {
+          const mock = (
+            window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+          ).__UTTR_E2E__;
+          mock.meetingFeed = feed;
+        },
+        { screen, folder: path },
+      );
+    await updateFeed("video_failed", folder);
+    await expect(
+      page.getByText("Video failed · Screenshots and audio continue"),
+    ).toBeVisible();
+    await expect(copy).toBeEnabled();
+    await page.screenshot({ path: testInfo.outputPath("video-failed.png") });
+    await updateFeed("video_failed", null);
+    await expect(
+      page.getByText("Video failed · Audio continues"),
+    ).toBeVisible();
+    await expect(page.getByText("Feed unavailable")).toBeVisible();
+    await expect(copy).toHaveCount(0);
+    await updateFeed("disconnected", folder);
+    await expect(
+      page.getByText("Monitor disconnected · Audio continues"),
+    ).toBeVisible();
+    await expect(copy).toBeEnabled();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect(copy).toHaveCount(0);
   });
 
   test("keeps the live meeting timer when switching tabs", async ({ page }) => {
@@ -1161,10 +1540,179 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
   });
 
+  test("seeks the saved meeting video from speech and opens a silent recording", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.meetingDisplays = [];
+    const meeting = {
+      id: 7,
+      has_video: true,
+      file_name: "meeting.wav",
+      timestamp: 1_717_200_000,
+      saved: false,
+      title: "Session",
+      transcription_text:
+        "Me: Start here.\n\nThem: Move to the green slide.\n\nMe: Untimed closing note.",
+      post_processed_text: "Slide review",
+      post_process_prompt: null,
+      recording_source: "full_system_audio",
+    };
+    state.historyEntries = [
+      meeting,
+      {
+        ...meeting,
+        id: 9,
+        has_video: false,
+        file_name: "audio.wav",
+        post_processed_text: "Audio only",
+      },
+      {
+        ...meeting,
+        id: 8,
+        file_name: "silent.wav",
+        transcription_text: "",
+        post_processed_text: null,
+      },
+    ];
+    // Two 160x90 JPEGs each of blue, green and rose, piped in that order:
+    // ffmpeg -f image2pipe -vcodec mjpeg -framerate 1 -i pipe:0 -c:v libvpx-vp9 -pix_fmt yuv420p -g 1 meeting.webm
+    const video = "/tests/e2e/fixtures/meeting.webm";
+    state.meetingPlayback = {
+      7: {
+        video_path: video,
+        audio_path: "/meeting.wav",
+        turns: [
+          {
+            source: "microphone",
+            start_ms: 250,
+            end_ms: 1800,
+            approximate: false,
+            text: "Start here.",
+          },
+          {
+            source: "system_audio",
+            start_ms: 2250,
+            end_ms: 3900,
+            approximate: true,
+            text: "Move to the green slide.",
+          },
+        ],
+      },
+      8: { video_path: video + "?silent", audio_path: null, turns: [] },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const history = page.getByRole("button", { name: "History", exact: true });
+    await history.click();
+    const screen = page.getByRole("switch", { name: "Record screen" });
+    const icon = page.getByRole("img", { name: "Video available" });
+    await expect(icon).toHaveCount(2);
+    await expect(
+      page
+        .locator('[data-history-entry-id="7"]')
+        .getByRole("img", { name: "Video available" }),
+    ).toBeVisible();
+    await expect(
+      page
+        .locator('[data-history-entry-id="9"]')
+        .getByRole("img", { name: "Video available" }),
+    ).toHaveCount(0);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("meeting-history.png"),
+    });
+    await page.getByRole("button", { name: "Slide review" }).click();
+    await expect(history).toHaveAttribute("aria-pressed", "true");
+    await expect(screen).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Start", exact: true }),
+    ).toHaveCount(0);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("meeting-detail.png"),
+    });
+    await page
+      .getByRole("button", { name: /Raw transcript and video/i })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await dialog
+      .getByRole("button", { name: "Copy raw transcript and video path" })
+      .click();
+    const copied = await page.evaluate(() => {
+      const mock = (
+        window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+      ).__UTTR_E2E__;
+      return mock.invokedCommands.find(
+        ({ cmd }) => cmd === "plugin:clipboard-manager|write_text",
+      )?.args.text;
+    });
+    expect(copied).toBe(`${meeting.transcription_text}\n\nVideo: ${video}`);
+    const player = dialog.locator("video");
+    const frameColor = () =>
+      player.evaluate((media: HTMLVideoElement) => {
+        const context = document.createElement("canvas").getContext("2d")!;
+        context.drawImage(media, 0, 0);
+        const [red, green, blue] = context.getImageData(0, 0, 1, 1).data;
+        return green > blue && green > red
+          ? "green"
+          : blue > red
+            ? "blue"
+            : "rose";
+      });
+    await expect(dialog.locator("audio")).toHaveCount(0);
+    const later = dialog.getByRole("button", {
+      name: /Them.*0:02.*Approximate.*green slide/,
+    });
+    await later.click();
+    await expect(later).toHaveAttribute("aria-current", "time");
+    await expect(player).toHaveJSProperty("paused", false);
+    await expect.poll(frameColor).toBe("green");
+    await page.screenshot({
+      path: testInfo.outputPath("meeting-playback.png"),
+    });
+    const earlier = dialog.getByRole("button", {
+      name: /Me.*0:00.*Start here/,
+    });
+    await earlier.press("Enter");
+    await expect(earlier).toHaveAttribute("aria-current", "time");
+    await expect.poll(frameColor).toBe("blue");
+    // A dropped feed event must not hide text retained in the history row.
+    await dialog.getByText("Full transcript", { exact: true }).click();
+    await expect(dialog.getByText("Untimed closing note.")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Back to history" }).click();
+    await page.getByRole("button", { name: "Meeting recording" }).click();
+    await page.getByRole("button", { name: "Watch recording" }).click();
+    await expect(player).toHaveAttribute("src", video + "?silent");
+    await expect(player).toHaveJSProperty("duration", 6);
+    await player.evaluate((media: HTMLVideoElement) => media.play());
+    await expect(player).toHaveJSProperty("paused", false);
+    await expect(dialog.locator("[data-start-ms]")).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: /Copy raw/i })).toHaveCount(
+      0,
+    );
+    await page.screenshot({
+      path: testInfo.outputPath("silent-recording.png"),
+    });
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Record", exact: true }).click();
+    await expect(screen).toBeVisible();
+    await expect(page.getByText(/live session summarization/i)).toHaveCount(0);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("meeting-record.png"),
+    });
+    await expect(
+      page.getByRole("button", { name: "Watch recording" }),
+    ).toHaveCount(0);
+  });
+
   test("keeps meetings on Meetings and dictations on Transcriptions", async ({
     page,
-  }) => {
+  }, testInfo) => {
     const state = createTestState(false, true);
+    state.historyDelayMs = 120;
     state.historyEntries = [
       {
         id: 7,
@@ -1199,8 +1747,30 @@ test.describe("full-system audio settings", () => {
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toBeVisible();
     await expect(workspace.getByText("Past meetings")).toHaveCount(0);
+    const frames = workspace.evaluate(
+      (root) =>
+        new Promise<string[]>((resolve) => {
+          const intermediate = new Set<string>();
+          const deadline = performance.now() + 3000;
+          const sample = () => {
+            const text = root.innerText;
+            if (
+              text.includes("Meeting summary") ||
+              performance.now() > deadline
+            ) {
+              resolve([...intermediate]);
+              return;
+            }
+            if (!text.includes("Ready to start")) intermediate.add(text);
+            requestAnimationFrame(sample);
+          };
+          sample();
+        }),
+    );
     await workspace.getByRole("button", { name: /^History$/i }).click();
-    await expect(workspace.getByText("Past meetings")).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("switch.png") });
+    expect(await frames).toEqual([]);
+    await expect(workspace.getByText("Past meetings")).toHaveCount(0);
     await expect(
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toHaveCount(0);

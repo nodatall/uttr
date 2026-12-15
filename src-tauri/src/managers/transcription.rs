@@ -1,10 +1,11 @@
 use crate::access::{bootstrap_install_state, refresh_entitlement_state, request_claim_token};
-use crate::audio_toolkit::short_tap::sounds_like_short_tap;
+use crate::audio_toolkit::short_tap::contains_only_tap_or_room_tone;
 use crate::audio_toolkit::{
     apply_custom_words, filter_transcription_output, trim_proxy_upload_audio, DictationAnalysis,
     SpeechEvidence,
 };
 use crate::diagnostics::{report_byok_transcription_failure, report_missing_byok_api_key};
+use crate::dictation_fallback::ProviderFailure;
 use crate::groq_client::{self, DirectTranscriptionProvider};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{
@@ -12,7 +13,7 @@ use crate::managers::model::{
     ModelManager, DEFAULT_LOCAL_MODEL_ID, GROQ_MODEL_WHISPER_LARGE_V3,
 };
 use crate::settings::{
-    get_settings, write_settings, AccessState, AppSettings, ModelUnloadTimeout, TrialState,
+    get_settings, update_settings, AccessState, AppSettings, ModelUnloadTimeout, TrialState,
 };
 use anyhow::Result;
 use log::{debug, error, info, warn};
@@ -50,6 +51,22 @@ pub struct ModelStateEvent {
     pub model_id: Option<String>,
     pub model_name: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MeetingTranscription {
+    pub text: String,
+    // Offsets in milliseconds from the start of this request.
+    pub offsets: Option<(u64, u64)>,
+}
+
+impl From<String> for MeetingTranscription {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            offsets: None,
+        }
+    }
 }
 
 enum LoadedEngine {
@@ -91,6 +108,12 @@ pub(crate) fn is_accidental_fn_tap(observed_fn_hold: Option<Duration>) -> bool {
     // This is a gesture policy. Pre-roll, upload padding, speech scores, and
     // recognition output cannot turn a tap into an intentional dictation hold.
     observed_fn_hold.is_some_and(|hold| hold < Duration::from_millis(200))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DictationPass {
+    Primary,
+    GroqRecovery,
 }
 
 pub(crate) enum DictationTranscription {
@@ -228,8 +251,8 @@ impl DictationRequestContext {
         if self.reject_evidence(evidence, &[0..samples.len()], "output") {
             return true;
         }
-        if should_suppress_fn_tap_output(observed_fn_hold, samples, transcription) {
-            self.log_skip("short_fn_tap_output");
+        if should_suppress_thank_you_output(observed_fn_hold, samples, transcription) {
+            self.log_skip("tap_or_room_tone_output");
             return true;
         }
         false
@@ -243,6 +266,7 @@ impl DictationRequestContext {
     ) -> Option<(Vec<f32>, DictationRequestAudio)> {
         DictationRequestAudio {
             context: self.clone(),
+            pass: DictationPass::Primary,
             source_ranges: Some(vec![range]),
             unique_source_ranges: None,
         }
@@ -260,6 +284,7 @@ impl DictationRequestContext {
 #[derive(Clone)]
 struct DictationRequestAudio {
     context: DictationRequestContext,
+    pass: DictationPass,
     source_ranges: Option<Vec<Range<usize>>>,
     // Original coordinates of this upload chunk's non-overlap portion.
     unique_source_ranges: Option<Vec<Range<usize>>>,
@@ -303,6 +328,7 @@ impl DictationRequestAudio {
         });
         Self {
             context: self.context.clone(),
+            pass: self.pass,
             source_ranges,
             unique_source_ranges: self.unique_source_ranges.clone(),
         }
@@ -383,7 +409,7 @@ struct ChunkRange {
 
 struct IncrementalRuntime {
     stop_requested: AtomicBool,
-    failed: AtomicBool,
+    failure: Mutex<Option<anyhow::Error>>,
     in_flight: AtomicBool,
     next_chunk_start: AtomicUsize,
     chunk_count: AtomicU64,
@@ -395,7 +421,7 @@ impl IncrementalRuntime {
     fn with_dictation(dictation: Option<DictationRequestContext>) -> Self {
         Self {
             stop_requested: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
+            failure: Mutex::new(None),
             in_flight: AtomicBool::new(false),
             next_chunk_start: AtomicUsize::new(0),
             chunk_count: AtomicU64::new(0),
@@ -421,16 +447,17 @@ fn normalized_silence_hallucination_text(text: &str) -> String {
         .join(" ")
 }
 
-fn should_suppress_fn_tap_output(
+fn should_suppress_thank_you_output(
     observed_fn_hold: Option<Duration>,
     samples: &[f32],
     transcription: &str,
 ) -> bool {
-    // The hold only selects candidates. Genuine speech can start in the pre-roll.
+    // A short Fn hold enables the impact check. Stationary room tone can be
+    // retained during any hold, and genuine speech can start in the pre-roll.
     const MAX_TAP_HOLD: Duration = Duration::from_secs(1);
-    observed_fn_hold.is_some_and(|hold| hold <= MAX_TAP_HOLD)
-        && normalized_silence_hallucination_text(transcription) == "thank you"
-        && sounds_like_short_tap(samples)
+    let short_fn_hold = observed_fn_hold.is_some_and(|hold| hold <= MAX_TAP_HOLD);
+    normalized_silence_hallucination_text(transcription) == "thank you"
+        && contains_only_tap_or_room_tone(samples, short_fn_hold)
 }
 
 fn audio_levels(audio: &[f32]) -> Option<(f32, f32)> {
@@ -778,6 +805,30 @@ fn live_chunk_unique_audio_seconds(chunk: ChunkRange, current_chunk: u32) -> u32
     }
 }
 
+// A shortcut must not wait behind either a pending load or an active inference.
+// Only reserve the background load if we can inspect both states immediately.
+fn try_reserve_model_preload<T>(is_loading: &Mutex<bool>, engine: &Mutex<Option<T>>) -> bool {
+    let Ok(mut loading) = is_loading.try_lock() else {
+        return false;
+    };
+    if *loading {
+        return false;
+    }
+    let engine = match engine.try_lock() {
+        Ok(engine) => engine,
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            warn!("Engine mutex was poisoned by a previous panic, recovering");
+            poisoned.into_inner()
+        }
+    };
+    if engine.is_some() {
+        return false;
+    }
+    *loading = true;
+    true
+}
+
 #[derive(Clone)]
 pub struct TranscriptionManager {
     engine: Arc<Mutex<Option<LoadedEngine>>>,
@@ -990,11 +1041,13 @@ impl TranscriptionManager {
         access_state: AccessState,
         entitlement_state: crate::settings::EntitlementState,
     ) {
-        let mut settings = get_settings(&self.app_handle);
-        settings.anonymous_trial_state = trial_state;
-        settings.access_state = access_state;
-        settings.entitlement_state = entitlement_state;
-        write_settings(&self.app_handle, settings);
+        if let Err(error) = update_settings(&self.app_handle, |settings| {
+            settings.anonymous_trial_state = trial_state;
+            settings.access_state = access_state;
+            settings.entitlement_state = entitlement_state;
+        }) {
+            warn!("Failed to save cloud access state: {}", error);
+        }
     }
 
     async fn ensure_backend_access_state(&self) -> Result<AppSettings> {
@@ -1034,7 +1087,10 @@ impl TranscriptionManager {
         Ok(get_settings(&self.app_handle))
     }
 
-    async fn open_claim_flow(&self) -> Result<String> {
+    async fn handle_blocked_proxy(&self, pass: DictationPass) -> Result<String> {
+        if pass == DictationPass::GroqRecovery {
+            anyhow::bail!("Groq access is unavailable. Check your Uttr subscription or add a Groq API key in Settings.");
+        }
         let claim = request_claim_token(&self.app_handle)
             .await
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -1065,7 +1121,7 @@ impl TranscriptionManager {
         &self,
         audio: Vec<f32>,
         settings: &AppSettings,
-    ) -> Result<String> {
+    ) -> Result<transcribe_rs::TranscriptionResult> {
         // Perform transcription with the appropriate local engine.
         // We use catch_unwind to prevent engine panics from poisoning the mutex,
         // which would make the app hang indefinitely on subsequent operations.
@@ -1084,8 +1140,9 @@ impl TranscriptionManager {
                 }
             };
 
-            // Release the lock before transcribing — no mutex held during the engine call
-            drop(engine_guard);
+            // Keep other inference workers from seeing an empty engine during
+            // simultaneous meeting speech or a quick dictation. The local call
+            // runs on the blocking pool and panics are caught below.
 
             let transcribe_result = catch_unwind(AssertUnwindSafe(
                 || -> Result<transcribe_rs::TranscriptionResult> {
@@ -1159,11 +1216,11 @@ impl TranscriptionManager {
             match transcribe_result {
                 Ok(inner_result) => {
                     // Success or normal error — put the engine back
-                    let mut engine_guard = self.lock_engine();
                     *engine_guard = Some(engine);
                     inner_result?
                 }
                 Err(panic_payload) => {
+                    drop(engine_guard);
                     // Engine panicked — do NOT put it back (it's in an unknown state).
                     // The engine is dropped here, effectively unloading it.
                     let panic_msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
@@ -1205,7 +1262,7 @@ impl TranscriptionManager {
             }
         };
 
-        Ok(result.text)
+        Ok(result)
     }
 
     fn update_last_activity(&self) {
@@ -1317,7 +1374,7 @@ impl TranscriptionManager {
         }
 
         let audio = prepare_transcription_audio(audio);
-        self.wait_for_loading_if_needed();
+        self.ensure_local_model_loaded();
 
         let engine_guard = self.lock_engine();
         if engine_guard.is_none() {
@@ -1334,7 +1391,7 @@ impl TranscriptionManager {
         if result.is_ok() {
             log_dictation_attempt(&dictation, "local", sample_count, true);
         }
-        result.map(DictationTranscription::Text)
+        result.map(|result| DictationTranscription::Text(result.text))
     }
 
     async fn transcribe_raw_local_with_settings_async(
@@ -1410,10 +1467,7 @@ impl TranscriptionManager {
                 );
 
                 if !allow_local_fallback_on_cloud_error {
-                    return Err(anyhow::anyhow!(
-                        "Groq transcription failed during incremental chunking: {}",
-                        groq_error
-                    ));
+                    return Err(anyhow::anyhow!("Groq transcription failed: {}", groq_error));
                 }
 
                 let Some((audio, dictation)) = filter_dictation_request(audio, dictation) else {
@@ -1487,7 +1541,10 @@ impl TranscriptionManager {
                     audio.len(),
                     "OpenAI API key is required for this model.",
                 );
-                return Err(anyhow::anyhow!(error.to_string()));
+                if dictation.is_some() {
+                    return Err(ProviderFailure::OpenAi(error.kind()).into());
+                }
+                return Err(error.into());
             }
         };
 
@@ -1575,9 +1632,16 @@ impl TranscriptionManager {
                                 request_started.elapsed(),
                                 &retry_error,
                             );
+                            if dictation.is_some() {
+                                return Err(ProviderFailure::OpenAi(retry_error.kind()).into());
+                            }
                             warn!("OpenAI quiet audio rescue failed: {}", retry_error);
                         }
                     }
+                }
+
+                if dictation.is_some() {
+                    return Err(ProviderFailure::OpenAiEmpty.into());
                 }
 
                 if self.resolve_byok_groq_api_key().is_some() {
@@ -1620,6 +1684,9 @@ impl TranscriptionManager {
                     &openai_error,
                 );
 
+                if dictation.is_some() {
+                    return Err(ProviderFailure::OpenAi(openai_error.kind()).into());
+                }
                 if !allow_local_fallback_on_cloud_error {
                     return Err(anyhow::anyhow!(
                         "OpenAI transcription failed during incremental chunking: {}",
@@ -1706,12 +1773,15 @@ impl TranscriptionManager {
         dictation: Option<DictationRequestAudio>,
     ) -> Result<DictationTranscription> {
         let access = self.ensure_backend_access_state().await?;
+        let pass = dictation
+            .as_ref()
+            .map_or(DictationPass::Primary, |request| request.pass);
 
         if access.access_state == AccessState::Blocked
             && access.anonymous_trial_state != TrialState::New
         {
             return self
-                .open_claim_flow()
+                .handle_blocked_proxy(pass)
                 .await
                 .map(DictationTranscription::Text);
         }
@@ -1777,7 +1847,7 @@ impl TranscriptionManager {
             Err(error) => {
                 if error.is_blocked() && access.anonymous_trial_state != TrialState::New {
                     return self
-                        .open_claim_flow()
+                        .handle_blocked_proxy(pass)
                         .await
                         .map(DictationTranscription::Text);
                 }
@@ -2294,14 +2364,30 @@ impl TranscriptionManager {
         Ok(())
     }
 
-    /// Kicks off the model loading in a background thread if it's not already loaded
+    /// Best-effort preload from the recording coordinator.
     pub fn initiate_model_load(&self) {
-        let mut is_loading = self.is_loading.lock().unwrap();
-        if *is_loading || self.is_model_loaded() {
-            return;
+        if try_reserve_model_preload(&self.is_loading, &self.engine) {
+            self.spawn_model_load();
         }
+    }
 
-        *is_loading = true;
+    /// Only blocking transcription workers may wait for a busy engine. Retry
+    /// the load decision here in case the coordinator had to skip preloading.
+    fn ensure_local_model_loaded(&self) {
+        {
+            let mut is_loading = self.is_loading.lock().unwrap();
+            if !*is_loading
+                && !self.is_model_loaded()
+                && !self.cancel_requested.load(Ordering::Relaxed)
+            {
+                *is_loading = true;
+                self.spawn_model_load();
+            }
+        }
+        self.wait_for_loading_if_needed();
+    }
+
+    fn spawn_model_load(&self) {
         let is_loading_flag = Arc::clone(&self.is_loading);
         let loading_condvar = Arc::clone(&self.loading_condvar);
         let self_clone = self.clone();
@@ -2473,7 +2559,7 @@ impl TranscriptionManager {
 
         loop {
             if runtime.stop_requested.load(Ordering::Relaxed)
-                || runtime.failed.load(Ordering::Relaxed)
+                || runtime.failure.lock().unwrap().is_some()
                 || self.cancel_requested.load(Ordering::Relaxed)
             {
                 break;
@@ -2612,17 +2698,17 @@ impl TranscriptionManager {
                         }
                     }
                     Err(err) => {
-                        runtime.failed.store(true, Ordering::Relaxed);
                         warn!(
                             "Incremental chunk transcription failed for binding '{}': {}",
                             binding_id, err
                         );
+                        *runtime.failure.lock().unwrap() = Some(err);
                         break 'chunking;
                     }
                 }
             }
 
-            if runtime.failed.load(Ordering::Relaxed) {
+            if runtime.failure.lock().unwrap().is_some() {
                 break;
             }
 
@@ -2711,7 +2797,10 @@ impl TranscriptionManager {
             }
         }
 
-        if session.runtime.failed.load(Ordering::Relaxed) {
+        if let Some(error) = session.runtime.failure.lock().unwrap().take() {
+            if error.is::<ProviderFailure>() {
+                return Err(error);
+            }
             let completed_chunk_count = session.runtime.chunk_count.load(Ordering::Relaxed);
             let next_chunk_start = session.runtime.next_chunk_start.load(Ordering::Relaxed);
             if has_enough_incremental_progress_for_finalization(
@@ -2810,6 +2899,7 @@ impl TranscriptionManager {
                         tail_st.elapsed().as_millis()
                     );
                 }
+                Ok(Err(err)) if err.is::<ProviderFailure>() => return Err(err),
                 Ok(Err(err)) => {
                     warn!(
                         "Incremental tail failed after {} completed chunk(s); using completed chunks: {}",
@@ -2822,6 +2912,18 @@ impl TranscriptionManager {
                         tail_sample_count,
                         "tail_failed",
                     );
+                }
+                Err(_)
+                    if session.runtime.dictation.is_some()
+                        && crate::managers::model::openai_api_model_name(
+                            &settings.selected_model,
+                        )
+                        .is_some() =>
+                {
+                    return Err(ProviderFailure::OpenAi(
+                        groq_client::DirectTranscriptionErrorKind::Timeout,
+                    )
+                    .into());
                 }
                 Err(_) => {
                     warn!(
@@ -2926,7 +3028,14 @@ impl TranscriptionManager {
                 .as_ref()
                 .is_some_and(|context| context.matches(binding_id, operation_id))
                 && (session.runtime.chunk_count.load(Ordering::Relaxed) > 0
-                    || session.runtime.next_chunk_start.load(Ordering::Relaxed) > 0)
+                    || session.runtime.next_chunk_start.load(Ordering::Relaxed) > 0
+                    || session
+                        .runtime
+                        .failure
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|err| err.is::<ProviderFailure>()))
         })
     }
 
@@ -3008,17 +3117,85 @@ impl TranscriptionManager {
         self.cancel_generation.load(Ordering::Relaxed)
     }
 
+    pub(crate) async fn transcribe_meeting_phrase(
+        &self,
+        audio: Vec<f32>,
+        source: Option<&str>,
+    ) -> Result<Vec<MeetingTranscription>> {
+        // Quick dictation cancellation must not cancel the meeting's requests.
+        let mut manager = self.clone();
+        manager.cancel_requested = Arc::new(AtomicBool::new(false));
+        let settings = get_settings(&self.app_handle);
+        let selected = if settings.selected_model.is_empty() {
+            self.get_current_model().unwrap_or_default()
+        } else {
+            settings.selected_model.clone()
+        };
+        if is_cloud_model_id(&selected) {
+            let text = manager.transcribe_with_source(audio, source).await?;
+            return Ok(vec![text.into()]);
+        }
+
+        tauri::async_runtime::spawn_blocking(move || {
+            manager.update_last_activity();
+            manager.ensure_local_model_loaded();
+            let levels = audio_levels(&audio);
+            let duration_ms = audio.len() as u64 / 16;
+            let result = manager
+                .transcribe_with_local_engine(prepare_transcription_audio(audio), &settings)?;
+            let text = manager.filter_with_audio_levels(result.text, &settings, levels, false);
+            manager.maybe_unload_immediately("meeting phrase");
+            let segments = result.segments.unwrap_or_default();
+            let mut phrases = Vec::new();
+            for segment in segments {
+                let start = (segment.start * 1000.0).round() as u64;
+                let end = ((segment.end * 1000.0).round() as u64).min(duration_ms);
+                if !segment.start.is_finite() || !segment.end.is_finite() || start >= end {
+                    return Ok(vec![text.into()]);
+                }
+                phrases.push(MeetingTranscription {
+                    text: manager.apply_transcription_filters(segment.text, &settings),
+                    offsets: Some((start, end)),
+                });
+            }
+            // Filtering can span model segment boundaries. Preserve the full
+            // filtered result and its enclosing interval in that case.
+            if phrases
+                .iter()
+                .map(|s| s.text.trim())
+                .collect::<Vec<_>>()
+                .join(" ")
+                != text.trim()
+            {
+                let offsets = phrases
+                    .first()
+                    .zip(phrases.last())
+                    .map(|(first, last)| (first.offsets.unwrap().0, last.offsets.unwrap().1));
+                return Ok(vec![MeetingTranscription { text, offsets }]);
+            }
+            Ok(phrases)
+        })
+        .await?
+    }
+
     pub async fn transcribe_with_source(
         &self,
         audio: Vec<f32>,
         source: Option<&str>,
     ) -> Result<String> {
-        self.transcribe_with_source_policy(audio, source, false, None)
-            .await
-            .map(|result| match result {
-                DictationTranscription::Text(text) => text,
-                DictationTranscription::NoSpeech => String::new(),
-            })
+        self.transcribe_with_source_policy(
+            audio,
+            source,
+            false,
+            None,
+            &get_settings(&self.app_handle),
+            true,
+        )
+        .await
+        .map(|result| match result {
+            DictationTranscription::Text(text) => text,
+            DictationTranscription::NoSpeech => String::new(),
+        })
     }
 
     pub(crate) async fn transcribe_dictation_with_source(
@@ -3026,19 +3203,24 @@ impl TranscriptionManager {
         audio: Vec<f32>,
         source: Option<&str>,
         context: &DictationRequestContext,
+        settings: &AppSettings,
+        pass: DictationPass,
     ) -> Result<DictationTranscription> {
         if context.reject_whole_recording(audio.len(), "whole") {
             return Ok(DictationTranscription::NoSpeech);
         }
         let sample_count = audio.len();
-        let Some((audio, request)) = context.request_audio(audio, 0..sample_count) else {
+        let Some((audio, mut request)) = context.request_audio(audio, 0..sample_count) else {
             return Ok(DictationTranscription::NoSpeech);
         };
+        request.pass = pass;
         self.transcribe_with_source_policy(
             audio,
             source,
             DICTATION_NO_SPEECH_CUTOFF.is_some(),
             Some(request),
+            settings,
+            pass == DictationPass::Primary,
         )
         .await
     }
@@ -3049,6 +3231,8 @@ impl TranscriptionManager {
         source: Option<&str>,
         retire_phrase_filter: bool,
         dictation: Option<DictationRequestAudio>,
+        settings: &AppSettings,
+        allow_local_fallback: bool,
     ) -> Result<DictationTranscription> {
         self.update_last_activity();
 
@@ -3068,12 +3252,11 @@ impl TranscriptionManager {
             return Err(anyhow::anyhow!("Transcription cancelled"));
         }
 
-        let settings = get_settings(&self.app_handle);
         let raw_transcription = self
             .transcribe_raw_with_settings(
                 audio,
-                &settings,
-                true,
+                settings,
+                allow_local_fallback,
                 groq_client::ProxyTranscriptionMetadata {
                     source,
                     ..Default::default()
@@ -3087,7 +3270,7 @@ impl TranscriptionManager {
         };
         let filtered_result = self.filter_with_audio_levels(
             raw_transcription,
-            &settings,
+            settings,
             levels,
             retire_phrase_filter,
         );
@@ -3156,6 +3339,32 @@ impl Drop for TranscriptionManager {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn model_preload_skips_busy_locks_and_reserves_only_an_idle_empty_engine() {
+        let loading = Mutex::new(false);
+        let engine = Mutex::new(None);
+        for hold_engine in [false, true] {
+            thread::scope(|scope| {
+                let _loading_guard = (!hold_engine).then(|| loading.lock().unwrap());
+                let _engine_guard = hold_engine.then(|| engine.lock().unwrap());
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (loading, engine) = (&loading, &engine);
+                scope.spawn(move || {
+                    tx.send(try_reserve_model_preload(loading, engine)).unwrap();
+                });
+                // The competing lock remains held until the preload has returned.
+                assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(false));
+            });
+            assert!(!*loading.lock().unwrap());
+        }
+        *engine.lock().unwrap() = Some(());
+        assert!(!try_reserve_model_preload(&loading, &engine));
+        *engine.lock().unwrap() = None;
+        assert!(try_reserve_model_preload(&loading, &engine));
+        assert!(*loading.lock().unwrap());
+        assert!(!try_reserve_model_preload(&loading, &engine));
+    }
 
     #[test]
     fn successful_transcripts_are_not_written_to_logs() {
@@ -3490,6 +3699,30 @@ mod tests {
         // A hold that meets the minimum retains speech from the pre-roll.
         let sustained = samples(800..4_000);
         assert!(!context.reject_output(admitted, &sustained, accepted_hold, "Thank you."));
+    }
+
+    #[test]
+    fn standalone_thank_you_from_steady_room_tone_is_rejected_after_short_or_long_holds() {
+        let context = DictationRequestContext::new("transcribe", 3, None);
+        let mut seed = 1_u32;
+        let mut room = Vec::with_capacity(SAMPLE_RATE * 5);
+        for _ in 0..SAMPLE_RATE * 5 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            room.push((seed as f32 / u32::MAX as f32 - 0.5) * 0.0028);
+        }
+        // The incident passed the general speech gate with a score of 0.292.
+        let evidence = SpeechEvidence::Complete { max_score: 0.292 };
+        for (hold_ms, samples) in [(820, &room[..18560]), (3700, &room[..])] {
+            let hold = Some(Duration::from_millis(hold_ms));
+            assert!(context.reject_output(evidence, samples, hold, "Thank you."));
+            assert!(!context.reject_output(evidence, samples, hold, "Thank you for that."));
+        }
+        // Preserve a soft, voiced sound buried in broadband noise.
+        for (i, sample) in room[9000..13000].iter_mut().enumerate() {
+            let phase = std::f32::consts::TAU * 170.0 * i as f32 / SAMPLE_RATE as f32;
+            *sample += 0.0009 * phase.sin();
+        }
+        assert!(!context.reject_output(evidence, &room, None, "Thank you."));
     }
 
     #[test]

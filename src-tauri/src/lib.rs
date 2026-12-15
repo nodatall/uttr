@@ -9,12 +9,15 @@ mod byok_secrets;
 mod clipboard;
 mod commands;
 mod diagnostics;
+mod dictation_fallback;
 pub mod full_system_audio_bridge;
 mod groq_client;
 mod helpers;
 mod input;
 mod llm_client;
 mod managers;
+mod meeting_displays;
+mod meeting_feed;
 mod overlay;
 mod scribe_live;
 mod settings;
@@ -444,6 +447,9 @@ pub fn run() {
         commands::audio::get_full_system_audio_support_status,
         commands::audio::get_full_system_audio_readiness_status,
         commands::audio::set_record_full_system_audio_enabled,
+        commands::audio::get_meeting_displays,
+        meeting_displays::set_meeting_display_outline,
+        actions::get_meeting_feed_status,
         commands::audio::start_full_system_audio_session,
         commands::audio::stop_full_system_audio_session,
         commands::audio::set_clamshell_microphone,
@@ -457,6 +463,7 @@ pub fn run() {
         commands::history::get_history_entries,
         commands::history::toggle_history_entry_saved,
         commands::history::get_audio_file_path,
+        commands::history::get_meeting_playback,
         commands::history::delete_history_entry,
         commands::history::update_history_limit,
         commands::history::update_recording_retention_period,

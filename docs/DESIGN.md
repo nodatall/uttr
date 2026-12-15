@@ -137,7 +137,7 @@ The desktop app sidebar is compact and persistent. Inactive items are muted; act
 
 Settings groups are single rounded containers with internal row dividers. Each row has label content on the left and the control on the right. Descriptions should be short and only visible when they help the user decide.
 
-Cloud transcription models use the same selectable cards in the Models screen. Configure provider credentials on the API Keys screen.
+Cloud transcription models use the same selectable cards in the Models screen. Keep variants from the same provider together in a stable order. Mark a cloud choice active immediately. If saving fails, restore the saved choice and show the error. Show switching progress while a local engine loads. Configure provider credentials on the API Keys screen.
 
 ## Buttons
 
@@ -161,7 +161,9 @@ Pills are for status, selected model/provider state, and compact metadata. Avoid
 
 The recording overlay should feel immediate and lightweight. It may use the app font and accent colors, but it must not look like a settings card. Warm, recording, transcribing, and processing states should be visually distinct without adding heavy borders.
 
-Show recording feedback at full opacity on the first rendered frame. Repeated native show events for the same visible state must preserve the waveform's current speech response.
+Start the recording bar's 90 ms fade-in as soon as the shortcut is pressed. Skip the fade for reduced motion. Moving from Fn preview to recording and receiving repeated native show events must keep the bar visible without restarting the fade or interrupting the waveform.
+
+When Groq recovers a failed cloud dictation, paste the recovered text before showing a native alert. Name the original provider, explain the failure, and tell the user which model transcribed the recording and whether their selection was saved. If the retry fails, show both failures in the alert.
 
 Full-system meeting recording uses the session/settings surface for status and should not show the compact bottom recording overlay while passively recording. If normal dictation runs during a meeting, show the compact overlay only for that nested dictation/transcribing flow, then return to the meeting state with the bottom overlay hidden.
 
@@ -176,6 +178,18 @@ Position the Ask Selection panel near the cursor or selection. Prefer below-righ
 A full-system session window should prioritize the live summary and meeting/session output. Raw transcript is available on request, not the default focus. Use a full-window working layout, not a boxed mockup inside another box.
 
 Meeting raw transcripts may show compact source labels when source information is available. Use `Me` for local microphone audio and `Them` for captured system audio. Keep older unlabeled transcripts readable as plain text.
+
+When a saved video is available, append its local path to the copied raw transcript and mention the path in the Copy tooltip.
+
+Show a small video icon beside the meeting date when a video is saved. Open saved meetings within History, with a way back to the list. Keep recording controls on Record.
+
+## Meeting Screen Capture
+
+On macOS 15 or later, start each meeting with **Record screen** off. Turning it on selects a sole monitor or opens a preview grid. Hover or keyboard focus outlines the matching physical monitor in green. Clear the outline when the pointer or focus leaves and dismiss all previews before capture.
+
+Show the chosen name and offer **Change…** for multiple monitors. Cancel keeps the previous choice, including audio only. Apply the choice to one **Start**. Shortcut starts always use audio only.
+
+Keep screen status and **Copy feed folder** beside **Live summary**. If capture pauses, fails or loses its monitor, say what happened and that audio continues. If video fails while the feed still captures screenshots, make clear that screenshots and audio continue. In History, let a click or keyboard selection on a timed phrase seek the recording and play from that point.
 
 # Do's and Don'ts
 

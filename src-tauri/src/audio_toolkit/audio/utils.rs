@@ -21,7 +21,10 @@ fn write_wav_file(file_path: PathBuf, samples: Vec<f32>) -> Result<()> {
         sample_format: hound::SampleFormat::Int,
     };
 
-    let mut writer = WavWriter::create(&file_path, spec)?;
+    // Meeting IDs are visible to feed readers before Stop. Never overwrite a
+    // pre-existing file or follow a symlink at the eventual WAV destination.
+    let file = std::fs::File::create_new(&file_path)?;
+    let mut writer = WavWriter::new(std::io::BufWriter::new(file), spec)?;
 
     // Convert f32 samples to i16 for WAV
     for sample in samples {

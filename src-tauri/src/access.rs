@@ -1,6 +1,6 @@
 use crate::settings::{
-    ensure_install_identity_defaults, get_settings, write_settings, AccessState, AppSettings,
-    ByokValidationState, EntitlementState, TrialState,
+    ensure_install_identity_defaults, get_settings, update_settings, write_settings, AccessState,
+    AppSettings, ByokValidationState, EntitlementState, TrialState,
 };
 use once_cell::sync::Lazy;
 use reqwest::{Client, StatusCode};
@@ -265,10 +265,18 @@ fn byok_access_snapshot(app: &AppHandle, settings: &AppSettings) -> InstallAcces
     access_snapshot(settings, has_transcription_api_secret(app, settings))
 }
 
+fn clear_rejected_install_token(app: &AppHandle, rejected: &str) -> Result<(), String> {
+    update_settings(app, |settings| {
+        if settings.install_token == rejected {
+            settings.install_token.clear();
+        }
+    })
+}
+
 async fn bootstrap_install_state_internal(
     app: &AppHandle,
 ) -> Result<InstallAccessSnapshot, String> {
-    let mut settings = ensure_identity(app);
+    let settings = ensure_identity(app);
     if has_groq_secret(app, &settings) {
         return Ok(byok_access_snapshot(app, &settings));
     }
@@ -301,10 +309,11 @@ async fn bootstrap_install_state_internal(
         .await
         .map_err(|error| format!("Failed to parse bootstrap response: {}", error))?;
 
-    settings.anonymous_trial_state = backend.trial_state;
-    settings.access_state = backend.access_state;
-    settings.install_token = backend.install_token;
-    write_settings(app, settings);
+    update_settings(app, |settings| {
+        settings.anonymous_trial_state = backend.trial_state;
+        settings.access_state = backend.access_state;
+        settings.install_token = backend.install_token;
+    })?;
 
     let refreshed_settings = get_settings(app);
     Ok(access_snapshot(
@@ -337,8 +346,7 @@ async fn refresh_entitlement_state_internal(
         })?;
 
     if response.status() == StatusCode::UNAUTHORIZED {
-        settings.install_token.clear();
-        write_settings(app, settings);
+        clear_rejected_install_token(app, &settings.install_token)?;
         return bootstrap_install_state_internal(app).await;
     }
 
@@ -359,13 +367,14 @@ async fn refresh_entitlement_state_internal(
         .await
         .map_err(|error| format!("Failed to parse entitlement response: {}", error))?;
 
-    settings.anonymous_trial_state = backend.trial_state;
-    settings.access_state = backend.access_state;
-    settings.entitlement_state = backend.entitlement_state;
-    if let Some(install_token) = backend.install_token {
-        settings.install_token = install_token;
-    }
-    write_settings(app, settings);
+    update_settings(app, |settings| {
+        settings.anonymous_trial_state = backend.trial_state;
+        settings.access_state = backend.access_state;
+        settings.entitlement_state = backend.entitlement_state;
+        if let Some(install_token) = backend.install_token {
+            settings.install_token = install_token;
+        }
+    })?;
 
     let refreshed_settings = get_settings(app);
     Ok(access_snapshot(
@@ -398,8 +407,7 @@ async fn request_claim_token_internal(app: &AppHandle) -> Result<ClaimTokenResul
         })?;
 
     if response.status() == StatusCode::UNAUTHORIZED {
-        settings.install_token.clear();
-        write_settings(app, settings);
+        clear_rejected_install_token(app, &settings.install_token)?;
         bootstrap_install_state_internal(app).await?;
         settings = get_settings(app);
 

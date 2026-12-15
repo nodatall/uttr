@@ -51,14 +51,14 @@ pub(super) enum Failure {
 impl Failure {
     pub(super) fn message(self) -> &'static str {
         match self {
-            Self::MissingKey => "Add your ElevenLabs key in Settings → API Keys to use Scribe v3 Live.",
-            Self::CredentialStore => "Uttr could not read the saved ElevenLabs key.",
-            Self::Authentication => "ElevenLabs could not authenticate this key. Check Settings → API Keys.",
-            Self::Quota => "ElevenLabs reached a usage or rate limit. Check your ElevenLabs account or choose another model.",
-            Self::Connection => "Could not connect to ElevenLabs. Check your connection or choose another model.",
-            Self::Timeout(_) => "Scribe v3 Live timed out. Try again or choose another model.",
-            Self::Coverage => "Scribe v3 Live could not confirm the complete recording. Try again or choose another model.",
-            Self::Provider => "Scribe v3 Live could not transcribe this recording. Try again or choose another model.",
+            Self::Quota => "ElevenLabs reached a usage or rate limit.",
+            Self::Authentication => "ElevenLabs rejected the API key.",
+            Self::MissingKey => "Scribe has no ElevenLabs API key.",
+            Self::CredentialStore => "Uttr could not read the ElevenLabs API key.",
+            Self::Connection => "Uttr could not connect to ElevenLabs.",
+            Self::Timeout(_) => "ElevenLabs timed out.",
+            Self::Coverage => "ElevenLabs could not confirm the full recording.",
+            Self::Provider => "ElevenLabs could not transcribe this recording.",
         }
     }
 

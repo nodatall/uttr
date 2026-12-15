@@ -33,6 +33,7 @@ typedef struct {
     uintptr_t sample_count;
     int32_t sample_rate;
     int32_t channel_count;
+    uint64_t capture_ns;
 } UttrFullSystemAudioPcmBuffer;
 
 typedef struct {

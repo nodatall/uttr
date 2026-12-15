@@ -1,7 +1,7 @@
-use crate::managers::history::{HistoryEntry, HistoryManager};
+use crate::managers::history::{HistoryEntry, HistoryManager, MeetingPlayback};
 use std::path::{Component, Path};
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 fn is_safe_recording_file_name(file_name: &str) -> bool {
     let path = Path::new(file_name);
@@ -55,6 +55,14 @@ pub async fn get_audio_file_path(
     path.to_str()
         .ok_or_else(|| "Invalid file path".to_string())
         .map(|s| s.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_meeting_playback(app: AppHandle, id: i64) -> Option<MeetingPlayback> {
+    app.state::<Arc<HistoryManager>>()
+        .get_meeting_playback(id)
+        .await
 }
 
 #[tauri::command]

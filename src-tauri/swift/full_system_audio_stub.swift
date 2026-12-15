@@ -32,7 +32,8 @@ private func makeEmptyPcmBuffer(sampleRate: Int32 = 0, channelCount: Int32 = 0) 
         samples: nil,
         sample_count: 0,
         sample_rate: sampleRate,
-        channel_count: channelCount
+        channel_count: channelCount,
+        capture_ns: 0
     )
 }
 
