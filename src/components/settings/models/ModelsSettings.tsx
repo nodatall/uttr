@@ -31,7 +31,6 @@ const useModelsSettingsController = () => {
         settings?.debug_mode ||
         settings?.scribe_live_dictation,
     );
-  const [switchingModelId, setSwitchingModelId] = useState<string | null>(null);
   const [languageFilter, setLanguageFilter] = useState("all");
   const [languageDropdownOpen, setLanguageDropdownOpen] = useState(false);
   const [languageSearch, setLanguageSearch] = useState("");
@@ -39,7 +38,8 @@ const useModelsSettingsController = () => {
   const languageSearchInputRef = useRef<HTMLInputElement>(null);
   const {
     models,
-    currentModel,
+    currentModel: savedModel,
+    pendingModel,
     downloadingModels,
     downloadProgress,
     downloadStats,
@@ -50,6 +50,9 @@ const useModelsSettingsController = () => {
     selectModel,
     deleteModel,
   } = useModelStore();
+  // A cloud choice is a preference; only a local engine needs to finish loading.
+  const currentModel =
+    pendingModel && isCloudModel(pendingModel) ? pendingModel : savedModel;
   const localizedLanguages = useMemo(
     () =>
       getLocalizedLanguages(
@@ -113,7 +116,7 @@ const useModelsSettingsController = () => {
     if (modelId in downloadingModels) {
       return "downloading";
     }
-    if (switchingModelId === modelId) {
+    if (pendingModel === modelId && !isCloudModel(modelId)) {
       return "switching";
     }
     if (modelId === currentModel) {
@@ -140,18 +143,14 @@ const useModelsSettingsController = () => {
   };
 
   const handleModelSelect = async (modelId: string) => {
-    setSwitchingModelId(modelId);
-    try {
-      const success = await selectModel(modelId);
-      if (!success) {
-        toast.error(
-          t("onboarding.errors.selectModel", {
-            defaultValue: "Failed to switch model.",
-          }),
-        );
-      }
-    } finally {
-      setSwitchingModelId(null);
+    if (modelId === pendingModel) return;
+    if (!(await selectModel(modelId))) {
+      toast.error(
+        t("onboarding.errors.selectModel", {
+          defaultValue: "Failed to switch model.",
+        }),
+        { description: useModelStore.getState().error },
+      );
     }
   };
 
@@ -196,7 +195,9 @@ const useModelsSettingsController = () => {
       return [];
     }
 
-    return models.filter((model: ModelInfo) => isCloudModel(model.id));
+    return models
+      .filter((model) => isCloudModel(model.id))
+      .sort((a, b) => a.id.localeCompare(b.id));
   }, [showModelControls, models]);
 
   // Filter local models based on language filter

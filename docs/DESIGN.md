@@ -137,7 +137,7 @@ The desktop app sidebar is compact and persistent. Inactive items are muted; act
 
 Settings groups are single rounded containers with internal row dividers. Each row has label content on the left and the control on the right. Descriptions should be short and only visible when they help the user decide.
 
-Cloud transcription models use the same selectable cards in the Models screen. Configure provider credentials on the API Keys screen.
+Cloud transcription models use the same selectable cards in the Models screen. Keep variants from the same provider together in a stable order. Mark a cloud choice active immediately. If saving fails, restore the saved choice and show the error. Show switching progress while a local engine loads. Configure provider credentials on the API Keys screen.
 
 ## Buttons
 
@@ -161,7 +161,9 @@ Pills are for status, selected model/provider state, and compact metadata. Avoid
 
 The recording overlay should feel immediate and lightweight. It may use the app font and accent colors, but it must not look like a settings card. Warm, recording, transcribing, and processing states should be visually distinct without adding heavy borders.
 
-Show recording feedback at full opacity on the first rendered frame. Repeated native show events for the same visible state must preserve the waveform's current speech response.
+Start the recording bar's 90 ms fade-in as soon as the shortcut is pressed. Skip the fade for reduced motion. Moving from Fn preview to recording and receiving repeated native show events must keep the bar visible without restarting the fade or interrupting the waveform.
+
+When Groq recovers a failed cloud dictation, paste the recovered text before showing a native alert. Name the original provider, explain the failure, and tell the user which model transcribed the recording and whether their selection was saved. If the retry fails, show both failures in the alert.
 
 Full-system meeting recording uses the session/settings surface for status and should not show the compact bottom recording overlay while passively recording. If normal dictation runs during a meeting, show the compact overlay only for that nested dictation/transcribing flow, then return to the meeting state with the bottom overlay hidden.
 

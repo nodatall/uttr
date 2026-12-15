@@ -420,6 +420,8 @@ pub struct AppSettings {
     #[serde(default = "default_model")]
     pub selected_model: String,
     #[serde(default)]
+    pub selected_model_is_explicit: bool,
+    #[serde(default)]
     pub scribe_live_dictation: bool,
     #[serde(default)]
     pub onboarding_completed: bool,
@@ -970,9 +972,9 @@ fn ensure_onboarding_defaults(settings: &mut AppSettings) -> bool {
 
 pub fn ensure_default_selected_transcription_model(settings: &mut AppSettings) -> bool {
     let selected_model = settings.selected_model.trim();
-    if !selected_model.is_empty()
-        && selected_model != crate::managers::model::GROQ_MODEL_WHISPER_LARGE_V3_TURBO
-    {
+    let retired_default = !settings.selected_model_is_explicit
+        && selected_model == crate::managers::model::GROQ_MODEL_WHISPER_LARGE_V3_TURBO;
+    if !selected_model.is_empty() && !retired_default {
         return false;
     }
 
@@ -1131,6 +1133,7 @@ pub fn get_default_settings() -> AppSettings {
         autostart_enabled: default_autostart_enabled(),
         update_checks_enabled: default_update_checks_enabled(),
         selected_model: "".to_string(),
+        selected_model_is_explicit: false,
         scribe_live_dictation: false,
         onboarding_completed: false,
         install_id: default_install_id(),
@@ -1198,6 +1201,7 @@ impl AppSettings {
             model_id == crate::managers::model::ELEVENLABS_MODEL_SCRIBE_V3_LIVE;
         if !self.scribe_live_dictation {
             self.selected_model = model_id;
+            self.selected_model_is_explicit = true;
         } else if self.selected_model.is_empty() {
             ensure_default_selected_transcription_model(self);
         }
@@ -1341,9 +1345,11 @@ pub fn load_or_create_app_settings(app: &AppHandle) -> AppSettings {
 }
 
 pub fn get_settings(app: &AppHandle) -> AppSettings {
-    let store = app
-        .store(SETTINGS_STORE_PATH)
-        .expect("Failed to initialize store");
+    try_get_settings(app).expect("Failed to initialize store")
+}
+
+fn try_get_settings(app: &AppHandle) -> Result<AppSettings, String> {
+    let store = app.store(SETTINGS_STORE_PATH).map_err(|e| e.to_string())?;
 
     let mut settings = if let Some(settings_value) = store.get("settings") {
         serde_json::from_value::<AppSettings>(settings_value).unwrap_or_else(|_| {
@@ -1414,10 +1420,31 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
         }
     }
 
-    settings
+    Ok(settings)
 }
 
-pub fn write_settings(app: &AppHandle, mut settings: AppSettings) {
+static SETTINGS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Commit a change to the latest settings, including changes made while a request was in flight.
+pub(crate) fn update_settings<T>(
+    app: &AppHandle,
+    update: impl FnOnce(&mut AppSettings) -> T,
+) -> Result<T, String> {
+    let _guard = SETTINGS_WRITE_LOCK.lock().unwrap();
+    let mut settings = try_get_settings(app)?;
+    let result = update(&mut settings);
+    try_write_settings(app, settings)?;
+    Ok(result)
+}
+
+pub fn write_settings(app: &AppHandle, settings: AppSettings) {
+    let _guard = SETTINGS_WRITE_LOCK.lock().unwrap();
+    if let Err(error) = try_write_settings(app, settings) {
+        warn!("{}", error);
+    }
+}
+
+fn try_write_settings(app: &AppHandle, mut settings: AppSettings) -> Result<(), String> {
     match migrate_plaintext_api_keys_before_settings_write(app, &mut settings) {
         Ok(_) => {}
         Err(error) => {
@@ -1426,22 +1453,25 @@ pub fn write_settings(app: &AppHandle, mut settings: AppSettings) {
                 error
             );
             if has_unmigrated_plaintext_api_keys(&settings) {
-                warn!(
-                    "Skipping settings write because it would drop unmigrated plaintext API keys"
-                );
-                return;
+                return Err("Could not save settings while migrating stored API keys.".to_string());
             }
         }
     }
 
-    let store = app
-        .store(SETTINGS_STORE_PATH)
-        .expect("Failed to initialize store");
-
-    store.set("settings", serde_json::to_value(&settings).unwrap());
-    if let Err(e) = store.save() {
-        warn!("Failed to flush settings to disk: {}", e);
+    let store = app.store(SETTINGS_STORE_PATH).map_err(|e| e.to_string())?;
+    let previous = store.get("settings");
+    let value = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+    store.set("settings", value);
+    if let Err(error) = store.save() {
+        // The store updates its in-memory cache before attempting the disk write.
+        if let Some(previous) = previous {
+            store.set("settings", previous);
+        } else {
+            store.delete("settings");
+        }
+        return Err(format!("Could not save settings: {}", error));
     }
+    Ok(())
 }
 
 pub fn get_bindings(app: &AppHandle) -> HashMap<String, ShortcutBinding> {
@@ -1655,6 +1685,25 @@ mod tests {
             assert_eq!(reloaded.dictation_model_id(), DEFAULT_LOCAL_MODEL_ID);
             assert!(!reloaded.scribe_live_dictation);
         }
+    }
+
+    #[test]
+    fn selecting_turbo_after_scribe_survives_settings_reads_and_restart() {
+        use crate::managers::model::{
+            ELEVENLABS_MODEL_SCRIBE_V3_LIVE, GROQ_MODEL_WHISPER_LARGE_V3_TURBO,
+        };
+
+        let mut settings = get_default_settings();
+        settings.onboarding_completed = true;
+        settings.select_dictation_model(ELEVENLABS_MODEL_SCRIBE_V3_LIVE.to_string());
+        settings.select_dictation_model(GROQ_MODEL_WHISPER_LARGE_V3_TURBO.to_string());
+        let mut reloaded: AppSettings =
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert!(!ensure_onboarding_defaults(&mut reloaded));
+        assert_eq!(
+            reloaded.dictation_model_id(),
+            GROQ_MODEL_WHISPER_LARGE_V3_TURBO
+        );
     }
 
     #[test]

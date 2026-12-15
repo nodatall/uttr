@@ -225,10 +225,28 @@
 .recording-overlay.fade-in {
   opacity: 1;
   transition-duration: 0ms;
+  /* The preloaded panel may not have painted a hidden frame yet. */
+  animation: overlay-appear 90ms ease-out;
 }
 
 .recording-overlay.fn-preview {
   transition-duration: 0ms;
+}
+
+@keyframes overlay-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recording-overlay {
+    transition-property: none;
+  }
+
+  .recording-overlay.fade-in {
+    animation: none;
+  }
 }
 
 @keyframes overlay-spinner-rotate {

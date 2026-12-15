@@ -70,7 +70,8 @@ const startOverlayDrag = (event: React.MouseEvent<HTMLDivElement>) => {
 };
 
 const useRecordingOverlayController = () => {
-  const [isVisible, setIsVisible] = useState(true);
+  // The native window preloads while hidden. Fade in on the first show event.
+  const [isVisible, setIsVisible] = useState(false);
   const [state, setState] = useState<OverlayState>("recording");
   const [overlayAlert, setOverlayAlert] = useState<OverlayAlertKind | null>(
     null,
@@ -87,7 +88,7 @@ const useRecordingOverlayController = () => {
   const overlayAlertRef = useRef<OverlayAlertKind | null>(null);
   const hasDetectedSpeechRef = useRef(false);
   const quietSinceRef = useRef<number | null>(null);
-  const isVisibleRef = useRef(true);
+  const isVisibleRef = useRef(isVisible);
   const lastHideAtRef = useRef(0);
   const direction = getLanguageDirection(i18n.language);
   const isFnPreview = state === "fn-preview";
@@ -297,12 +298,11 @@ const useRecordingOverlayController = () => {
           }),
           listen<number[]>("mic-level", (event) => {
             const newLevels = event.payload as number[];
-            // Fallback only when hidden: if this webview missed `show-overlay`,
-            // level activity implies active recording.
+            // Recover a missed show event only in a visible window. Meeting
+            // levels can reach the hidden webview before the next shortcut.
             if (!isVisibleRef.current) {
-              // Ignore delayed mic-level events that often arrive right after hide
-              // to prevent a one-frame recording-wave flash at the end.
-              if (Date.now() - lastHideAtRef.current < 450) {
+              // Ignore delayed mic-level events during the native fade-out.
+              if (document.hidden || Date.now() - lastHideAtRef.current < 450) {
                 return;
               }
               setOverlayVisibility(true);

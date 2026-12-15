@@ -15,6 +15,7 @@ type SessionWindowState = {
 type FullSystemAudioTestState = {
   useSettingsIpc?: boolean;
   savedElevenLabsKey?: boolean;
+  holdTurboSave?: boolean;
   settings: {
     record_full_system_audio: boolean;
     always_on_microphone: boolean;
@@ -250,6 +251,7 @@ async function installBrowserMocks(
     >();
     let nextCallbackId = 1;
     let nextEventId = 1;
+    let turboSaveInProgress = false;
     const hasElevenLabsKey = () =>
       localStorage.getItem("mock-elevenlabs-saved") === null
         ? Boolean(testState.savedElevenLabsKey)
@@ -364,17 +366,45 @@ async function installBrowserMocks(
             return null;
           case "plugin:clipboard-manager|write_text":
             return null;
-          case "get_current_model":
-            return (
+          case "get_current_model": {
+            const saved =
               localStorage.getItem("mock-selected-model") ??
-              "parakeet-tdt-0.6b-v3"
-            );
+              "parakeet-tdt-0.6b-v3";
+            if (turboSaveInProgress) {
+              // Deliver an engine-triggered read after the new preference has been committed.
+              await new Promise((resolve) =>
+                window.addEventListener("release-stale-model", resolve, {
+                  once: true,
+                }),
+              );
+            }
+            return saved;
+          }
           case "set_active_model":
+            if (
+              e2eState.holdTurboSave &&
+              args.modelId === "groq-whisper-large-v3-turbo"
+            ) {
+              await new Promise((resolve) =>
+                window.addEventListener("commit-model", resolve, {
+                  once: true,
+                }),
+              );
+              turboSaveInProgress = true;
+            }
+            if (args.modelId !== "elevenlabs-scribe-v3-live") {
+              dispatchTauriEvent("model-state-changed", {
+                event_type: "loading_started",
+                model_id: args.modelId,
+              });
+            }
             localStorage.setItem("mock-selected-model", String(args.modelId));
+            turboSaveInProgress = false;
             dispatchTauriEvent("settings-changed", {
               setting: "scribe_live_dictation",
               value: args.modelId === "elevenlabs-scribe-v3-live",
             });
+            dispatchTauriEvent("model-state-changed", null);
             return null;
           case "get_post_process_api_key_statuses":
             return { elevenlabs: hasElevenLabsKey() };
@@ -415,14 +445,14 @@ async function installBrowserMocks(
                   "Higher quality.",
                 ],
                 [
-                  "groq-whisper-large-v3-turbo",
-                  "Groq Whisper Large V3 Turbo",
-                  "Extremely fast.",
-                ],
-                [
                   "openai-gpt-4o-transcribe",
                   "OpenAI GPT-4o Transcribe",
                   "Accuracy-first dictation.",
+                ],
+                [
+                  "groq-whisper-large-v3-turbo",
+                  "Groq Whisper Large V3 Turbo",
+                  "Extremely fast.",
                 ],
                 [
                   "elevenlabs-scribe-v3-live",
@@ -695,6 +725,9 @@ test.describe("full-system audio settings", () => {
       }),
     });
     await models.click();
+    await expect(
+      groq.locator("xpath=following-sibling::*[1]").getByRole("heading"),
+    ).toHaveText("Groq Whisper Large V3 Turbo");
     await expect(scribe).toContainText("Cloud");
     await scribe.click();
     await expect(scribe).toContainText("Active");
@@ -724,6 +757,103 @@ test.describe("full-system audio settings", () => {
     await expect(scribe).toContainText("Active");
     await groq.click();
     await expect(groq).toContainText("Active");
+  });
+
+  test("switches to Groq Turbo without a loading flash or a stale active card", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.settings.debug_mode = true;
+    state.useSettingsIpc = true;
+    state.holdTurboSave = true;
+    await installBrowserMocks(page, state);
+    await page.addInitScript(() => {
+      localStorage.setItem("mock-selected-model", "elevenlabs-scribe-v3-live");
+    });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    const turbo = page.getByRole("button", {
+      name: /Groq Whisper Large V3 Turbo/,
+    });
+    const scribe = page.getByRole("button", {
+      name: /ElevenLabs Scribe v3 Live/,
+    });
+    await expect(scribe).toContainText("Active");
+    await turbo.click();
+    await page.screenshot({ path: testInfo.outputPath("turbo-pending.png") });
+    await expect(page.getByText("Switching...", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(turbo).toContainText("Active");
+    await page.evaluate(() => window.dispatchEvent(new Event("commit-model")));
+    await expect
+      .poll(() =>
+        page.evaluate(() => localStorage.getItem("mock-selected-model")),
+      )
+      .toBe("groq-whisper-large-v3-turbo");
+    await page.evaluate(async () => {
+      window.dispatchEvent(new Event("release-stale-model"));
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    });
+    await expect(turbo).toContainText("Active");
+    await expect(scribe).not.toContainText("Active");
+    await page.screenshot({ path: testInfo.outputPath("turbo-selected.png") });
+  });
+
+  test("saves the last cloud model clicked while a previous switch is pending", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    state.settings.debug_mode = true;
+    state.useSettingsIpc = true;
+    state.holdTurboSave = true;
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    const turbo = page.getByRole("button", {
+      name: /Groq Whisper Large V3 Turbo/,
+    });
+    const scribe = page.getByRole("button", {
+      name: /ElevenLabs Scribe v3 Live/,
+    });
+    await turbo.click();
+    await scribe.click();
+    await expect(scribe).toContainText("Active");
+    await page.evaluate(() => window.dispatchEvent(new Event("commit-model")));
+    await expect
+      .poll(() =>
+        page.evaluate(() => localStorage.getItem("mock-selected-model")),
+      )
+      .toBe("elevenlabs-scribe-v3-live");
+    await page.reload();
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    await expect(scribe).toContainText("Active");
+  });
+
+  test("restores the saved model when selecting Groq Turbo fails", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    state.settings.debug_mode = true;
+    state.useSettingsIpc = true;
+    state.commandFailures = {
+      set_active_model: { error: "Could not save the selected model." },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    const local = page.getByRole("button", { name: /Parakeet V3/ });
+    const turbo = page.getByRole("button", {
+      name: /Groq Whisper Large V3 Turbo/,
+    });
+    await expect(local).toContainText("Active");
+    await turbo.click();
+    await expect(
+      page.getByText("Could not save the selected model."),
+    ).toBeVisible();
+    await expect(local).toContainText("Active");
+    await expect(turbo).not.toContainText("Active");
   });
 
   test("keeps model and key settings available after clearing the only key while Scribe is selected", async ({

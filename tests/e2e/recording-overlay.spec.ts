@@ -108,25 +108,71 @@ test.beforeEach(async ({ page }) => {
   await page.waitForFunction(
     () => (window as any).__overlayListeners.size === 4,
   );
-  await emitOverlayEvent(page, "show-overlay", "recording");
-  await expect(page.locator("canvas")).toHaveCount(1);
+  await expect(page.locator(".recording-overlay")).toHaveCSS("opacity", "0");
 });
 
-test("recording feedback is fully visible on the first rendered frame", async ({
-  page,
-}, testInfo) => {
-  await emitOverlayEvent(page, "hide-overlay");
-  await expect(page.locator(".recording-overlay")).toHaveCSS("opacity", "0");
-  const opacity = await page.evaluate(async () => {
-    (window as any).__emitOverlayEvent("show-overlay", "recording");
-    await new Promise(requestAnimationFrame);
-    await new Promise(requestAnimationFrame);
-    return Number(
-      getComputedStyle(document.querySelector(".recording-overlay")!).opacity,
-    );
+function sampleEntrance(page: Page, state: "recording" | "fn-preview") {
+  return page.locator(".recording-overlay").evaluate(async (element, state) => {
+    // Pause at the midpoint before a slow test runner can miss the short fade.
+    await new Promise<void>((resolve) => {
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        resolve();
+      });
+      observer.observe(element, { attributeFilter: ["class"] });
+      (window as any).__emitOverlayEvent("show-overlay", state);
+    });
+    const [fade] = element.getAnimations();
+    const duration = Number(fade?.effect?.getTiming().duration ?? 0);
+    if (fade) {
+      fade.pause();
+      fade.currentTime = duration / 2;
+    }
+    return { duration, opacity: getComputedStyle(element).opacity };
+  }, state);
+}
+
+for (const state of ["fn-preview", "recording"] as const) {
+  test(`${state} fades in once as recording starts`, async ({
+    page,
+  }, testInfo) => {
+    await page.setViewportSize({ width: 172, height: 42 });
+    await page.addStyleTag({
+      content: "html { background: #16181e !important; }",
+    });
+    const overlay = page.locator(".recording-overlay");
+    const { duration, opacity } = await sampleEntrance(page, state);
+    expect(duration).toBe(90);
+    expect(Number(opacity)).toBeGreaterThan(0);
+    expect(Number(opacity)).toBeLessThan(1);
+    await page.screenshot({ path: testInfo.outputPath("mid-fade.png") });
+
+    await emitOverlayEvent(page, "show-overlay", "recording");
+    await expect(overlay).not.toHaveClass(/fn-preview/);
+    await expect(overlay).toHaveCSS("opacity", opacity);
+    await overlay.evaluate((element) => element.getAnimations()[0].play());
+    await expect(overlay).toHaveCSS("opacity", "1");
+    await page.screenshot({ path: testInfo.outputPath("recording-start.png") });
   });
-  await page.screenshot({ path: testInfo.outputPath("recording-start.png") });
-  expect(opacity).toBe(1);
+}
+
+test("reduced motion skips the recording fade", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(await sampleEntrance(page, "fn-preview")).toEqual({
+    duration: 0,
+    opacity: "1",
+  });
+});
+
+test("background mic levels cannot start the fade in a hidden window", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { value: true });
+  });
+  await emitOverlayEvent(page, "mic-level", Array(16).fill(0.08));
+  await expect(page.locator("canvas")).toHaveCount(0);
+  await expect(page.locator(".recording-overlay")).toHaveCSS("opacity", "0");
 });
 
 test("Fn down shows a still waveform that moves with speech", async ({
@@ -137,15 +183,8 @@ test("Fn down shows a still waveform that moves with speech", async ({
     content: "html { background: #16181e !important; }",
   });
   const overlay = page.locator(".recording-overlay");
-  await emitOverlayEvent(page, "hide-overlay");
-  const opacity = await page.evaluate(async () => {
-    (window as any).__emitOverlayEvent("show-overlay", "fn-preview");
-    await new Promise(requestAnimationFrame);
-    await new Promise(requestAnimationFrame);
-    return getComputedStyle(document.querySelector(".recording-overlay")!)
-      .opacity;
-  });
-  expect(opacity).toBe("1");
+  await emitOverlayEvent(page, "show-overlay", "fn-preview");
+  await expect(overlay).toHaveCSS("opacity", "1");
   const silentFrame = await waveformFrame(page);
   await emitOverlayEvent(page, "mic-level", Array(16).fill(0.08));
   expect(
@@ -192,6 +231,8 @@ test("the recording waveform eases into a pause and resumes with speech", async 
     content: "html { background: #16181e !important; }",
   });
   await page.clock.install();
+  await emitOverlayEvent(page, "show-overlay", "recording");
+  await expect(page.locator("canvas")).toHaveCount(1);
   const speech = Array(16).fill(0.08);
   const silence = Array(16).fill(0);
   await emitOverlayEvent(page, "mic-level", speech);
@@ -243,7 +284,6 @@ test("native show retries preserve the active speech waveform", async ({
       return setAmplitude.call(this, amplitude);
     };
   });
-  await emitOverlayEvent(page, "hide-overlay");
   await emitOverlayEvent(page, "show-overlay", "recording");
   const silentFrame = await waveformFrame(page);
   await emitOverlayEvent(page, "mic-level", Array(16).fill(0.08));

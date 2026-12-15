@@ -2,7 +2,7 @@ use crate::managers::model::{
     is_cloud_model_id, ModelInfo, ModelManager, ELEVENLABS_MODEL_SCRIBE_V3_LIVE,
 };
 use crate::managers::transcription::TranscriptionManager;
-use crate::settings::{get_settings, write_settings};
+use crate::settings::{get_settings, update_settings, write_settings};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
@@ -84,23 +84,59 @@ pub async fn set_active_model(
         return Err(format!("Model not downloaded: {}", model_id));
     }
 
+    select_dictation_model(&app_handle, &transcription_manager, model_id, None).map(|_| ())
+}
+
+/// A recovered dictation may replace its failed model only while that choice is still current.
+pub(crate) fn select_dictation_model(
+    app_handle: &AppHandle,
+    transcription_manager: &TranscriptionManager,
+    model_id: String,
+    expected_model: Option<&str>,
+) -> Result<bool, String> {
+    static MODEL_SELECTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _selection = MODEL_SELECTION.lock().unwrap();
+    if expected_model
+        .is_some_and(|expected| get_settings(app_handle).dictation_model_id() != expected)
+    {
+        return Ok(false);
+    }
+
     // Live dictation owns its connection. Keep the compatible engine for other jobs.
+    let previous_engine = transcription_manager.get_current_model();
+    let switched_engine = model_id != ELEVENLABS_MODEL_SCRIBE_V3_LIVE
+        && previous_engine.as_deref() != Some(&model_id);
     if model_id != ELEVENLABS_MODEL_SCRIBE_V3_LIVE {
         transcription_manager
             .load_model(&model_id)
             .map_err(|e| e.to_string())?;
     }
-    let mut settings = get_settings(&app_handle);
-    settings.select_dictation_model(model_id);
-    let live = settings.scribe_live_dictation;
-    write_settings(&app_handle, settings);
+    let live = update_settings(app_handle, |settings| {
+        settings.select_dictation_model(model_id);
+        settings.scribe_live_dictation
+    })
+    .inspect_err(|_| {
+        if switched_engine {
+            let restore = match previous_engine {
+                Some(id) => transcription_manager.load_model(&id),
+                None => transcription_manager.unload_model(),
+            };
+            if let Err(restore_error) = restore {
+                log::warn!(
+                    "Could not restore the previous engine after settings save failed: {}",
+                    restore_error
+                );
+                let _ = transcription_manager.unload_model();
+            }
+        }
+    })?;
     let _ = app_handle.emit(
         "settings-changed",
         serde_json::json!({ "setting": "scribe_live_dictation", "value": live }),
     );
     let _ = app_handle.emit("model-state-changed", ());
 
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]

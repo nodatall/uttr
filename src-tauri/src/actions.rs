@@ -9,6 +9,7 @@ use crate::app_context::{collect_text_context, AppContextSnapshot};
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::byok_secrets;
+use crate::dictation_fallback::{retry_with_groq, GroqFallback, ProviderFailure};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::full_system_audio::{
     FullSystemAudioSessionManager, FullSystemSessionSnapshot, FullSystemSessionStartResult,
@@ -16,9 +17,9 @@ use crate::managers::full_system_audio::{
     FullSystemTranscriptionSource, FullSystemTranscriptionSourceSamples,
 };
 use crate::managers::history::HistoryManager;
-use crate::managers::model::is_cloud_model_id;
+use crate::managers::model::{is_cloud_model_id, OPENAI_MODEL_GPT_4O_TRANSCRIBE};
 use crate::managers::transcription::{
-    is_accidental_fn_tap, DictationRequestContext, DictationTranscription,
+    is_accidental_fn_tap, DictationPass, DictationRequestContext, DictationTranscription,
     MeetingTranscription, TranscriptionManager,
 };
 use crate::meeting_feed::{host_time_ns, MeetingFeed, MeetingFeedStatus, ScreenStatus};
@@ -53,6 +54,7 @@ use tauri::AppHandle;
 use tauri::Emitter;
 use tauri::Manager;
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tokio::time::{sleep, timeout};
 
 const NO_INPUT_OVERLAY_MIN_DURATION: Duration = Duration::from_secs(4);
@@ -1174,11 +1176,18 @@ async fn transcribe_full_pass_with_timeout(
     source: Option<&str>,
     timeout_duration: Duration,
     dictation: Option<&DictationRequestContext>,
+    settings: &AppSettings,
 ) -> Result<DictationTranscription, anyhow::Error> {
     let transcribe = async {
         if let Some(context) = dictation {
-            tm.transcribe_dictation_with_source(samples, source, context)
-                .await
+            tm.transcribe_dictation_with_source(
+                samples,
+                source,
+                context,
+                settings,
+                DictationPass::Primary,
+            )
+            .await
         } else {
             tm.transcribe_with_source(samples, source)
                 .await
@@ -1187,6 +1196,14 @@ async fn transcribe_full_pass_with_timeout(
     };
     match timeout(timeout_duration, transcribe).await {
         Ok(result) => result,
+        Err(_)
+            if dictation.is_some() && settings.selected_model == OPENAI_MODEL_GPT_4O_TRANSCRIBE =>
+        {
+            Err(
+                ProviderFailure::OpenAi(crate::groq_client::DirectTranscriptionErrorKind::Timeout)
+                    .into(),
+            )
+        }
         Err(_) => Err(anyhow::anyhow!(
             "Transcription timed out after {}s",
             timeout_duration.as_secs()
@@ -1589,6 +1606,46 @@ where
     F: FnOnce(),
 {
     complete_dictation_operation_if_active(operation_id, publish)
+}
+
+fn report_transcription_failure(
+    app: &AppHandle,
+    completion_mode: TranscriptionCompletionMode,
+    operation_id: OperationId,
+    message: String,
+) {
+    publish_transcription_error_if_operation_active(operation_id, || {
+        if completion_mode == TranscriptionCompletionMode::Standard {
+            // Global dictation often runs with the main webview hidden or unloaded.
+            app.dialog()
+                .message(message)
+                .title("Dictation failed")
+                .kind(MessageDialogKind::Error)
+                .show(|_| {});
+        } else {
+            let _ = app.emit("transcription-error", message);
+        }
+    });
+}
+
+fn show_recovered_dictation(
+    app: &AppHandle,
+    tm: &TranscriptionManager,
+    failure: ProviderFailure,
+    model: GroqFallback,
+) {
+    let switched = crate::commands::models::select_dictation_model(
+        app,
+        tm,
+        model.id.to_string(),
+        Some(failure.model_id()),
+    );
+    let message = model.recovery_message(failure, switched);
+    app.dialog()
+        .message(message)
+        .title("Dictation recovered")
+        .kind(MessageDialogKind::Info)
+        .show(|_| {});
 }
 
 async fn await_dictation_post_processing_if_active<F, T>(
@@ -3924,6 +3981,8 @@ fn handle_transcription_stop(
         .map(|samples| transcription_watchdog_delay(samples.len()))
         .unwrap_or(FULL_PASS_TRANSCRIPTION_BASE_TIMEOUT + FULL_PASS_TRANSCRIPTION_WATCHDOG_GRACE);
 
+    let retry_started = Arc::new(AtomicBool::new(false));
+    let retry_for_watchdog = Arc::clone(&retry_started);
     let transcription_task = tauri::async_runtime::spawn(async move {
         let mut finish_guard = Some(
             finish_guard
@@ -4108,6 +4167,7 @@ fn handle_transcription_stop(
             return;
         }
 
+        let settings = get_settings(&ah);
         let is_scribe = scribe.is_some();
         let transcription_result = if let Some(session) = scribe {
             session
@@ -4136,6 +4196,7 @@ fn handle_transcription_stop(
                     );
                     Ok(DictationTranscription::Text(text))
                 }
+                Err(err) if err.is::<ProviderFailure>() => Err(err),
                 Err(incremental_err) => {
                     warn!(
                         "Incremental path unavailable, falling back to full-pass transcription: {}",
@@ -4153,6 +4214,7 @@ fn handle_transcription_stop(
                         transcription_source_for_binding(&binding_id),
                         transcription_timeout,
                         dictation_context.as_ref(),
+                        &settings,
                     )
                     .await
                 }
@@ -4176,6 +4238,7 @@ fn handle_transcription_stop(
                 transcription_source_for_binding(&binding_id),
                 transcription_timeout,
                 dictation_context.as_ref(),
+                &settings,
             )
             .await
         } else {
@@ -4197,18 +4260,54 @@ fn handle_transcription_stop(
                 transcription_source_for_binding(&binding_id),
                 transcription_timeout,
                 dictation_context.as_ref(),
+                &settings,
             )
             .await
         };
+        let fallback_model = GroqFallback::for_recording(settings.translate_to_english);
+        let transcription_result = if let Some(context) = dictation_context.as_ref() {
+            retry_with_groq(
+                transcription_result,
+                fallback_model,
+                &samples_clone,
+                |audio| async {
+                    if dictation_output_was_cancelled(
+                        operation_id,
+                        &completion_context,
+                        quick_cancel_generation_at_start,
+                        &tm_for_worker,
+                        cancel_generation_at_start,
+                    ) {
+                        anyhow::bail!("Transcription cancelled");
+                    }
+                    retry_started.store(true, Ordering::Release);
+                    let mut retry_settings = settings;
+                    retry_settings.select_dictation_model(fallback_model.id.to_string());
+                    let retry = tm_for_worker.transcribe_dictation_with_source(
+                        audio,
+                        transcription_source_for_binding(&binding_id),
+                        context,
+                        &retry_settings,
+                        DictationPass::GroqRecovery,
+                    );
+                    timeout(transcription_timeout, retry)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("The Groq request timed out."))?
+                },
+            )
+            .await
+        } else {
+            transcription_result.map(|result| (result, None))
+        };
         match transcription_result {
-            Ok(DictationTranscription::NoSpeech) => {
+            Ok((DictationTranscription::NoSpeech, _)) => {
                 complete_transcription_ui_if_active(completion_mode, operation_id, || {
                     restore_ui_after_transcription(&ah, &completion_context);
                 });
                 ui_guard.suppress();
                 return;
             }
-            Ok(DictationTranscription::Text(transcription)) => {
+            Ok((DictationTranscription::Text(transcription), recovered)) => {
                 if dictation_output_was_cancelled(
                     operation_id,
                     &completion_context,
@@ -4720,6 +4819,8 @@ fn handle_transcription_stop(
                                     &ah_clone,
                                     &paste_completion_context,
                                 );
+                            } else if let Some(failure) = recovered {
+                                show_recovered_dictation(&ah_clone, &tm_for_paste, failure, fallback_model);
                             }
                         });
                         if let Err(e) = schedule_result {
@@ -4788,7 +4889,7 @@ fn handle_transcription_stop(
                     change_tray_icon(&ah, TrayIconState::Idle);
                     return;
                 }
-                if suspected_no_input && !is_scribe {
+                if suspected_no_input && !is_scribe && !retry_started.load(Ordering::Acquire) {
                     refresh_microphone_stream_after_suspected_no_input(
                         &ah,
                         &binding_id,
@@ -4806,9 +4907,7 @@ fn handle_transcription_stop(
                     return;
                 }
                 error!("Global Shortcut Transcription error: {}", err);
-                publish_transcription_error_if_operation_active(operation_id, || {
-                    let _ = ah.emit("transcription-error", err.to_string());
-                });
+                report_transcription_failure(&ah, completion_mode, operation_id, err.to_string());
                 restore_ui_after_transcription(&ah, &completion_context);
             }
         }
@@ -4819,6 +4918,11 @@ fn handle_transcription_stop(
         let task_completed = Arc::clone(&task_completed);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(transcription_watchdog).await;
+            if !task_completed.load(Ordering::Relaxed) && retry_for_watchdog.load(Ordering::Acquire)
+            {
+                tokio::time::sleep(transcription_watchdog - FULL_PASS_TRANSCRIPTION_WATCHDOG_GRACE)
+                    .await;
+            }
             if task_completed.load(Ordering::Relaxed) {
                 return;
             }
@@ -4840,12 +4944,12 @@ fn handle_transcription_stop(
                 transcription_watchdog.as_secs()
             );
             transcription_task.abort();
-            publish_transcription_error_if_operation_active(operation_id, || {
-                let _ = app_for_watchdog.emit(
-                    "transcription-error",
-                    "Transcription timed out. Please try again.".to_string(),
-                );
-            });
+            report_transcription_failure(
+                &app_for_watchdog,
+                completion_mode,
+                operation_id,
+                "Transcription timed out. Please try again.".to_string(),
+            );
         });
     }
 }
