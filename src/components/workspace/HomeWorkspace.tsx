@@ -12,6 +12,7 @@ import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   Activity,
+  ArrowLeft,
   AudioLines,
   Copy,
   FileText,
@@ -58,7 +59,6 @@ interface HomeWorkspaceProps {
     recordingStoppedAt: number | null;
     clockNow: number;
   };
-  onOpenSessionEntry: (entry: HistoryEntry) => void;
 }
 
 const isLiveSession = (stage: SessionWindowStage) =>
@@ -96,7 +96,7 @@ const MEETING_WAVE_SILENCE_GATE = 0.0025;
 const MEETING_WAVE_BASELINE_OFFSET_PX = 5;
 
 type SummarySectionKey = "current_gist" | "key_points";
-type MeetingView = "record" | "history";
+type MeetingView = "record" | "history" | HistoryEntry;
 type PendingSessionAction = "start" | "stop" | null;
 
 interface SessionActionState {
@@ -311,6 +311,7 @@ const formatElapsedTime = (elapsedMs: number): string => {
 
 interface HomeHeaderProps {
   showingHistory: boolean;
+  reviewingMeeting: boolean;
   live: boolean;
   complete: boolean;
   showElapsed: boolean;
@@ -540,6 +541,7 @@ const MeetingAudioWave: React.FC<{
 
 const HomeHeader: React.FC<HomeHeaderProps> = ({
   showingHistory,
+  reviewingMeeting,
   live,
   complete,
   showElapsed,
@@ -564,12 +566,18 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
             <h1 className="text-[28px] font-semibold tracking-tight text-text">
               {t("workspace.home.meetings", { defaultValue: "Meetings" })}
             </h1>
-            <p className="max-w-2xl text-sm text-text/52">
-              {t("workspace.home.meetingsHistoryDescription", {
-                defaultValue:
-                  "Review saved meeting recordings and open their summaries.",
-              })}
-            </p>
+            {reviewingMeeting && (
+              <button
+                type="button"
+                className="flex cursor-pointer items-center gap-2 text-sm text-text/70 hover:text-text"
+                onClick={onSelectHistory}
+              >
+                <ArrowLeft className="h-4 w-4" />
+                {t("workspace.home.backToHistory", {
+                  defaultValue: "Back to history",
+                })}
+              </button>
+            )}
           </>
         ) : live || complete ? (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -604,19 +612,11 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
             </span>
           </div>
         ) : (
-          <>
-            <h1 className="text-[28px] font-semibold tracking-tight text-text">
-              {t("workspace.home.recordFullSystem", {
-                defaultValue: "Record full system",
-              })}
-            </h1>
-            <p className="max-w-2xl text-sm text-text/52">
-              {t("workspace.home.description", {
-                defaultValue:
-                  "Start a full-system recording with live session summarization.",
-              })}
-            </p>
-          </>
+          <h1 className="text-[28px] font-semibold tracking-tight text-text">
+            {t("workspace.home.recordFullSystem", {
+              defaultValue: "Record full system",
+            })}
+          </h1>
         )}
       </div>
       <div className="flex flex-wrap items-center justify-end gap-2">
@@ -967,17 +967,14 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
                         defaultValue: "Ready to start",
                       })}
                 </h2>
-                <p className="text-sm leading-6 text-text/52">
-                  {isStarting
-                    ? t("workspace.home.startingDescription", {
-                        defaultValue:
-                          "Preparing system audio and microphone capture.",
-                      })
-                    : t("workspace.home.readyDescription", {
-                        defaultValue:
-                          "Use Start for full-system audio recording and session summarization.",
-                      })}
-                </p>
+                {isStarting && (
+                  <p className="text-sm leading-6 text-text/52">
+                    {t("workspace.home.startingDescription", {
+                      defaultValue:
+                        "Preparing system audio and microphone capture.",
+                    })}
+                  </p>
+                )}
               </div>
             </div>
           </div>
@@ -1161,13 +1158,24 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
     [],
   );
 
+  const videoPath = playback?.video_path;
+  const copyLabel = videoPath
+    ? t("workspace.home.copyRawTranscriptWithVideoPath", {
+        defaultValue: "Copy raw transcript and video path",
+      })
+    : t("workspace.home.copyRawTranscript", {
+        defaultValue: "Copy raw transcript",
+      });
+
   const copyRawTranscript = useCallback(async () => {
     if (!rawTranscript) {
       return;
     }
 
     try {
-      await writeText(rawTranscript);
+      await writeText(
+        videoPath ? `${rawTranscript}\n\nVideo: ${videoPath}` : rawTranscript,
+      );
       setCopied(true);
       if (copiedResetTimerRef.current) {
         clearTimeout(copiedResetTimerRef.current);
@@ -1179,7 +1187,7 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
     } catch (error) {
       toast.error(String(error));
     }
-  }, [rawTranscript]);
+  }, [rawTranscript, videoPath]);
 
   return (
     <div
@@ -1232,9 +1240,8 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
                     ? "border-logo-primary/35 bg-logo-primary/12 text-logo-primary shadow-[inset_0_0_0_1px_rgba(103,215,163,0.12)]"
                     : "border-white/10 bg-white/[0.04] text-text/70 hover:border-white/20 hover:bg-white/[0.09] hover:text-text"
                 }`}
-                aria-label={t("workspace.home.copyRawTranscript", {
-                  defaultValue: "Copy raw transcript",
-                })}
+                aria-label={copyLabel}
+                title={copyLabel}
               >
                 <Copy
                   className={`h-4 w-4 transition-transform duration-150 ${
@@ -1302,7 +1309,6 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
 export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   sessionState,
   sessionClock,
-  onOpenSessionEntry,
 }) => {
   const { t } = useTranslation();
   const [sessionAction, setSessionAction] = useState<SessionActionState>({
@@ -1312,11 +1318,20 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const [screen, setScreen] = useState<ScreenChoice | null>(null);
   const [selectedMeetingView, setSelectedMeetingView] =
     useState<MeetingView>("record");
+  const [openingHistory, setOpeningHistory] = useState(false);
+  const selectView = useCallback((view: MeetingView) => {
+    setOpeningHistory(false);
+    setSelectedMeetingView(view);
+  }, []);
+  const showHistory = useCallback(() => selectView("history"), [selectView]);
   const { recordingStartedAt, recordingStoppedAt, clockNow } = sessionClock;
   const live = isLiveSession(sessionState.stage);
   const recording = sessionState.stage === "active";
   const processing = isSessionProcessing(sessionState.stage);
-  const complete = sessionState.stage === "complete";
+  const meetingView = live ? "record" : selectedMeetingView;
+  const showingHistory = meetingView !== "record";
+  const entry = typeof meetingView === "object" ? meetingView : null;
+  const complete = !!entry || sessionState.stage === "complete";
   const elapsedMs = recordingStartedAt
     ? Math.max(0, (recordingStoppedAt ?? clockNow) - recordingStartedAt)
     : 0;
@@ -1331,9 +1346,13 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         : complete
           ? t("workspace.home.complete", { defaultValue: "Complete" })
           : t("workspace.home.readyTitle", { defaultValue: "Ready to start" }));
-  const rawTranscript = sessionState.rawTranscriptText?.trim() ?? "";
+  const rawTranscript =
+    (entry
+      ? entry.transcription_text
+      : sessionState.rawTranscriptText
+    )?.trim() ?? "";
   const sessionBody =
-    sessionState.summaryText?.trim() ||
+    (entry ? entry.post_processed_text : sessionState.summaryText)?.trim() ||
     (complete && !rawTranscript
       ? t("workspace.home.noTranscript", {
           defaultValue: "No transcript was captured for this session.",
@@ -1351,8 +1370,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     () => parseSummarySections(sessionBody),
     [sessionBody],
   );
-  const meetingView = live ? "record" : selectedMeetingView;
-  const showingHistory = meetingView === "history";
+  const historyEntryId = entry?.id ?? sessionState.historyEntryId;
   const pendingAction =
     sessionState === sessionAction.observedState ? sessionAction.pending : null;
   const isStarting = pendingAction === "start";
@@ -1360,8 +1378,11 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 
   // A shortcut can start an audio-only meeting while a screen is selected.
   useEffect(() => {
-    if (live) setScreen(null);
-  }, [live]);
+    if (live) {
+      setScreen(null);
+      selectView("record");
+    }
+  }, [live, selectView]);
 
   const handleStartSession = useCallback(async () => {
     if (live || isStarting) {
@@ -1401,14 +1422,6 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     }
   }, [isStarting, live, screen, sessionState, t]);
 
-  const handleOpenMeetingEntry = useCallback(
-    (entry: HistoryEntry) => {
-      setSelectedMeetingView("record");
-      onOpenSessionEntry(entry);
-    },
-    [onOpenSessionEntry],
-  );
-
   const handleStopSession = useCallback(async () => {
     if (!live || isStopping) {
       return;
@@ -1447,10 +1460,11 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   return (
     <div
       data-testid="home-workspace"
-      className={`mx-auto flex w-full max-w-5xl flex-col gap-5 ${complete ? "-mt-[16px]" : ""}`}
+      className={`mx-auto flex w-full max-w-5xl flex-col gap-5 ${complete && !showingHistory ? "-mt-[16px]" : ""}`}
     >
       <HomeHeader
         showingHistory={showingHistory}
+        reviewingMeeting={!!entry}
         live={live}
         complete={complete}
         showElapsed={showElapsed}
@@ -1462,8 +1476,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         processing={processing}
         onStartSession={handleStartSession}
         onStopSession={handleStopSession}
-        onSelectRecord={() => setSelectedMeetingView("record")}
-        onSelectHistory={() => setSelectedMeetingView("history")}
+        onSelectRecord={() => selectView("record")}
+        onSelectHistory={() => setOpeningHistory(meetingView !== "history")}
       />
 
       {!showingHistory &&
@@ -1474,20 +1488,24 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
           <MeetingScreen choice={screen} onChange={setScreen} />
         )}
 
-      {showingHistory ? (
-        <HistorySettings
-          mode="meetings"
-          compact
-          onOpenSessionEntry={handleOpenMeetingEntry}
-        />
-      ) : (
+      {!live && (openingHistory || meetingView === "history") && (
+        <div hidden={openingHistory}>
+          <HistorySettings
+            mode="meetings"
+            compact
+            onReady={openingHistory ? showHistory : undefined}
+            onOpenSessionEntry={selectView}
+          />
+        </div>
+      )}
+      {meetingView !== "history" && (
         <SessionSummaryPanel
-          key={sessionState.historyEntryId}
+          key={historyEntryId}
           recording={recording}
           live={live}
           complete={complete}
           isStarting={isStarting}
-          historyEntryId={sessionState.historyEntryId}
+          historyEntryId={historyEntryId}
           rawTranscript={rawTranscript}
           sessionBody={sessionBody}
           summaryPreamble={parsedSummary.preamble}

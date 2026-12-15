@@ -924,7 +924,7 @@ export type FileTranscriptionResult = { file_name: string; transcription_text: s
 export type FullSystemAudioReadinessStatus = { supported: boolean; ready: boolean; screen_recording_permission_granted: boolean | null; reason: string | null }
 export type FullSystemAudioSupportStatus = { supported: boolean; reason: string | null }
 export type FullSystemAudioToggleResult = { requested_enabled: boolean; stored_enabled: boolean; support: FullSystemAudioSupportStatus; readiness: FullSystemAudioReadinessStatus; error: string | null }
-export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; recording_source: string }
+export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; recording_source: string; has_video: boolean }
 /**
  * Result of changing keyboard implementation
  */

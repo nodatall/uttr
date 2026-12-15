@@ -59,6 +59,7 @@ pub struct HistoryEntry {
     pub post_processed_text: Option<String>,
     pub post_process_prompt: Option<String>,
     pub recording_source: String,
+    pub has_video: bool,
 }
 
 pub struct HistoryManager {
@@ -497,19 +498,7 @@ impl HistoryManager {
             "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source FROM transcription_history ORDER BY timestamp DESC"
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            Ok(HistoryEntry {
-                id: row.get("id")?,
-                file_name: row.get("file_name")?,
-                timestamp: row.get("timestamp")?,
-                saved: row.get("saved")?,
-                title: row.get("title")?,
-                transcription_text: row.get("transcription_text")?,
-                post_processed_text: row.get("post_processed_text")?,
-                post_process_prompt: row.get("post_process_prompt")?,
-                recording_source: row.get("recording_source")?,
-            })
-        })?;
+        let rows = stmt.query_map([], |row| history_entry(row, &self.recordings_dir))?;
 
         let mut entries = Vec::new();
         for row in rows {
@@ -521,10 +510,10 @@ impl HistoryManager {
 
     pub fn get_latest_entry(&self) -> Result<Option<HistoryEntry>> {
         let conn = self.get_connection()?;
-        Self::get_latest_entry_with_conn(&conn)
+        self.get_latest_entry_with_conn(&conn)
     }
 
-    fn get_latest_entry_with_conn(conn: &Connection) -> Result<Option<HistoryEntry>> {
+    fn get_latest_entry_with_conn(&self, conn: &Connection) -> Result<Option<HistoryEntry>> {
         let mut stmt = conn.prepare(
             "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source
              FROM transcription_history
@@ -533,19 +522,7 @@ impl HistoryManager {
         )?;
 
         let entry = stmt
-            .query_row([], |row| {
-                Ok(HistoryEntry {
-                    id: row.get("id")?,
-                    file_name: row.get("file_name")?,
-                    timestamp: row.get("timestamp")?,
-                    saved: row.get("saved")?,
-                    title: row.get("title")?,
-                    transcription_text: row.get("transcription_text")?,
-                    post_processed_text: row.get("post_processed_text")?,
-                    post_process_prompt: row.get("post_process_prompt")?,
-                    recording_source: row.get("recording_source")?,
-                })
-            })
+            .query_row([], |row| history_entry(row, &self.recordings_dir))
             .optional()?;
 
         Ok(entry)
@@ -592,19 +569,7 @@ impl HistoryManager {
         )?;
 
         let entry = stmt
-            .query_row([id], |row| {
-                Ok(HistoryEntry {
-                    id: row.get("id")?,
-                    file_name: row.get("file_name")?,
-                    timestamp: row.get("timestamp")?,
-                    saved: row.get("saved")?,
-                    title: row.get("title")?,
-                    transcription_text: row.get("transcription_text")?,
-                    post_processed_text: row.get("post_processed_text")?,
-                    post_process_prompt: row.get("post_process_prompt")?,
-                    recording_source: row.get("recording_source")?,
-                })
-            })
+            .query_row([id], |row| history_entry(row, &self.recordings_dir))
             .optional()?;
 
         Ok(entry)
@@ -730,18 +695,45 @@ struct MeetingTurn {
     text: String,
 }
 
+fn history_entry(row: &rusqlite::Row<'_>, root: &Path) -> rusqlite::Result<HistoryEntry> {
+    let file_name: String = row.get("file_name")?;
+    let recording_source: String = row.get("recording_source")?;
+    let has_video = recording_source == "full_system_audio"
+        && meeting_folder(root, &file_name).is_some_and(|folder| {
+            root.symlink_metadata().is_ok_and(|m| m.is_dir()) && saved_video(&folder).is_some()
+        });
+    Ok(HistoryEntry {
+        id: row.get("id")?,
+        file_name,
+        timestamp: row.get("timestamp")?,
+        saved: row.get("saved")?,
+        title: row.get("title")?,
+        transcription_text: row.get("transcription_text")?,
+        post_processed_text: row.get("post_processed_text")?,
+        post_process_prompt: row.get("post_process_prompt")?,
+        recording_source,
+        has_video,
+    })
+}
+
+fn saved_video(folder: &Path) -> Option<PathBuf> {
+    let video = folder.join("recording.mp4");
+    (folder.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && video.symlink_metadata().is_ok_and(|m| m.is_file()))
+    .then_some(video)
+}
+
 fn meeting_playback(root: &Path, file_name: &str) -> Option<MeetingPlayback> {
     let folder = meeting_folder(root, file_name)?;
     if !root.symlink_metadata().ok()?.is_dir() {
         return None;
     }
     let audio = root.join(file_name);
-    let video = folder.join("recording.mp4");
+    let video = saved_video(&folder);
     let events = folder.join("events.jsonl");
     let has_folder = folder.symlink_metadata().is_ok_and(|m| m.is_dir());
-    let has_video = has_folder && video.symlink_metadata().is_ok_and(|m| m.is_file());
     let has_audio = audio.symlink_metadata().is_ok_and(|m| m.is_file());
-    if !has_video && !has_audio {
+    if video.is_none() && !has_audio {
         return None;
     }
     let turns = if has_folder && events.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -752,7 +744,7 @@ fn meeting_playback(root: &Path, file_name: &str) -> Option<MeetingPlayback> {
         Vec::new()
     };
     Some(MeetingPlayback {
-        video_path: has_video.then(|| video.to_string_lossy().into_owned()),
+        video_path: video.map(|path| path.to_string_lossy().into_owned()),
         audio_path: has_audio.then(|| audio.to_string_lossy().into_owned()),
         turns,
     })
@@ -918,6 +910,15 @@ mod tests {
             assert!(manager.get_meeting_playback(id).await.is_none());
         }
         let id = row(&file, "full_system_audio");
+        let entries = manager.get_history_entries().await.unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.has_video)
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            vec![id]
+        );
         let mut events = String::from("malformed\n");
         let turn = serde_json::json!({"type":"transcript","final":true,"source":"microphone","text":"first","start_ms":10,"end_ms":200,"approximate":false});
         for fields in [
@@ -1105,7 +1106,10 @@ mod tests {
         insert_entry(&conn, 100, "first", None);
         insert_entry(&conn, 200, "second", Some("processed"));
 
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
+        let root = tempfile::tempdir().unwrap();
+        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let entry = manager
+            .get_latest_entry_with_conn(&conn)
             .expect("fetch latest entry")
             .expect("entry exists");
 

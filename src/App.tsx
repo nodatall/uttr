@@ -33,7 +33,7 @@ import { SettingsWorkspace } from "./components/workspace/SettingsWorkspace";
 import RoseThreeLoader from "./components/shared/RoseThreeLoader";
 import { useSettings } from "./hooks/useSettings";
 import { useSettingsStore } from "./stores/settingsStore";
-import { commands, type HistoryEntry } from "@/bindings";
+import { commands } from "@/bindings";
 import { logFrontendStartup } from "@/lib/startupLog";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
 
@@ -102,7 +102,6 @@ interface SettingsContentProps {
   historyFocusRequest: HistoryFocusRequest | null;
   sessionWindowState: SessionWindowState;
   sessionClock: SessionClockState;
-  onOpenSessionEntry: (entry: HistoryEntry) => void;
 }
 
 const SettingsContent: FC<SettingsContentProps> = ({
@@ -110,7 +109,6 @@ const SettingsContent: FC<SettingsContentProps> = ({
   historyFocusRequest,
   sessionWindowState,
   sessionClock,
-  onOpenSessionEntry,
 }) => {
   switch (section) {
     case "home":
@@ -118,7 +116,6 @@ const SettingsContent: FC<SettingsContentProps> = ({
         <HomeWorkspace
           sessionState={sessionWindowState}
           sessionClock={sessionClock}
-          onOpenSessionEntry={onOpenSessionEntry}
         />
       );
     case "files":
@@ -129,11 +126,7 @@ const SettingsContent: FC<SettingsContentProps> = ({
       return <ApiKeysSettings />;
     case "history":
       return (
-        <HistorySettings
-          focusRequest={historyFocusRequest}
-          onOpenSessionEntry={onOpenSessionEntry}
-          mode="dictations"
-        />
+        <HistorySettings focusRequest={historyFocusRequest} mode="dictations" />
       );
     case "settings":
       return <SettingsWorkspace />;
@@ -142,7 +135,6 @@ const SettingsContent: FC<SettingsContentProps> = ({
         <HomeWorkspace
           sessionState={sessionWindowState}
           sessionClock={sessionClock}
-          onOpenSessionEntry={onOpenSessionEntry}
         />
       );
   }
@@ -165,7 +157,6 @@ interface AppState {
 type AppAction =
   | { type: "onboarding_step"; onboardingStep: OnboardingStep }
   | { type: "section"; section: SidebarSection }
-  | { type: "open_session_entry"; entry: HistoryEntry }
   | { type: "clock_tick"; now: number }
   | { type: "show_history_entry"; entryId: number | null; token: number }
   | {
@@ -239,26 +230,6 @@ const appReducer = (state: AppState, action: AppAction): AppState => {
       return { ...state, onboardingStep: action.onboardingStep };
     case "section":
       return { ...state, currentSection: action.section };
-    case "open_session_entry":
-      return {
-        ...state,
-        currentSection: "home",
-        sessionClock: {
-          ...state.sessionClock,
-          recordingStartedAt: null,
-          recordingStoppedAt: null,
-        },
-        sessionWindowState: {
-          stage: "complete",
-          title: "Session saved",
-          subtitle: "The transcript is ready under Meetings.",
-          progressLabel: "Complete",
-          progressValue: 1,
-          summaryText: action.entry.post_processed_text,
-          rawTranscriptText: action.entry.transcription_text,
-          historyEntryId: action.entry.id,
-        },
-      };
     case "clock_tick":
       return {
         ...state,
@@ -322,10 +293,6 @@ function useAppController() {
   );
   const hasStartedOnboardingCheck = useRef(false);
   const hasCompletedPostOnboardingInit = useRef(false);
-
-  const openSessionEntry = useCallback((entry: HistoryEntry) => {
-    dispatch({ type: "open_session_entry", entry });
-  }, []);
 
   useEffect(() => {
     if (sessionWindowState.stage !== "active") {
@@ -541,7 +508,6 @@ function useAppController() {
     historyFocusRequest,
     sessionWindowState,
     sessionClock,
-    openSessionEntry,
     handleAccessibilityComplete,
     selectSection,
   };
@@ -555,7 +521,6 @@ function App() {
     historyFocusRequest,
     sessionWindowState,
     sessionClock,
-    openSessionEntry,
     handleAccessibilityComplete,
     selectSection,
   } = useAppController();
@@ -614,7 +579,6 @@ function App() {
                   historyFocusRequest={historyFocusRequest}
                   sessionWindowState={sessionWindowState}
                   sessionClock={sessionClock}
-                  onOpenSessionEntry={openSessionEntry}
                 />
               </div>
             </div>

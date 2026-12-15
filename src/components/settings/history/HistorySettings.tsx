@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useReducer } from "react";
 import { useTranslation } from "react-i18next";
 import { AudioPlayer } from "../../ui/AudioPlayer";
 import { Button } from "../../ui/Button";
-import { Copy, Star, Check, Trash2, FolderOpen } from "lucide-react";
+import { Copy, Star, Check, Trash2, FolderOpen, Video } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { readFile } from "@tauri-apps/plugin-fs";
@@ -140,6 +140,7 @@ const openRecordingsFolder = async () => {
 };
 
 interface HistorySettingsProps {
+  onReady?: () => void;
   focusRequest?: HistoryFocusRequest | null;
   onOpenSessionEntry?: (entry: HistoryEntry) => void;
   mode?: HistoryMode;
@@ -371,53 +372,38 @@ export const HistorySettings: React.FC<HistorySettingsProps> = (props) => {
     onOpenSessionEntry,
   } = useHistorySettingsController(props);
 
-  if (loading) {
-    return (
-      <div className={containerClass}>
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
-                {titleLabel}
-              </h2>
-            </div>
-            {!compact && (
-              <OpenRecordingsButton
-                onClick={openRecordingsFolder}
-                label={t("settings.history.openFolder")}
-              />
-            )}
-          </div>
-          <div className="overflow-visible rounded-[18px] border border-white/7 bg-white/[0.02]">
-            <div className="px-4 py-6 text-center text-text/50">
-              {t("settings.history.loading")}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const { onReady } = props;
+  useEffect(() => {
+    if (!onReady) return;
+    if (!loading) {
+      onReady();
+      return;
+    }
+    // Only show the loading panel if the read takes long enough to need feedback.
+    const timeout = window.setTimeout(onReady, 300);
+    return () => window.clearTimeout(timeout);
+  }, [loading, onReady]);
 
-  if (historyEntries.length === 0) {
+  if (loading || historyEntries.length === 0) {
     return (
       <div className={containerClass}>
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
-                {titleLabel}
-              </h2>
-            </div>
-            {!compact && (
+          {!compact && (
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
+                  {titleLabel}
+                </h2>
+              </div>
               <OpenRecordingsButton
                 onClick={openRecordingsFolder}
                 label={t("settings.history.openFolder")}
               />
-            )}
-          </div>
+            </div>
+          )}
           <div className="overflow-visible rounded-[18px] border border-white/7 bg-white/[0.02]">
             <div className="px-4 py-6 text-center text-text/50">
-              {emptyLabel}
+              {loading ? t("settings.history.loading") : emptyLabel}
             </div>
           </div>
         </div>
@@ -427,32 +413,26 @@ export const HistorySettings: React.FC<HistorySettingsProps> = (props) => {
 
   return (
     <div className={containerClass}>
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-2">
-          {compact ? (
-            <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
-              {titleLabel}
-            </h2>
-          ) : (
+      {!compact && (
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-2">
             <h1 className="text-[28px] font-semibold tracking-tight text-text">
               {titleLabel}
             </h1>
-          )}
-          {!compact && !meetingsAreActive && (
-            <p className="text-sm text-text/50">
-              {t("settings.history.showingLatest", {
-                count: MAX_VISIBLE_HISTORY,
-              })}
-            </p>
-          )}
-        </div>
-        {!compact && (
+            {!meetingsAreActive && (
+              <p className="text-sm text-text/50">
+                {t("settings.history.showingLatest", {
+                  count: MAX_VISIBLE_HISTORY,
+                })}
+              </p>
+            )}
+          </div>
           <OpenRecordingsButton
             onClick={openRecordingsFolder}
             label={t("settings.history.openFolder")}
           />
-        )}
-      </div>
+        </div>
+      )}
       {showTabs && (
         <div className="flex rounded-full border border-white/8 bg-white/[0.025] p-1 w-fit">
           <button
@@ -536,6 +516,9 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   const [showCopied, setShowCopied] = useState(false);
   const displayText = entry.post_processed_text || entry.transcription_text;
   const isSession = entry.recording_source === "full_system_audio";
+  const videoLabel = t("settings.history.videoAvailable", {
+    defaultValue: "Video available",
+  });
   const previewText =
     formatHistoryPreviewText(displayText) ||
     (isSession
@@ -586,7 +569,14 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
     >
       <div className="flex items-start justify-between gap-4">
         <div className="space-y-2">
-          <p className="text-sm font-medium text-text/86">{formattedDate}</p>
+          <p className="flex items-center gap-2 text-sm font-medium text-text/86">
+            {formattedDate}
+            {isSession && entry.has_video && (
+              <span role="img" aria-label={videoLabel} title={videoLabel}>
+                <Video className="h-4 w-4 text-logo-primary" />
+              </span>
+            )}
+          </p>
           <button
             type="button"
             onClick={handlePrimaryClick}

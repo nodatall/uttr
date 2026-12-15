@@ -177,6 +177,10 @@ A full-system session window should prioritize the live summary and meeting/sess
 
 Meeting raw transcripts may show compact source labels when source information is available. Use `Me` for local microphone audio and `Them` for captured system audio. Keep older unlabeled transcripts readable as plain text.
 
+When a saved video is available, append its local path to the copied raw transcript and mention the path in the Copy tooltip.
+
+Show a small video icon beside the meeting date when a video is saved. Open saved meetings within History, with a way back to the list. Keep recording controls on Record.
+
 ## Meeting Screen Capture
 
 On macOS 15 or later, start each meeting with **Record screen** off. Turning it on selects a sole monitor or opens a preview grid. Hover or keyboard focus outlines the matching physical monitor in green. Clear the outline when the pointer or focus leaves and dismiss all previews before capture.

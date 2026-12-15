@@ -80,6 +80,7 @@ type FullSystemAudioTestState = {
   }>;
   startedFullSystemAudioSessions: number;
   stoppedFullSystemAudioSessions: number;
+  historyDelayMs?: number;
   historyEntries: Array<{
     id: number;
     file_name: string;
@@ -90,6 +91,7 @@ type FullSystemAudioTestState = {
     post_processed_text: string | null;
     post_process_prompt: string | null;
     recording_source: string;
+    has_video?: boolean;
   }>;
   meetingFeed?: { folder: string | null; screen: string };
   meetingPlayback?: Record<number, MeetingPlayback>;
@@ -460,6 +462,11 @@ async function installBrowserMocks(
                 }
               : e2eState.installAccess;
           case "get_history_entries":
+            if (e2eState.historyDelayMs) {
+              await new Promise((resolve) =>
+                setTimeout(resolve, e2eState.historyDelayMs),
+              );
+            }
             return e2eState.historyEntries;
           case "get_meeting_playback":
             return e2eState.meetingPlayback?.[Number(args.id)] ?? null;
@@ -1407,8 +1414,10 @@ test.describe("full-system audio settings", () => {
     page,
   }, testInfo) => {
     const state = createTestState(false, true);
+    state.meetingDisplays = [];
     const meeting = {
       id: 7,
+      has_video: true,
       file_name: "meeting.wav",
       timestamp: 1_717_200_000,
       saved: false,
@@ -1421,6 +1430,13 @@ test.describe("full-system audio settings", () => {
     };
     state.historyEntries = [
       meeting,
+      {
+        ...meeting,
+        id: 9,
+        has_video: false,
+        file_name: "audio.wav",
+        post_processed_text: "Audio only",
+      },
       {
         ...meeting,
         id: 8,
@@ -1459,11 +1475,49 @@ test.describe("full-system audio settings", () => {
     await page.goto("/");
     const history = page.getByRole("button", { name: "History", exact: true });
     await history.click();
+    const screen = page.getByRole("switch", { name: "Record screen" });
+    const icon = page.getByRole("img", { name: "Video available" });
+    await expect(icon).toHaveCount(2);
+    await expect(
+      page
+        .locator('[data-history-entry-id="7"]')
+        .getByRole("img", { name: "Video available" }),
+    ).toBeVisible();
+    await expect(
+      page
+        .locator('[data-history-entry-id="9"]')
+        .getByRole("img", { name: "Video available" }),
+    ).toHaveCount(0);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("meeting-history.png"),
+    });
     await page.getByRole("button", { name: "Slide review" }).click();
+    await expect(history).toHaveAttribute("aria-pressed", "true");
+    await expect(screen).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Start", exact: true }),
+    ).toHaveCount(0);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("meeting-detail.png"),
+    });
     await page
       .getByRole("button", { name: /Raw transcript and video/i })
       .click();
     const dialog = page.getByRole("dialog");
+    await dialog
+      .getByRole("button", { name: "Copy raw transcript and video path" })
+      .click();
+    const copied = await page.evaluate(() => {
+      const mock = (
+        window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
+      ).__UTTR_E2E__;
+      return mock.invokedCommands.find(
+        ({ cmd }) => cmd === "plugin:clipboard-manager|write_text",
+      )?.args.text;
+    });
+    expect(copied).toBe(`${meeting.transcription_text}\n\nVideo: ${video}`);
     const player = dialog.locator("video");
     const frameColor = () =>
       player.evaluate((media: HTMLVideoElement) => {
@@ -1497,7 +1551,7 @@ test.describe("full-system audio settings", () => {
     await dialog.getByText("Full transcript", { exact: true }).click();
     await expect(dialog.getByText("Untimed closing note.")).toBeVisible();
     await page.keyboard.press("Escape");
-    await history.click();
+    await page.getByRole("button", { name: "Back to history" }).click();
     await page.getByRole("button", { name: "Meeting recording" }).click();
     await page.getByRole("button", { name: "Watch recording" }).click();
     await expect(player).toHaveAttribute("src", video + "?silent");
@@ -1511,12 +1565,24 @@ test.describe("full-system audio settings", () => {
     await page.screenshot({
       path: testInfo.outputPath("silent-recording.png"),
     });
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Record", exact: true }).click();
+    await expect(screen).toBeVisible();
+    await expect(page.getByText(/live session summarization/i)).toHaveCount(0);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("meeting-record.png"),
+    });
+    await expect(
+      page.getByRole("button", { name: "Watch recording" }),
+    ).toHaveCount(0);
   });
 
   test("keeps meetings on Meetings and dictations on Transcriptions", async ({
     page,
-  }) => {
+  }, testInfo) => {
     const state = createTestState(false, true);
+    state.historyDelayMs = 120;
     state.historyEntries = [
       {
         id: 7,
@@ -1551,8 +1617,30 @@ test.describe("full-system audio settings", () => {
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toBeVisible();
     await expect(workspace.getByText("Past meetings")).toHaveCount(0);
+    const frames = workspace.evaluate(
+      (root) =>
+        new Promise<string[]>((resolve) => {
+          const intermediate = new Set<string>();
+          const deadline = performance.now() + 3000;
+          const sample = () => {
+            const text = root.innerText;
+            if (
+              text.includes("Meeting summary") ||
+              performance.now() > deadline
+            ) {
+              resolve([...intermediate]);
+              return;
+            }
+            if (!text.includes("Ready to start")) intermediate.add(text);
+            requestAnimationFrame(sample);
+          };
+          sample();
+        }),
+    );
     await workspace.getByRole("button", { name: /^History$/i }).click();
-    await expect(workspace.getByText("Past meetings")).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("switch.png") });
+    expect(await frames).toEqual([]);
+    await expect(workspace.getByText("Past meetings")).toHaveCount(0);
     await expect(
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toHaveCount(0);
