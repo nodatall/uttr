@@ -1,258 +1,43 @@
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { platform } from "@tauri-apps/plugin-os";
 import {
-  checkAccessibilityPermission,
   requestAccessibilityPermission,
-  checkMicrophonePermission,
   requestMicrophonePermission,
 } from "tauri-plugin-macos-permissions-api";
-import { toast } from "sonner";
-import { commands } from "@/bindings";
 import WindowDragRegion from "@/components/ui/WindowDragRegion";
-import { useOnboardingCompletion } from "@/components/onboarding/OnboardingCompletionContext";
-import { useSettingsStore } from "@/stores/settingsStore";
-import { Check, Keyboard, Loader2, Mic } from "lucide-react";
+import { Button } from "@/components/ui/Button";
+import { Check, Keyboard, Mic } from "lucide-react";
+import type { InputRecovery } from "./useInputStartup";
 
-type PermissionStatus = "checking" | "needed" | "waiting" | "granted";
-
-interface PermissionsState {
-  accessibility: PermissionStatus;
-  microphone: PermissionStatus;
-}
-
-const useAccessibilityOnboardingController = () => {
+const AccessibilityOnboarding: React.FC<{
+  recovery: InputRecovery;
+  retry: () => void;
+}> = ({ recovery, retry }) => {
   const { t } = useTranslation();
-  const onComplete = useOnboardingCompletion();
-  const refreshAudioDevices = useSettingsStore(
-    (state) => state.refreshAudioDevices,
-  );
-  const refreshOutputDevices = useSettingsStore(
-    (state) => state.refreshOutputDevices,
-  );
-  const isMacOS = platform() === "macos";
-  const [permissions, setPermissions] = useState<PermissionsState>({
-    accessibility: "checking",
-    microphone: "checking",
-  });
-  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const errorCountRef = useRef<number>(0);
-  const MAX_POLLING_ERRORS = 3;
+  const [requestFailed, setRequestFailed] = useState(false);
 
-  const allGranted =
-    permissions.accessibility === "granted" &&
-    permissions.microphone === "granted";
-
-  const clearPolling = useCallback(() => {
-    if (pollingRef.current) {
-      clearInterval(pollingRef.current);
-      pollingRef.current = null;
-    }
-  }, []);
-
-  const clearCompletionTimeout = useCallback(() => {
-    if (timeoutRef.current) {
-      clearTimeout(timeoutRef.current);
-      timeoutRef.current = null;
-    }
-  }, []);
-
-  // Check platform and permission status on mount
-  useEffect(() => {
-    let completionTimeout: ReturnType<typeof setTimeout> | null = null;
-
-    // Skip immediately on non-macOS - no permissions needed
-    if (!isMacOS) {
-      onComplete();
-      return;
-    }
-
-    // On macOS, check both permissions
-    const checkInitial = async () => {
-      try {
-        const [accessibilityGranted, microphoneGranted] = await Promise.all([
-          checkAccessibilityPermission(),
-          checkMicrophonePermission(),
-        ]);
-
-        // If accessibility is granted, initialize Enigo and shortcuts
-        if (accessibilityGranted) {
-          try {
-            await Promise.all([
-              commands.initializeEnigo(),
-              commands.initializeShortcuts(),
-            ]);
-          } catch (e) {
-            console.warn("Failed to initialize after permission grant:", e);
-          }
-        }
-
-        const newState: PermissionsState = {
-          accessibility: accessibilityGranted ? "granted" : "needed",
-          microphone: microphoneGranted ? "granted" : "needed",
-        };
-
-        setPermissions(newState);
-
-        // If both already granted, refresh audio devices and skip ahead
-        if (accessibilityGranted && microphoneGranted) {
-          await Promise.all([refreshAudioDevices(), refreshOutputDevices()]);
-          completionTimeout = setTimeout(() => onComplete(), 300);
-          timeoutRef.current = completionTimeout;
-        }
-      } catch (error) {
-        console.error("Failed to check permissions:", error);
-        toast.error(t("onboarding.permissions.errors.checkFailed"));
-        setPermissions({
-          accessibility: "needed",
-          microphone: "needed",
-        });
-      }
-    };
-
-    checkInitial();
-    return () => {
-      if (completionTimeout) {
-        clearTimeout(completionTimeout);
-      }
-    };
-  }, [isMacOS, onComplete, refreshAudioDevices, refreshOutputDevices, t]);
-
-  // Polling for permissions after user clicks a button
-  const startPolling = useCallback(() => {
-    if (pollingRef.current) return;
-
-    pollingRef.current = setInterval(async () => {
-      try {
-        const [accessibilityGranted, microphoneGranted] = await Promise.all([
-          checkAccessibilityPermission(),
-          checkMicrophonePermission(),
-        ]);
-
-        setPermissions((prev) => {
-          const newState = { ...prev };
-
-          if (accessibilityGranted && prev.accessibility !== "granted") {
-            newState.accessibility = "granted";
-            // Initialize Enigo and shortcuts when accessibility is granted
-            Promise.all([
-              commands.initializeEnigo(),
-              commands.initializeShortcuts(),
-            ]).catch((e) => {
-              console.warn("Failed to initialize after permission grant:", e);
-            });
-          }
-
-          if (microphoneGranted && prev.microphone !== "granted") {
-            newState.microphone = "granted";
-          }
-
-          return newState;
-        });
-
-        // If both granted, stop polling, refresh audio devices, and proceed
-        if (accessibilityGranted && microphoneGranted) {
-          clearPolling();
-          // Now that we have mic permission, refresh audio devices
-          await Promise.all([refreshAudioDevices(), refreshOutputDevices()]);
-          timeoutRef.current = setTimeout(() => onComplete(), 500);
-        }
-
-        // Reset error count on success
-        errorCountRef.current = 0;
-      } catch (error) {
-        console.error("Error checking permissions:", error);
-        errorCountRef.current += 1;
-
-        if (errorCountRef.current >= MAX_POLLING_ERRORS) {
-          // Stop polling after too many consecutive errors
-          clearPolling();
-          toast.error(t("onboarding.permissions.errors.checkFailed"));
-        }
-      }
-    }, 1000);
-  }, [clearPolling, onComplete, refreshAudioDevices, refreshOutputDevices, t]);
-
-  // Cleanup polling and timeouts on unmount
-  useEffect(() => {
-    return () => {
-      clearPolling();
-      clearCompletionTimeout();
-    };
-  }, [clearCompletionTimeout, clearPolling]);
-
-  const handleGrantAccessibility = async () => {
-    try {
-      await requestAccessibilityPermission();
-      setPermissions((prev) => ({ ...prev, accessibility: "waiting" }));
-      startPolling();
-    } catch (error) {
-      console.error("Failed to request accessibility permission:", error);
-      toast.error(t("onboarding.permissions.errors.requestFailed"));
-    }
-  };
-
-  const handleGrantMicrophone = async () => {
-    try {
-      await requestMicrophonePermission();
-      setPermissions((prev) => ({ ...prev, microphone: "waiting" }));
-      startPolling();
-    } catch (error) {
-      console.error("Failed to request microphone permission:", error);
-      toast.error(t("onboarding.permissions.errors.requestFailed"));
-    }
-  };
-
-  return {
-    t,
-    permissions,
-    allGranted,
-    handleGrantAccessibility,
-    handleGrantMicrophone,
-  };
-};
-
-const AccessibilityOnboarding: React.FC = () => {
-  const {
-    t,
-    permissions,
-    allGranted,
-    handleGrantAccessibility,
-    handleGrantMicrophone,
-  } = useAccessibilityOnboardingController();
-
-  // Still checking platform/initial permissions
-  if (
-    permissions.accessibility === "checking" &&
-    permissions.microphone === "checking"
-  ) {
-    return (
-      <div className="relative h-screen w-screen flex flex-col">
-        <WindowDragRegion />
-        <div className="flex-1 flex items-center justify-center">
-          <Loader2 className="w-8 h-8 animate-spin text-text/50" />
-        </div>
-      </div>
-    );
-  }
-
-  // All permissions granted - show success briefly
-  if (allGranted) {
+  if (recovery.kind === "error") {
     return (
       <div className="relative h-screen w-screen flex flex-col">
         <WindowDragRegion />
         <div className="flex-1 flex flex-col items-center justify-center gap-4">
-          <div className="p-4 rounded-full bg-emerald-500/20">
-            <Check className="w-12 h-12 text-emerald-400" />
-          </div>
-          <p className="text-lg font-medium text-text">
-            {t("onboarding.permissions.allGranted")}
+          <p role="alert">
+            {t(`onboarding.permissions.errors.${recovery.reason}`)}
           </p>
+          <Button onClick={retry}>{t("onboarding.permissions.retry")}</Button>
         </div>
       </div>
     );
   }
+
+  const request = async (grant: () => Promise<unknown>) => {
+    setRequestFailed(false);
+    try {
+      await grant();
+    } catch {
+      setRequestFailed(true);
+    }
+  };
 
   // Show permissions request screen
   return (
@@ -289,20 +74,15 @@ const AccessibilityOnboarding: React.FC = () => {
                 <p className="text-sm text-text/60 mb-3">
                   {t("onboarding.permissions.microphone.description")}
                 </p>
-                {permissions.microphone === "granted" ? (
+                {recovery.microphone ? (
                   <div className="flex items-center gap-2 text-emerald-400 text-sm">
                     <Check className="w-4 h-4" />
                     {t("onboarding.permissions.granted")}
                   </div>
-                ) : permissions.microphone === "waiting" ? (
-                  <div className="flex items-center gap-2 text-text/50 text-sm">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    {t("onboarding.permissions.waiting")}
-                  </div>
                 ) : (
                   <button
                     type="button"
-                    onClick={handleGrantMicrophone}
+                    onClick={() => request(requestMicrophonePermission)}
                     className="px-4 py-2 rounded-lg bg-logo-primary hover:bg-logo-primary/90 text-white text-sm font-medium transition-colors cursor-pointer"
                   >
                     {t("onboarding.permissions.grant")}
@@ -325,20 +105,15 @@ const AccessibilityOnboarding: React.FC = () => {
                 <p className="text-sm text-text/60 mb-3">
                   {t("onboarding.permissions.accessibility.description")}
                 </p>
-                {permissions.accessibility === "granted" ? (
+                {recovery.accessibility ? (
                   <div className="flex items-center gap-2 text-emerald-400 text-sm">
                     <Check className="w-4 h-4" />
                     {t("onboarding.permissions.granted")}
                   </div>
-                ) : permissions.accessibility === "waiting" ? (
-                  <div className="flex items-center gap-2 text-text/50 text-sm">
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    {t("onboarding.permissions.waiting")}
-                  </div>
                 ) : (
                   <button
                     type="button"
-                    onClick={handleGrantAccessibility}
+                    onClick={() => request(requestAccessibilityPermission)}
                     className="px-4 py-2 rounded-lg bg-logo-primary hover:bg-logo-primary/90 text-white text-sm font-medium transition-colors cursor-pointer"
                   >
                     {t("onboarding.permissions.grant")}
@@ -347,6 +122,11 @@ const AccessibilityOnboarding: React.FC = () => {
               </div>
             </div>
           </div>
+          {requestFailed && (
+            <p role="alert">
+              {t("onboarding.permissions.errors.requestFailed")}
+            </p>
+          )}
         </div>
       </div>
     </div>

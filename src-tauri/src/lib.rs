@@ -153,16 +153,11 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn initialize_core_logic(app_handle: &AppHandle) {
-    // Note: Enigo (keyboard/mouse simulation) is NOT initialized here.
-    // The frontend is responsible for calling the `initialize_enigo` command
-    // after onboarding completes. This avoids triggering permission dialogs
-    // on macOS before the user is ready.
-
+    // Input and the always-on microphone wait for confirmed onboarding.
     // Initialize the managers
     let recording_manager = Arc::new(
         AudioRecordingManager::new(app_handle).expect("Failed to initialize recording manager"),
     );
-    recording_manager.start_recovery_monitor();
     let full_system_audio_manager = Arc::new(FullSystemAudioSessionManager::new(
         recording_manager.clone(),
     ));
@@ -182,17 +177,19 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
 
+    app_handle.listen("meeting-wave-active", |event| {
+        overlay::set_meeting_wave_active(event.payload() == "true");
+    });
     full_system_audio_bridge::set_live_level_callback({
         let app_handle = app_handle.clone();
         move |levels| {
-            utils::emit_levels(&app_handle, &levels);
+            utils::emit_levels(
+                &app_handle,
+                audio_toolkit::audio::Waveform::Meeting,
+                &levels,
+            );
         }
     });
-
-    // Note: Shortcuts are NOT initialized here.
-    // The frontend is responsible for calling the `initialize_shortcuts` command
-    // after permissions are confirmed (on macOS) or after onboarding completes.
-    // This matches the pattern used for Enigo initialization.
 
     #[cfg(unix)]
     if signal_handle::signal_toggle_enabled() {
@@ -309,12 +306,8 @@ fn initialize_release_smoke_input(app_handle: &AppHandle) {
 
     log::info!("Release smoke initializing input from backend");
 
-    if let Err(err) = commands::initialize_enigo(app_handle.clone()) {
-        log::warn!("Release smoke failed to initialize Enigo: {}", err);
-    }
-
-    if let Err(err) = commands::initialize_shortcuts(app_handle.clone()) {
-        log::warn!("Release smoke failed to initialize shortcuts: {}", err);
+    if let Err(err) = commands::start_input(app_handle) {
+        log::warn!("Release smoke failed to initialize input: {}", err);
     }
 }
 
@@ -389,6 +382,7 @@ pub fn run() {
         commands::show_main_window,
         commands::get_app_dir_path,
         commands::log_frontend_startup,
+        commands::get_app_language,
         commands::get_app_settings,
         commands::get_post_process_api_key_statuses,
         commands::get_default_settings,
@@ -406,8 +400,7 @@ pub fn run() {
         commands::access::get_install_access_snapshot,
         commands::access::set_dev_install_access_override,
         commands::check_apple_intelligence_available,
-        commands::initialize_enigo,
-        commands::initialize_shortcuts,
+        commands::initialize_input,
         commands::models::get_available_models,
         commands::models::get_model_info,
         commands::models::download_model,

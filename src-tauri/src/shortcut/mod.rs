@@ -35,27 +35,20 @@ use crate::tray;
 // Note: Commands are accessed via shortcut::handy_keys:: in lib.rs
 
 /// Initialize shortcuts using the configured implementation
-pub fn init_shortcuts(app: &AppHandle) {
-    let user_settings = settings::load_or_create_app_settings(app);
-
-    // Check which implementation to use
-    match user_settings.keyboard_implementation {
-        KeyboardImplementation::Tauri => {
-            tauri_impl::init_shortcuts(app);
-        }
+pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
+    // A transient startup failure must not silently replace a saved Fn binding
+    // with a backend that cannot register it. Allow retry after recovery.
+    match settings::get_settings(app).keyboard_implementation {
+        KeyboardImplementation::Tauri => tauri_impl::init_shortcuts(app),
         KeyboardImplementation::HandyKeys => {
-            if let Err(e) = handy_keys::init_shortcuts(app) {
-                error!("Failed to initialize handy-keys shortcuts: {}", e);
-                // Fall back to Tauri implementation and persist this fallback
-                warn!("Falling back to Tauri global shortcut implementation and saving fallback to settings");
-
-                // Update settings to persist the fallback so we don't retry HandyKeys on next launch
+            if let Err(error) = handy_keys::init_shortcuts(app) {
+                warn!("Failed to initialize handy-keys, trying Tauri: {error}");
+                tauri_impl::init_shortcuts(app)?;
                 let mut settings = settings::get_settings(app);
                 settings.keyboard_implementation = KeyboardImplementation::Tauri;
                 settings::write_settings(app, settings);
-
-                tauri_impl::init_shortcuts(app);
             }
+            Ok(())
         }
     }
 }
@@ -514,7 +507,7 @@ fn initialize_handy_keys_with_rollback(app: &AppHandle) -> Result<bool, String> 
         let mut settings = settings::get_settings(app);
         settings.keyboard_implementation = KeyboardImplementation::Tauri;
         settings::write_settings(app, settings);
-        tauri_impl::init_shortcuts(app);
+        tauri_impl::init_shortcuts(app)?;
         return Err(format!(
             "Failed to initialize HandyKeys: {}. Reverted to Tauri.",
             e
@@ -540,7 +533,7 @@ fn restart_handy_keys_with_rollback(app: &AppHandle) -> Result<(), String> {
         let mut settings = settings::get_settings(app);
         settings.keyboard_implementation = KeyboardImplementation::Tauri;
         settings::write_settings(app, settings);
-        tauri_impl::init_shortcuts(app);
+        tauri_impl::init_shortcuts(app)?;
         return Err(format!(
             "Failed to restart HandyKeys: {}. Reverted to Tauri.",
             e

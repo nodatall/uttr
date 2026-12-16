@@ -16,9 +16,9 @@ Visual mockup: [ui-mockup-uttr-performance.html](ui-mockup-uttr-performance.html
 - [x] Reuse tray icons and menus so stopping capture never waits for a rebuild. Keep Cancel available and paste accepted speech exactly once.
 - [x] Wake waiting transcription workers when Stop is confirmed. Reduce repeated recognition around 10–15 seconds without delaying longer speech or losing the last words.
 - [x] For plain dictation outside meetings, count direct Groq network errors, timeouts and server failures. After two consecutive affected dictations, route new dictations to a compatible downloaded speech model for 30 seconds. Show the switch even when hidden. Keep text cleanup and the saved model unchanged. Resume Groq automatically.
-- [ ] Stop idle waveform work. Send each level once per active waveform. Check that first words come through, meeting levels move and the overlay fades.
-- [ ] Reduce idle shortcut polling only if tap, chord, silence and rapid re-press tests pass. Keep the 100 ms Fn release delay.
-- [ ] Share startup settings and defer unused work without slowing the first shortcut. For missing or uncertain permissions, show recovery even on hidden launches and wait for confirmation before enabling input.
+- [x] Stop idle waveform work. Send each level once per active waveform. Check that first words come through, meeting levels move and the overlay fades.
+- [x] Reduce idle shortcut polling only if tap, chord, silence and rapid re-press tests pass. Keep the 100 ms Fn release delay.
+- [x] Share startup settings and defer unused work without slowing the first shortcut. For missing or uncertain permissions, show recovery even on hidden launches and wait for confirmation before enabling input.
 
 ## 3. Open History and play recordings smoothly
 

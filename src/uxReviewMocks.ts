@@ -314,8 +314,7 @@ const installInitialNavigation = () => {
       case "get_transcription_model_status":
         return "parakeet-tdt-0.6b-v3";
       case "has_any_models_available":
-      case "initialize_enigo":
-      case "initialize_shortcuts":
+      case "initialize_input":
       case "is_recording":
         return cmd === "is_recording"
           ? review.sessionWindowState?.stage === "active"

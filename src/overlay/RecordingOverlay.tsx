@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import React, { useEffect, useRef, useState } from "react";
 import "./RecordingOverlay.css";
-import i18n, { syncLanguageFromSettings } from "@/i18n";
+import i18n, { syncPanelLanguage } from "@/i18n";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 import SiriWave from "siriwave";
 
@@ -266,8 +266,9 @@ const useRecordingOverlayController = () => {
         await Promise.all([
           listen("show-overlay", async (event) => {
             const overlayState = event.payload as OverlayState;
+            const firstShow = !isVisibleRef.current;
             const isNewState =
-              !isVisibleRef.current || overlayStateRef.current !== overlayState;
+              firstShow || overlayStateRef.current !== overlayState;
             setOverlayVisibility(true);
             setOverlayMode(overlayState);
             // Native show retries must not erase speech already detected during
@@ -283,7 +284,7 @@ const useRecordingOverlayController = () => {
 
             // Sync language from settings without blocking the overlay from
             // becoming visible on the hotkey path.
-            void syncLanguageFromSettings();
+            if (firstShow) void syncPanelLanguage();
           }),
           listen("hide-overlay", () => {
             lastHideAtRef.current = Date.now();
@@ -296,117 +297,129 @@ const useRecordingOverlayController = () => {
             setAlertKind(event.payload);
             syncSiriWaveForOverlay();
           }),
-          listen<number[]>("mic-level", (event) => {
-            const newLevels = event.payload as number[];
-            // Recover a missed show event only in a visible window. Meeting
-            // levels can reach the hidden webview before the next shortcut.
-            if (!isVisibleRef.current) {
-              // Ignore delayed mic-level events during the native fade-out.
-              if (document.hidden || Date.now() - lastHideAtRef.current < 450) {
-                return;
+          listen<number[]>(
+            "mic-level",
+            (event) => {
+              const newLevels = event.payload as number[];
+              // Recover a missed show only for targeted levels in a visible window.
+              if (!isVisibleRef.current) {
+                // Ignore delayed mic-level events during the native fade-out.
+                if (
+                  document.hidden ||
+                  Date.now() - lastHideAtRef.current < 450
+                ) {
+                  return;
+                }
+                setOverlayVisibility(true);
+                setOverlayMode("recording");
+                syncSiriWaveForOverlay();
               }
-              setOverlayVisibility(true);
-              setOverlayMode("recording");
-              syncSiriWaveForOverlay();
-            }
 
-            const previousLevels = getSmoothedLevels();
-            // Apply smoothing to reduce jitter
-            const smoothed = previousLevels.map((prev, i) => {
-              const target = newLevels[i] || 0;
               if (
-                target < SILENCE_LEVEL_GATE &&
-                prev < SILENCE_LEVEL_GATE * 1.5
-              ) {
-                return 0;
-              }
-
-              if (target > prev) {
-                if (prev < 0.015 && target > 0.05) {
-                  return target;
+                overlayAlertRef.current ||
+                (overlayStateRef.current !== "recording" &&
+                  overlayStateRef.current !== "fn-preview")
+              )
+                return;
+              const previousLevels = getSmoothedLevels();
+              // Apply smoothing to reduce jitter
+              const smoothed = previousLevels.map((prev, i) => {
+                const target = newLevels[i] || 0;
+                if (
+                  target < SILENCE_LEVEL_GATE &&
+                  prev < SILENCE_LEVEL_GATE * 1.5
+                ) {
+                  return 0;
                 }
 
-                return (
-                  prev * INPUT_ATTACK_SMOOTHING_KEEP +
-                  target * INPUT_ATTACK_SMOOTHING_NEW
-                );
-              }
+                if (target > prev) {
+                  if (prev < 0.015 && target > 0.05) {
+                    return target;
+                  }
 
-              const next =
-                prev * INPUT_RELEASE_SMOOTHING_KEEP +
-                target * INPUT_RELEASE_SMOOTHING_NEW;
-              return next < SILENCE_LEVEL_GATE * 0.5 ? 0 : next;
-            });
+                  return (
+                    prev * INPUT_ATTACK_SMOOTHING_KEEP +
+                    target * INPUT_ATTACK_SMOOTHING_NEW
+                  );
+                }
 
-            smoothedLevelsRef.current = smoothed;
+                const next =
+                  prev * INPUT_RELEASE_SMOOTHING_KEEP +
+                  target * INPUT_RELEASE_SMOOTHING_NEW;
+                return next < SILENCE_LEVEL_GATE * 0.5 ? 0 : next;
+              });
 
-            if (overlayStateRef.current !== "recording") {
-              quietSinceRef.current = null;
-              syncSiriWaveForOverlay();
-              return;
-            }
+              smoothedLevelsRef.current = smoothed;
 
-            const rawAverage =
-              newLevels.reduce((sum, level) => sum + level, 0) /
-              newLevels.length;
-            const rawPeak = Math.max(...newLevels, 0);
-            const rawEnergy = clamp(
-              Math.pow(
-                Math.max(rawAverage, rawPeak * 0.42),
-                WAVE_ENERGY_POWER,
-              ) *
-                QUIET_SPEECH_GAIN +
-                QUIET_FLOOR,
-              WAVE_ENERGY_MIN,
-              WAVE_ENERGY_MAX,
-            );
-
-            if (!hasDetectedSpeechRef.current) {
-              if (
-                rawAverage >= SPEECH_WAKE_AVERAGE ||
-                rawPeak >= SPEECH_WAKE_PEAK
-              ) {
-                lastSpeechEnergyRef.current = Math.max(
-                  rawEnergy,
-                  SUSTAINED_SPEECH_MIN_ENERGY,
-                );
+              if (overlayStateRef.current !== "recording") {
                 quietSinceRef.current = null;
-                setSpeechDetectedRef(true);
                 syncSiriWaveForOverlay();
-              } else if (siriWaveRef.current?.run) {
-                // Silent samples let the wave settle before stopping its draw loop.
-                syncSiriWaveForOverlay();
-              }
-              return;
-            }
-
-            if (
-              rawAverage <= SPEECH_SLEEP_AVERAGE &&
-              rawPeak <= SPEECH_SLEEP_PEAK
-            ) {
-              const now = Date.now();
-              if (quietSinceRef.current === null) {
-                quietSinceRef.current = now;
                 return;
               }
 
-              if (now - quietSinceRef.current >= SPEECH_SLEEP_HOLD_MS) {
-                quietSinceRef.current = null;
-                lastSpeechEnergyRef.current = 0;
-                setSpeechDetectedRef(false);
-                syncSiriWaveForOverlay();
-              }
-              return;
-            }
+              const rawAverage =
+                newLevels.reduce((sum, level) => sum + level, 0) /
+                newLevels.length;
+              const rawPeak = Math.max(...newLevels, 0);
+              const rawEnergy = clamp(
+                Math.pow(
+                  Math.max(rawAverage, rawPeak * 0.42),
+                  WAVE_ENERGY_POWER,
+                ) *
+                  QUIET_SPEECH_GAIN +
+                  QUIET_FLOOR,
+                WAVE_ENERGY_MIN,
+                WAVE_ENERGY_MAX,
+              );
 
-            lastSpeechEnergyRef.current = Math.max(
-              lastSpeechEnergyRef.current * SUSTAINED_SPEECH_ENERGY_DECAY,
-              rawEnergy,
-              SUSTAINED_SPEECH_MIN_ENERGY,
-            );
-            quietSinceRef.current = null;
-            syncSiriWaveForOverlay();
-          }),
+              if (!hasDetectedSpeechRef.current) {
+                if (
+                  rawAverage >= SPEECH_WAKE_AVERAGE ||
+                  rawPeak >= SPEECH_WAKE_PEAK
+                ) {
+                  lastSpeechEnergyRef.current = Math.max(
+                    rawEnergy,
+                    SUSTAINED_SPEECH_MIN_ENERGY,
+                  );
+                  quietSinceRef.current = null;
+                  setSpeechDetectedRef(true);
+                  syncSiriWaveForOverlay();
+                } else if (siriWaveRef.current?.run) {
+                  // Silent samples let the wave settle before stopping its draw loop.
+                  syncSiriWaveForOverlay();
+                }
+                return;
+              }
+
+              if (
+                rawAverage <= SPEECH_SLEEP_AVERAGE &&
+                rawPeak <= SPEECH_SLEEP_PEAK
+              ) {
+                const now = Date.now();
+                if (quietSinceRef.current === null) {
+                  quietSinceRef.current = now;
+                  return;
+                }
+
+                if (now - quietSinceRef.current >= SPEECH_SLEEP_HOLD_MS) {
+                  quietSinceRef.current = null;
+                  lastSpeechEnergyRef.current = 0;
+                  setSpeechDetectedRef(false);
+                  syncSiriWaveForOverlay();
+                }
+                return;
+              }
+
+              lastSpeechEnergyRef.current = Math.max(
+                lastSpeechEnergyRef.current * SUSTAINED_SPEECH_ENERGY_DECAY,
+                rawEnergy,
+                SUSTAINED_SPEECH_MIN_ENERGY,
+              );
+              quietSinceRef.current = null;
+              syncSiriWaveForOverlay();
+            },
+            { target: "recording_overlay" },
+          ),
         ]);
 
       if (isDisposed) {

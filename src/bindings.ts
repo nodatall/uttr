@@ -418,6 +418,9 @@ async getAppDirPath() : Promise<Result<string, string>> {
 async logFrontendStartup(message: string) : Promise<void> {
     await TAURI_INVOKE("log_frontend_startup", { message });
 },
+async getAppLanguage() : Promise<string> {
+    return await TAURI_INVOKE("get_app_language");
+},
 async getAppSettings() : Promise<Result<AppSettings, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_app_settings") };
@@ -553,26 +556,9 @@ async setDevInstallAccessOverride(mode: string) : Promise<Result<InstallAccessSn
 async checkAppleIntelligenceAvailable() : Promise<boolean> {
     return await TAURI_INVOKE("check_apple_intelligence_available");
 },
-/**
- * Try to initialize Enigo (keyboard/mouse simulation).
- * On macOS, this will return an error if accessibility permissions are not granted.
- */
-async initializeEnigo() : Promise<Result<null, string>> {
+async initializeInput() : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("initialize_enigo") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Initialize keyboard shortcuts.
- * On macOS, this should be called after accessibility permissions are granted.
- * This is idempotent - calling it multiple times is safe.
- */
-async initializeShortcuts() : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("initialize_shortcuts") };
+    return { status: "ok", data: await TAURI_INVOKE("initialize_input") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

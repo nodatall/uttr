@@ -14,6 +14,8 @@ type SessionWindowState = {
 
 type FullSystemAudioTestState = {
   useSettingsIpc?: boolean;
+  delayKeyStatus?: boolean;
+  permissions?: { microphone: boolean | "timeout"; accessibility: boolean };
   savedElevenLabsKey?: boolean;
   holdTurboSave?: boolean;
   settings: {
@@ -120,6 +122,12 @@ type FullSystemAudioTestState = {
     };
   };
 };
+
+declare global {
+  interface Window {
+    __testState: FullSystemAudioTestState;
+  }
+}
 
 const bindings = {
   transcribe: {
@@ -271,6 +279,7 @@ async function installBrowserMocks(
       });
     };
 
+    window.__testState = testState;
     if (!testState.useSettingsIpc) {
       (
         window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
@@ -348,10 +357,19 @@ async function installBrowserMocks(
           case "plugin:app|version":
             return "0.1.2-test";
           case "plugin:macos-permissions|check_accessibility_permission":
+            return e2eState.permissions?.accessibility ?? true;
           case "plugin:macos-permissions|check_microphone_permission":
-            return true;
+            if (e2eState.permissions?.microphone === "timeout") {
+              await new Promise((resolve) =>
+                window.addEventListener("resolve-mic", resolve, { once: true }),
+              );
+              return true;
+            }
+            return e2eState.permissions?.microphone ?? true;
           case "plugin:macos-permissions|request_accessibility_permission":
           case "plugin:macos-permissions|request_microphone_permission":
+            return null;
+          case "plugin:event|emit":
             return null;
           case "plugin:event|listen": {
             const eventId = nextEventId++;
@@ -407,6 +425,12 @@ async function installBrowserMocks(
             dispatchTauriEvent("model-state-changed", null);
             return null;
           case "get_post_process_api_key_statuses":
+            if (testState.delayKeyStatus)
+              await new Promise((resolve) =>
+                window.addEventListener("resolve-keys", resolve, {
+                  once: true,
+                }),
+              );
             return { elevenlabs: hasElevenLabsKey() };
           case "change_post_process_api_key_setting":
             if (args.providerId !== "elevenlabs") return null;
@@ -556,8 +580,10 @@ async function installBrowserMocks(
             return { success: true, error: null };
           case "suspend_binding":
           case "resume_binding":
-          case "initialize_enigo":
-          case "initialize_shortcuts":
+          case "initialize_input":
+          case "complete_onboarding":
+          case "show_main_window":
+          case "log_frontend_startup":
           case "change_ptt_setting":
           case "change_audio_feedback_setting":
           case "change_audio_feedback_volume_setting":
@@ -632,6 +658,132 @@ async function installBrowserMocks(
     };
   }, state);
 }
+
+test.describe("input startup", () => {
+  const calls = (page: Page) =>
+    page.evaluate(() => {
+      const mock: FullSystemAudioTestState = window.__testState;
+      return mock.invokedCommands.map(({ cmd, args }) =>
+        cmd === "log_frontend_startup"
+          ? String(args.message).split(" elapsed_ms=")[0]
+          : cmd,
+      );
+    });
+  const ready = async (page: Page) => {
+    await expect(page.getByTestId("home-workspace")).toBeVisible();
+    const invoked = await calls(page);
+    expect(
+      invoked.filter((cmd) => cmd === "post onboarding input init complete"),
+    ).toHaveLength(1);
+    return invoked;
+  };
+
+  test("shares settings and registers once on a confirmed returning launch", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    state.useSettingsIpc = true;
+    state.delayKeyStatus = true;
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const invoked = await ready(page);
+    await page.evaluate(() => window.dispatchEvent(new Event("resolve-keys")));
+    expect(invoked.filter((cmd) => cmd === "get_app_settings")).toHaveLength(1);
+    expect(invoked.filter((cmd) => cmd === "initialize_input")).toHaveLength(1);
+    expect(invoked).not.toContain("show_main_window");
+    expect(invoked).not.toContain("complete_onboarding");
+  });
+
+  test("shows hidden first-run recovery and waits for both current grants", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.settings.onboarding_completed = false;
+    Object.assign(state.settings, { start_hidden: true });
+    state.permissions = { accessibility: true, microphone: false };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const grant = page.getByRole("button", { name: "Grant Permission" });
+    await expect(grant).toHaveCount(1);
+    await page.screenshot({
+      path: testInfo.outputPath("missing-microphone.png"),
+    });
+    expect(await calls(page)).toContain("show_main_window");
+    expect(await calls(page)).not.toContain("initialize_input");
+    await grant.click();
+    await page.evaluate(() => {
+      window.__testState.permissions = {
+        accessibility: false,
+        microphone: true,
+      };
+    });
+    await expect(
+      page
+        .getByText("Accessibility Access", { exact: true })
+        .locator("..")
+        .getByRole("button"),
+    ).toBeVisible();
+    expect(await calls(page)).not.toContain("complete_onboarding");
+    await page.evaluate(() => {
+      window.__testState.permissions!.accessibility = true;
+    });
+    const invoked = await ready(page);
+    expect(
+      invoked.filter((cmd) =>
+        ["complete_onboarding", "initialize_input"].includes(cmd),
+      ),
+    ).toEqual(["complete_onboarding", "initialize_input"]);
+  });
+
+  for (const failure of [
+    "timeout",
+    "plugin:macos-permissions|check_microphone_permission",
+    "complete_onboarding",
+    "initialize_input",
+    "get_app_settings",
+  ]) {
+    test("recovers after " + failure, async ({ page }, testInfo) => {
+      const state = createTestState(false, true);
+      state.useSettingsIpc = true;
+      Object.assign(state.settings, {
+        start_hidden: true,
+        onboarding_completed: failure !== "complete_onboarding",
+      });
+      if (failure === "timeout")
+        state.permissions = { accessibility: true, microphone: "timeout" };
+      else
+        state.commandFailures = { [failure]: { error: "synthetic failure" } };
+      await installBrowserMocks(page, state);
+      await page.goto("/");
+      const retry = page.getByRole("button", { name: "Try again" });
+      await expect(retry).toBeVisible();
+      if (failure === "timeout") {
+        await page.screenshot({ path: testInfo.outputPath("timeout.png") });
+        await page.evaluate(() =>
+          window.dispatchEvent(new Event("resolve-mic")),
+        );
+      }
+      const before = await calls(page);
+      expect(before).toContain("show_main_window");
+      expect(before).not.toContain("post onboarding input init complete");
+      if (failure !== "initialize_input")
+        expect(before).not.toContain("initialize_input");
+      await page.evaluate(() => {
+        const mock: FullSystemAudioTestState = window.__testState;
+        mock.commandFailures = {};
+        mock.permissions = { accessibility: true, microphone: true };
+      });
+      await retry.click();
+      const after = await ready(page);
+      expect(after.filter((cmd) => cmd === "get_app_settings")).toHaveLength(
+        failure === "get_app_settings" ? 2 : 1,
+      );
+      expect(after.filter((cmd) => cmd === "initialize_input")).toHaveLength(
+        failure === "initialize_input" ? 2 : 1,
+      );
+    });
+  }
+});
 
 test.describe("full-system audio settings", () => {
   for (const persistedAlwaysOn of [false, true]) {
@@ -1185,9 +1337,29 @@ test.describe("full-system audio settings", () => {
     await expect(
       page.getByText("Recording screen", { exact: true }),
     ).toBeVisible();
+    const meetingWave = () =>
+      page.evaluate(() => {
+        const commands = window.__testState.invokedCommands;
+        const target = commands.find(
+          ({ cmd, args }) =>
+            cmd === "plugin:event|listen" && args.event === "mic-level",
+        )?.args.target;
+        const active = commands
+          .filter(
+            ({ cmd, args }) =>
+              cmd === "plugin:event|emit" &&
+              args.event === "meeting-wave-active",
+          )
+          .at(-1)?.args.payload;
+        return { target, active };
+      });
+    const target = { kind: "AnyLabel", label: "main" };
+    await expect.poll(meetingWave).toEqual({ target, active: true });
     await page.screenshot({ path: testInfo.outputPath("live-feed.png") });
     await page.getByRole("button", { name: /Settings/i }).click();
+    await expect.poll(meetingWave).toEqual({ target, active: false });
     await page.getByRole("button", { name: /^Meetings$/i }).click();
+    await expect.poll(meetingWave).toEqual({ target, active: true });
     const copy = page.getByRole("button", { name: "Copy feed folder" });
     await copy.click();
     await expect(page.getByText("Feed folder copied")).toBeVisible();

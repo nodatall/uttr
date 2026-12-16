@@ -142,16 +142,16 @@ fn create_audio_recorder(
     let recorder = AudioRecorder::new()
         .map_err(|e| anyhow::anyhow!("Failed to create AudioRecorder: {}", e))?
         .with_vad(Box::new(smoothed_vad))
-        .with_level_callback({
+        .with_level_callback(utils::waveform_active, {
             let app_handle = app_handle.clone();
-            move |levels| {
+            move |waveform, levels| {
                 if !levels.is_empty() && !FIRST_AUDIO_LEVEL_LOGGED.swap(true, Ordering::Relaxed) {
                     info!(
                         "[latency] first audio level callback received band_count={}",
                         levels.len()
                     );
                 }
-                utils::emit_levels(&app_handle, &levels);
+                utils::emit_levels(&app_handle, waveform, &levels);
             }
         });
 
@@ -209,7 +209,7 @@ impl AudioRecordingManager {
             lifecycle: Arc::new(Mutex::new(())),
             recovery_enabled: Arc::new(AtomicBool::new(true)),
             state: Arc::new(Mutex::new(RecordingState::Idle)),
-            mode: Arc::new(Mutex::new(mode.clone())),
+            mode: Arc::new(Mutex::new(mode)),
             app_handle: app.clone(),
 
             recorder: Arc::new(Mutex::new(None)),
@@ -220,15 +220,6 @@ impl AudioRecordingManager {
             speech_observer: SpeechObserver::new(observer_model_path),
             dictation_analysis: Arc::new(Mutex::new(None)),
         };
-
-        // Always-on?  Open immediately.
-        if matches!(mode, MicrophoneMode::AlwaysOn) {
-            if let Err(err) = manager.start_microphone_stream() {
-                warn!(
-                    "Failed to initialize always-on microphone stream; will retry in the background: {err}"
-                );
-            }
-        }
 
         Ok(manager)
     }
@@ -382,11 +373,6 @@ impl AudioRecordingManager {
             *did_mute_guard = false;
             debug!("Mute removed");
         }
-    }
-
-    pub fn start_microphone_stream(&self) -> Result<(), anyhow::Error> {
-        let _lifecycle = self.lifecycle.lock().unwrap();
-        self.start_microphone_stream_locked()
     }
 
     // Callers hold lifecycle across stream transitions and recording state changes.

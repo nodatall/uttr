@@ -121,7 +121,9 @@
       "granted": "Granted",
       "waiting": "Waiting...",
       "allGranted": "All set!",
+      "retry": "Try again",
       "errors": {
+        "startupFailed": "Uttr couldn’t start dictation. Check your permissions and try again.",
         "checkFailed": "Failed to check permissions. Please try again.",
         "requestFailed": "Failed to request permission. Please try again."
       }

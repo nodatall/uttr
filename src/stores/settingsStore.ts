@@ -16,6 +16,7 @@ const getBrowserE2ETestState = () =>
 let installAccessChangedListener: Promise<UnlistenFn> | null = null;
 let settingsChangedListener: Promise<UnlistenFn> | null = null;
 let initializePromise: Promise<void> | null = null;
+let settingsRequest = 0;
 let refreshInstallAccessPromise: Promise<void> | null = null;
 type PostProcessApiKeyStatuses = Record<string, boolean>;
 
@@ -215,6 +216,7 @@ export const useSettingsStore = create<SettingsStore>()(
 
     // Load settings from store
     refreshSettings: async () => {
+      const request = ++settingsRequest;
       try {
         const testState = getBrowserE2ETestState();
         if (testState?.settings) {
@@ -226,9 +228,9 @@ export const useSettingsStore = create<SettingsStore>()(
         }
 
         const result = await commands.getAppSettings();
+        if (request !== settingsRequest) return;
         if (result.status === "ok") {
           const settings = result.data;
-          const statusResult = await commands.getPostProcessApiKeyStatuses();
           const normalizedSettings: Settings = {
             ...settings,
             always_on_microphone: settings.always_on_microphone ?? false,
@@ -239,19 +241,36 @@ export const useSettingsStore = create<SettingsStore>()(
             selected_output_device:
               settings.selected_output_device ?? "Default",
           };
+          const firstLoad = !get().settings;
           set({
             settings: normalizedSettings,
-            postProcessApiKeyStatuses:
-              statusResult.status === "ok"
-                ? (statusResult.data as PostProcessApiKeyStatuses)
-                : {},
             isLoading: false,
           });
+          const statuses = commands
+            .getPostProcessApiKeyStatuses()
+            .then((result) => {
+              if (request !== settingsRequest) return;
+              set({
+                postProcessApiKeyStatuses:
+                  result.status === "ok"
+                    ? (result.data as PostProcessApiKeyStatuses)
+                    : {},
+              });
+            });
+          if (firstLoad) {
+            // Keychain reads are independent of onboarding and input.
+            void statuses.catch(() =>
+              console.warn("Failed to load key statuses"),
+            );
+          } else {
+            await statuses;
+          }
         } else {
           console.error("Failed to load settings:", result.error);
           set({ isLoading: false });
         }
       } catch (error) {
+        if (request !== settingsRequest) return;
         console.error("Failed to load settings:", error);
         set({ isLoading: false });
       }
@@ -743,7 +762,6 @@ export const useSettingsStore = create<SettingsStore>()(
       initializePromise = (async () => {
         const {
           refreshSettings,
-          checkCustomSounds,
           loadDefaultSettings,
           loadInstallAccessSnapshot,
           refreshInstallAccess,
@@ -780,7 +798,6 @@ export const useSettingsStore = create<SettingsStore>()(
           loadDefaultSettings(),
           refreshSettings(),
           loadInstallAccessSnapshot(),
-          checkCustomSounds(),
         ]);
 
         void refreshInstallAccess();

@@ -530,6 +530,7 @@ impl HandyKeysState {
                         }
                         let result = Self::do_register(
                             &manager,
+                            raw_listener.is_some(),
                             &mut binding_to_hotkey,
                             &mut hotkey_to_binding,
                             &mut modifier_only_bindings,
@@ -583,6 +584,7 @@ impl HandyKeysState {
     /// Register a hotkey
     fn do_register(
         manager: &HotkeyManager,
+        raw_listener_available: bool,
         binding_to_hotkey: &mut HashMap<String, HotkeyId>,
         hotkey_to_binding: &mut HashMap<HotkeyId, (String, String)>,
         modifier_only_bindings: &mut HashMap<String, (Hotkey, String)>,
@@ -613,6 +615,9 @@ impl HandyKeysState {
         }
 
         if hotkey.key.is_none() {
+            if !raw_listener_available {
+                return Err("Modifier shortcut listener is unavailable".into());
+            }
             modifier_only_bindings.insert(
                 binding_id.to_string(),
                 (hotkey, normalized_hotkey_string.clone()),
@@ -1471,6 +1476,9 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
         }
 
         if let Err(e) = state.register(&binding) {
+            if id == "transcribe" {
+                return Err(e);
+            }
             error!(
                 "Failed to register handy-keys shortcut {} during init: {}",
                 id, e

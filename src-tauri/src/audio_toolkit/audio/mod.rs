@@ -9,7 +9,7 @@ mod visualizer;
 
 pub use device::{list_input_devices, list_output_devices, CpalDeviceInfo};
 pub use import::{import_audio_file, ImportedAudioFile};
-pub(crate) use recorder::downmix_to_mono;
+pub(crate) use recorder::{downmix_to_mono, Waveform};
 pub use recorder::{mix_transcription_pcm_sources, normalize_transcription_pcm};
 pub use recorder::{AudioRecorder, DrainResult, MeetingMicrophone, MonoPacket};
 pub use resampler::FrameResampler;

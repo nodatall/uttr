@@ -8,7 +8,7 @@ import React, {
 import { useTranslation } from "react-i18next";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { platform, version } from "@tauri-apps/plugin-os";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import {
   Activity,
@@ -330,7 +330,15 @@ interface HomeHeaderProps {
 const MeetingAudioWave: React.FC<{
   active: boolean;
   statusLabel: string;
-}> = ({ active, statusLabel }) => {
+}> = ({ active: recording, statusLabel }) => {
+  const [visible, setVisible] = useState(!document.hidden);
+  useEffect(() => {
+    const update = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", update);
+    update();
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  const active = recording && visible;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const waveRef = useRef<SiriWave | null>(null);
   const metricsRef = useRef({ width: 0, height: 0, ratio: 1 });
@@ -469,47 +477,54 @@ const MeetingAudioWave: React.FC<{
     let disposed = false;
     let unlistenFn: (() => void) | undefined;
 
-    listen<number[]>("mic-level", (event) => {
-      if (disposed) {
-        return;
-      }
+    listen<number[]>(
+      "mic-level",
+      (event) => {
+        if (disposed) {
+          return;
+        }
 
-      const nextLevels = event.payload;
-      smoothedLevelsRef.current = smoothedLevelsRef.current.map(
-        (previous, i) => {
-          const target = nextLevels[i] || 0;
-          if (
-            target < MEETING_WAVE_SILENCE_GATE &&
-            previous < MEETING_WAVE_SILENCE_GATE * 1.5
-          ) {
-            return 0;
-          }
+        const nextLevels = event.payload;
+        smoothedLevelsRef.current = smoothedLevelsRef.current.map(
+          (previous, i) => {
+            const target = nextLevels[i] || 0;
+            if (
+              target < MEETING_WAVE_SILENCE_GATE &&
+              previous < MEETING_WAVE_SILENCE_GATE * 1.5
+            ) {
+              return 0;
+            }
 
-          if (target > previous) {
-            return (
-              previous * MEETING_WAVE_ATTACK_KEEP +
-              target * MEETING_WAVE_ATTACK_NEW
-            );
-          }
+            if (target > previous) {
+              return (
+                previous * MEETING_WAVE_ATTACK_KEEP +
+                target * MEETING_WAVE_ATTACK_NEW
+              );
+            }
 
-          const released =
-            previous * MEETING_WAVE_RELEASE_KEEP +
-            target * MEETING_WAVE_RELEASE_NEW;
-          return released < MEETING_WAVE_SILENCE_GATE * 0.5 ? 0 : released;
-        },
-      );
-      syncWave(smoothedLevelsRef.current);
-    }).then((unlisten) => {
+            const released =
+              previous * MEETING_WAVE_RELEASE_KEEP +
+              target * MEETING_WAVE_RELEASE_NEW;
+            return released < MEETING_WAVE_SILENCE_GATE * 0.5 ? 0 : released;
+          },
+        );
+        syncWave(smoothedLevelsRef.current);
+      },
+      { target: "main" },
+    ).then((unlisten) => {
       if (disposed) {
         unlisten();
         return;
       }
       unlistenFn = unlisten;
+      void emit("meeting-wave-active", true);
     });
 
     return () => {
       disposed = true;
+      smoothedLevelsRef.current.fill(0);
       if (unlistenFn) {
+        void emit("meeting-wave-active", false);
         unlistenFn();
       }
     };

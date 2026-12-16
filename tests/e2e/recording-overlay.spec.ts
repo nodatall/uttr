@@ -90,6 +90,12 @@ test.beforeEach(async ({ page }) => {
       unregisterCallback: (id: number) => callbacks.delete(id),
       invoke: async (command: string, args: any) => {
         if (command === "plugin:event|listen") {
+          if (
+            args.event === "mic-level" &&
+            args.target?.label !== "recording_overlay"
+          ) {
+            throw new Error("Overlay levels must target the recording window");
+          }
           const id = nextId++;
           listeners.set(id, { event: args.event, handler: args.handler });
           return id;
@@ -97,7 +103,7 @@ test.beforeEach(async ({ page }) => {
         if (command === "plugin:event|unlisten") {
           listeners.delete(args.eventId);
         }
-        if (command === "get_app_settings") return { app_language: "en" };
+        if (command === "get_app_language") return "en";
         return null;
       },
     };
@@ -162,6 +168,12 @@ test("reduced motion skips the recording fade", async ({ page }) => {
     duration: 0,
     opacity: "1",
   });
+});
+
+test("a targeted level recovers a missed recording show", async ({ page }) => {
+  await emitOverlayEvent(page, "mic-level", Array(16).fill(0.08));
+  await expect(page.locator(".recording-overlay")).toHaveCSS("opacity", "1");
+  await expect.poll(() => waveformInk(page)).toBeGreaterThan(0);
 });
 
 test("background mic levels cannot start the fade in a hidden window", async ({

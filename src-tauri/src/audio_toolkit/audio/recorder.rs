@@ -171,6 +171,29 @@ fn resample_samples(
     Ok(resampled)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waveform {
+    Dictation,
+    Meeting,
+}
+
+struct LevelCallback {
+    active: fn(Waveform) -> bool,
+    emit: Box<dyn Fn(Waveform, Vec<f32>) + Send + Sync>,
+}
+
+impl LevelCallback {
+    fn new(
+        active: fn(Waveform) -> bool,
+        emit: impl Fn(Waveform, Vec<f32>) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            active,
+            emit: Box::new(emit),
+        })
+    }
+}
+
 pub struct AudioRecorder {
     device: Option<Device>,
     input_device_name: Option<String>,
@@ -178,7 +201,7 @@ pub struct AudioRecorder {
     worker_handle: Option<std::thread::JoinHandle<()>>,
     stream_failed: Arc<AtomicBool>,
     vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
-    level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
+    level_cb: Option<Arc<LevelCallback>>,
 }
 
 impl AudioRecorder {
@@ -199,11 +222,11 @@ impl AudioRecorder {
         self
     }
 
-    pub fn with_level_callback<F>(mut self, cb: F) -> Self
+    pub(crate) fn with_level_callback<F>(mut self, active: fn(Waveform) -> bool, cb: F) -> Self
     where
-        F: Fn(Vec<f32>) + Send + Sync + 'static,
+        F: Fn(Waveform, Vec<f32>) + Send + Sync + 'static,
     {
-        self.level_cb = Some(Arc::new(cb));
+        self.level_cb = Some(LevelCallback::new(active, cb));
         self
     }
 
@@ -826,7 +849,7 @@ fn run_consumer(
     vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
     sample_rx: mpsc::Receiver<MonoPacket>,
     cmd_rx: mpsc::Receiver<Cmd>,
-    level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
+    level_cb: Option<Arc<LevelCallback>>,
 ) {
     const SPEECH_SAMPLE_RATE: usize = crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE as usize;
     // Recorder-local pre-roll only helps while upstream microphone streaming is already warm.
@@ -854,6 +877,7 @@ fn run_consumer(
     // ---------- spectrum visualisation setup ---------------------------- //
     const BUCKETS: usize = 16;
     const WINDOW_SIZE: usize = 512;
+    let mut last_waveform = None;
     let mut visualizer = AudioVisualiser::new(
         in_sample_rate,
         WINDOW_SIZE,
@@ -1156,14 +1180,6 @@ fn run_consumer(
             Err(mpsc::RecvTimeoutError::Disconnected) => break, // stream closed
         };
 
-        // ---------- spectrum processing ---------------------------------- //
-        if let Some(buckets) = visualizer.feed(&packet.samples) {
-            if let Some(cb) = &level_cb {
-                cb(buckets);
-            }
-        }
-
-        // ---------- existing pipeline ------------------------------------ //
         // The meeting owns raw input (including silence), never the dictation
         // pre-roll, VAD output or borrowed samples. Transfer the existing packet.
         // CPAL and commands travel on separate queues. Reject packets captured
@@ -1171,6 +1187,27 @@ fn run_consumer(
         if packet.capture_ns < route.accept_from_ns {
             continue;
         }
+        // Resolve sample ownership before visualization, including delayed
+        // packets from a private borrow. Never gate pre-roll or VAD on UI state.
+        if let Some(cb) = &level_cb {
+            let source = if route.meeting.is_some() && !route.borrowed {
+                Waveform::Meeting
+            } else {
+                Waveform::Dictation
+            };
+            if (cb.active)(source) {
+                if last_waveform != Some(source) {
+                    visualizer.reset();
+                    last_waveform = Some(source);
+                }
+                if let Some(levels) = visualizer.feed(&packet.samples) {
+                    (cb.emit)(source, levels);
+                }
+            } else {
+                last_waveform = None;
+            }
+        }
+
         if let Some(tap) = &route.meeting {
             if !route.borrowed {
                 tap.lock().unwrap().push(packet);
@@ -1236,9 +1273,49 @@ fn run_consumer(
 mod tests {
     use super::{
         drain_recording, frame_has_quiet_speech_energy, handle_start, normalize_transcription_pcm,
-        AudioRecorder, DrainResult, PreRollBuffer,
+        AudioRecorder, DrainResult, LevelCallback, PreRollBuffer, Waveform,
     };
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn inactive_waveform_preserves_the_first_words_without_level_callbacks() {
+        use super::{run_consumer, MonoPacket};
+        use std::sync::mpsc;
+
+        // A rendezvous ensures both warm packets have reached the consumer
+        // before Start, without relying on a level callback to synchronize.
+        let (input, samples) = mpsc::sync_channel(0);
+        let (commands, control) = mpsc::channel();
+        let mut recorder = AudioRecorder::new().unwrap();
+        recorder.cmd_tx = Some(commands);
+        recorder.worker_handle = Some(std::thread::spawn(move || {
+            run_consumer(
+                16_000,
+                None,
+                samples,
+                control,
+                Some(LevelCallback::new(
+                    |_| false,
+                    |_, _| panic!("idle waveform emitted levels"),
+                )),
+            );
+        }));
+        for amplitude in [0.1, 0.2] {
+            input
+                .send(MonoPacket {
+                    capture_ns: crate::meeting_feed::host_time_ns(),
+                    sample_rate: 16_000,
+                    samples: vec![amplitude; 960],
+                })
+                .unwrap();
+        }
+        recorder.start().unwrap();
+        assert_eq!(
+            recorder.stop().unwrap(),
+            [vec![0.1; 960], vec![0.2; 960]].concat()
+        );
+        recorder.close().unwrap();
+    }
 
     #[test]
     fn meeting_microphone_keeps_recording_after_a_timed_out_borrow() {
@@ -1280,10 +1357,7 @@ mod tests {
     #[test]
     fn meeting_microphone_keeps_raw_silence_and_excludes_preroll_and_borrowed_audio() {
         use super::{run_consumer, Cmd, MeetingMicrophone, MonoPacket};
-        use std::{
-            sync::{mpsc, Arc},
-            time::Duration,
-        };
+        use std::{sync::mpsc, time::Duration};
         let (input, samples) = mpsc::channel();
         let (commands, control) = mpsc::channel();
         let (seen, processed) = mpsc::channel();
@@ -1294,10 +1368,13 @@ mod tests {
                 None,
                 samples,
                 control,
-                Some(Arc::new(move |_| seen.send(()).unwrap())),
+                Some(LevelCallback::new(
+                    |_| true,
+                    move |waveform, _| seen.send(waveform).unwrap(),
+                )),
             );
         });
-        let send = |capture_ns, value| {
+        let send = |capture_ns, value, expected| {
             input
                 .send(MonoPacket {
                     capture_ns,
@@ -1305,7 +1382,12 @@ mod tests {
                     samples: vec![value; 960],
                 })
                 .unwrap();
-            processed.recv_timeout(Duration::from_secs(1)).unwrap();
+            if let Some(expected) = expected {
+                assert_eq!(
+                    processed.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    expected
+                );
+            }
         };
         let boundary = |borrowed| {
             let (tx, rx) = mpsc::sync_channel(0);
@@ -1314,23 +1396,35 @@ mod tests {
                 .unwrap();
             rx.recv_timeout(Duration::from_secs(1)).unwrap()
         };
-        send(0, 0.1); // warm, before Start
+        send(0, 0.1, Some(Waveform::Dictation)); // warm, before Start
         commands.send(Cmd::Start(Some(tap.clone()))).unwrap();
         let (tx, rx) = mpsc::channel();
         commands.send(Cmd::Drain(tx)).unwrap();
         rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        send(crate::meeting_feed::host_time_ns(), 0.0);
+        send(
+            crate::meeting_feed::host_time_ns(),
+            0.0,
+            Some(Waveform::Meeting),
+        );
         boundary(true);
-        send(crate::meeting_feed::host_time_ns(), 0.9);
+        send(
+            crate::meeting_feed::host_time_ns(),
+            0.9,
+            Some(Waveform::Dictation),
+        );
         assert_eq!(boundary(false).samples, vec![0.9; 960]);
-        send(0, 0.8); // queued before Restore, delivered after it
+        send(0, 0.8, None); // queued before Restore, delivered after it
         let resumed = crate::meeting_feed::host_time_ns();
-        send(resumed, 0.2);
+        send(resumed, 0.2, Some(Waveform::Meeting));
 
         // Even if the caller has stopped waiting for dictation samples,
         // a queued restore must still return the microphone to the meeting.
         boundary(true);
-        send(crate::meeting_feed::host_time_ns(), 0.7);
+        send(
+            crate::meeting_feed::host_time_ns(),
+            0.7,
+            Some(Waveform::Dictation),
+        );
         let (tx, rx) = mpsc::sync_channel(0);
         drop(rx);
         commands
@@ -1339,7 +1433,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         commands.send(Cmd::Drain(tx)).unwrap();
         rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        send(crate::meeting_feed::host_time_ns(), 0.3);
+        send(
+            crate::meeting_feed::host_time_ns(),
+            0.3,
+            Some(Waveform::Meeting),
+        );
         commands.send(Cmd::Shutdown).unwrap();
         worker.join().unwrap();
         let packets = tap.lock().unwrap();
@@ -1352,10 +1450,7 @@ mod tests {
 
     fn test_recorder(sample_rate: u32) -> (AudioRecorder, impl Fn(u64, f32, usize)) {
         use super::{run_consumer, MonoPacket};
-        use std::{
-            sync::{mpsc, Arc},
-            time::Duration,
-        };
+        use std::{sync::mpsc, time::Duration};
 
         let (input, samples) = mpsc::channel();
         let (commands, control) = mpsc::channel();
@@ -1366,7 +1461,10 @@ mod tests {
                 None,
                 samples,
                 control,
-                Some(Arc::new(move |_| seen.send(()).unwrap())),
+                Some(LevelCallback::new(
+                    |_| true,
+                    move |waveform, _| seen.send(waveform).unwrap(),
+                )),
             );
         });
         let send = move |capture_ns, value, len| {
@@ -1377,7 +1475,10 @@ mod tests {
                     samples: vec![value; len],
                 })
                 .unwrap();
-            processed.recv_timeout(Duration::from_secs(1)).unwrap();
+            // Stale packets are dropped before both visualization and audio.
+            if capture_ns != 0 {
+                processed.recv_timeout(Duration::from_secs(1)).unwrap();
+            }
         };
         let mut recorder = AudioRecorder::new().unwrap();
         recorder.cmd_tx = Some(commands);

@@ -9,15 +9,9 @@ import {
 } from "react";
 import { Toaster, toast } from "sonner";
 import { useTranslation } from "react-i18next";
-import { platform } from "@tauri-apps/plugin-os";
 import { listen } from "@tauri-apps/api/event";
-import {
-  checkAccessibilityPermission,
-  checkMicrophonePermission,
-} from "tauri-plugin-macos-permissions-api";
 import "./App.css";
-import AccessibilityPermissions from "./components/AccessibilityPermissions";
-import { OnboardingCompletionProvider } from "./components/onboarding/OnboardingCompletionContext";
+import { useInputStartup } from "./components/onboarding/useInputStartup";
 import { Sidebar } from "./components/Sidebar";
 import type { SidebarSection } from "./components/sidebarSections";
 import { ApiKeysSettings } from "./components/settings/api-keys/ApiKeysSettings";
@@ -33,12 +27,8 @@ import { SettingsWorkspace } from "./components/workspace/SettingsWorkspace";
 import RoseThreeLoader from "./components/shared/RoseThreeLoader";
 import { useSettings } from "./hooks/useSettings";
 import { useSettingsStore } from "./stores/settingsStore";
-import { commands } from "@/bindings";
-import { logFrontendStartup } from "@/lib/startupLog";
+import { syncLanguageFromSettings } from "@/i18n";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
-
-type OnboardingStep = "accessibility" | "done";
-const PERMISSION_CHECK_TIMEOUT_MS = 1500;
 
 const AccessibilityOnboarding = lazy(
   () => import("./components/onboarding/AccessibilityOnboarding"),
@@ -84,18 +74,6 @@ const getInitialSessionWindowState = (): SessionWindowState => ({
     ? window.__UTTR_E2E__?.sessionWindowState
     : null),
 });
-
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-): Promise<T | null> {
-  return Promise.race([
-    promise,
-    new Promise<null>((resolve) =>
-      window.setTimeout(() => resolve(null), timeoutMs),
-    ),
-  ]);
-}
 
 interface SettingsContentProps {
   section: SidebarSection;
@@ -147,7 +125,6 @@ type SessionClockState = {
 };
 
 interface AppState {
-  onboardingStep: OnboardingStep | null;
   currentSection: SidebarSection;
   historyFocusRequest: HistoryFocusRequest | null;
   sessionWindowState: SessionWindowState;
@@ -155,7 +132,6 @@ interface AppState {
 }
 
 type AppAction =
-  | { type: "onboarding_step"; onboardingStep: OnboardingStep }
   | { type: "section"; section: SidebarSection }
   | { type: "clock_tick"; now: number }
   | { type: "show_history_entry"; entryId: number | null; token: number }
@@ -216,7 +192,6 @@ const getInitialAppState = (): AppState => {
   );
 
   return {
-    onboardingStep: null,
     currentSection: "home",
     historyFocusRequest: null,
     sessionWindowState,
@@ -226,8 +201,6 @@ const getInitialAppState = (): AppState => {
 
 const appReducer = (state: AppState, action: AppAction): AppState => {
   switch (action.type) {
-    case "onboarding_step":
-      return { ...state, onboardingStep: action.onboardingStep };
     case "section":
       return { ...state, currentSection: action.section };
     case "clock_tick":
@@ -276,13 +249,7 @@ const appReducer = (state: AppState, action: AppAction): AppState => {
 function useAppController() {
   const { i18n } = useTranslation();
   const [
-    {
-      onboardingStep,
-      currentSection,
-      historyFocusRequest,
-      sessionWindowState,
-      sessionClock,
-    },
+    { currentSection, historyFocusRequest, sessionWindowState, sessionClock },
     dispatch,
   ] = useReducer(appReducer, undefined, getInitialAppState);
   const sessionStageRef = useRef(sessionWindowState.stage);
@@ -291,8 +258,6 @@ function useAppController() {
   const refreshInstallAccess = useSettingsStore(
     (state) => state.refreshInstallAccess,
   );
-  const hasStartedOnboardingCheck = useRef(false);
-  const hasCompletedPostOnboardingInit = useRef(false);
 
   useEffect(() => {
     if (sessionWindowState.stage !== "active") {
@@ -305,14 +270,11 @@ function useAppController() {
     return () => window.clearInterval(timer);
   }, [sessionWindowState.stage]);
 
+  const appLanguage = settings?.app_language;
+  const hasSettings = Boolean(settings);
   useEffect(() => {
-    if (hasStartedOnboardingCheck.current) {
-      return;
-    }
-    hasStartedOnboardingCheck.current = true;
-    logFrontendStartup("check onboarding start");
-    checkOnboardingStatus();
-  }, []);
+    if (hasSettings) void syncLanguageFromSettings(appLanguage);
+  }, [appLanguage, hasSettings]);
 
   // Initialize RTL direction when language changes
   useEffect(() => {
@@ -337,20 +299,6 @@ function useAppController() {
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
   }, [refreshInstallAccess]);
-
-  // Initialize Enigo and shortcuts when main app loads.
-  useEffect(() => {
-    if (onboardingStep === "done" && !hasCompletedPostOnboardingInit.current) {
-      hasCompletedPostOnboardingInit.current = true;
-      logFrontendStartup("post onboarding init start");
-      Promise.all([commands.initializeEnigo(), commands.initializeShortcuts()])
-        .then(() => logFrontendStartup("post onboarding input init complete"))
-        .catch((e) => {
-          console.warn("Failed to initialize:", e);
-          logFrontendStartup("post onboarding input init failed");
-        });
-    }
-  }, [onboardingStep]);
 
   // Handle keyboard shortcuts for debug mode toggle
   useEffect(() => {
@@ -433,82 +381,16 @@ function useAppController() {
     };
   }, []);
 
-  const checkOnboardingStatus = async () => {
-    try {
-      const settingsResult = await commands.getAppSettings();
-      logFrontendStartup("settings loaded for onboarding");
-
-      const onboardingCompleted =
-        settingsResult.status === "ok" &&
-        Boolean(settingsResult.data.onboarding_completed);
-
-      if (onboardingCompleted) {
-        // Returning user - but check if they need to grant permissions on macOS
-        if (platform() === "macos") {
-          try {
-            const permissions = await withTimeout(
-              Promise.all([
-                checkAccessibilityPermission(),
-                checkMicrophonePermission(),
-              ]),
-              PERMISSION_CHECK_TIMEOUT_MS,
-            );
-            if (permissions === null) {
-              console.warn("Permission check timed out; continuing startup.");
-              logFrontendStartup("permission check timed out");
-            } else if (!permissions[0] || !permissions[1]) {
-              // Missing permissions - show accessibility onboarding
-              logFrontendStartup("permissions missing; showing onboarding");
-              dispatch({
-                type: "onboarding_step",
-                onboardingStep: "accessibility",
-              });
-              return;
-            }
-            logFrontendStartup("permissions checked");
-          } catch (e) {
-            console.warn("Failed to check permissions:", e);
-            logFrontendStartup("permission check failed");
-            // If we can't check, proceed to main app and let them fix it there
-          }
-        }
-        logFrontendStartup("onboarding done");
-        dispatch({ type: "onboarding_step", onboardingStep: "done" });
-      } else {
-        // New user - start permissions onboarding
-        logFrontendStartup("onboarding required");
-        dispatch({ type: "onboarding_step", onboardingStep: "accessibility" });
-      }
-    } catch (error) {
-      console.error("Failed to check onboarding status:", error);
-      logFrontendStartup("onboarding check failed");
-      dispatch({ type: "onboarding_step", onboardingStep: "accessibility" });
-    }
-  };
-
-  const handleAccessibilityComplete = useCallback(() => {
-    commands
-      .completeOnboarding()
-      .catch((error) => {
-        console.warn("Failed to mark onboarding complete:", error);
-      })
-      .finally(() => {
-        dispatch({ type: "onboarding_step", onboardingStep: "done" });
-      });
-  }, []);
-
   const selectSection = useCallback((section: SidebarSection) => {
     dispatch({ type: "section", section });
   }, []);
 
   return {
     direction,
-    onboardingStep,
     currentSection,
     historyFocusRequest,
     sessionWindowState,
     sessionClock,
-    handleAccessibilityComplete,
     selectSection,
   };
 }
@@ -516,14 +398,14 @@ function useAppController() {
 function App() {
   const {
     direction,
-    onboardingStep,
     currentSection,
     historyFocusRequest,
     sessionWindowState,
     sessionClock,
-    handleAccessibilityComplete,
     selectSection,
   } = useAppController();
+
+  const { step: onboardingStep, retry } = useInputStartup();
 
   // Still checking onboarding status
   if (onboardingStep === null) {
@@ -537,13 +419,11 @@ function App() {
     );
   }
 
-  if (onboardingStep === "accessibility") {
+  if (onboardingStep !== "done") {
     return (
-      <OnboardingCompletionProvider onComplete={handleAccessibilityComplete}>
-        <Suspense fallback={<SectionLoading />}>
-          <AccessibilityOnboarding />
-        </Suspense>
-      </OnboardingCompletionProvider>
+      <Suspense fallback={<SectionLoading />}>
+        <AccessibilityOnboarding recovery={onboardingStep} retry={retry} />
+      </Suspense>
     );
   }
 
@@ -573,7 +453,6 @@ function App() {
           <div className="min-w-0 flex-1 overflow-hidden rounded-[20px] border border-white/6 bg-[rgba(5,10,18,0.56)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
             <div className="flex h-full flex-col overflow-x-hidden overflow-y-auto uttr-scrollbar">
               <div className="flex flex-col items-center gap-5 px-4 py-5 sm:px-5 sm:py-6 md:gap-6 md:px-6 md:py-7">
-                <AccessibilityPermissions />
                 <SettingsContent
                   section={currentSection}
                   historyFocusRequest={historyFocusRequest}

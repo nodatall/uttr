@@ -19,6 +19,13 @@ export const SoundPicker: React.FC<SoundPickerProps> = ({
   const playTestSound = useSettingsStore((state) => state.playTestSound);
   const customSounds = useSettingsStore((state) => state.customSounds);
 
+  const checkCustomSounds = useSettingsStore(
+    (state) => state.checkCustomSounds,
+  );
+  React.useEffect(() => {
+    void checkCustomSounds();
+  }, [checkCustomSounds]);
+
   const selectedTheme = getSetting("sound_theme") ?? "marimba";
 
   const options: DropdownOption[] = [
