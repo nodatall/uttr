@@ -793,6 +793,90 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str, width: f64, height: f
     }
 }
 
+/// Keep the notice independent of the recording bar. It must remain readable
+/// after a short press, including with both the bar and main window hidden.
+pub(crate) fn show_local_speech_notice(app_handle: &AppHandle) {
+    const LABEL: &str = "local_speech_notice";
+    const WIDTH: f64 = 350.0;
+    const HEIGHT: f64 = 112.0;
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    let epoch = EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    let app = app_handle.clone();
+    let show = move || {
+        let Some(monitor) =
+            get_monitor_with_cursor(&app).or_else(|| app.primary_monitor().ok().flatten())
+        else {
+            return;
+        };
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let position = tauri::PhysicalPosition::new(
+            area.position.x + (area.size.width as i32 - ((WIDTH + 40.) * scale) as i32).max(0),
+            area.position.y + (area.size.height as i32 - ((HEIGHT + 65.) * scale) as i32).max(0),
+        );
+        if app.get_webview_window(LABEL).is_none() {
+            let url = tauri::WebviewUrl::App("src/overlay/local-speech.html".into());
+            #[cfg(target_os = "macos")]
+            let result = PanelBuilder::<_, RecordingOverlayPanel>::new(&app, LABEL)
+                .url(url)
+                .level(PanelLevel::Status)
+                .size(tauri::Size::Logical(tauri::LogicalSize::new(WIDTH, HEIGHT)))
+                .no_activate(true)
+                .transparent(true)
+                .has_shadow(false)
+                .hides_on_deactivate(false)
+                .collection_behavior(
+                    CollectionBehavior::new()
+                        .can_join_all_spaces()
+                        .full_screen_auxiliary(),
+                )
+                .with_window(|w| {
+                    w.focused(false)
+                        .visible(false)
+                        .decorations(false)
+                        .transparent(true)
+                        .background_color(tauri::window::Color(0, 0, 0, 0))
+                        .skip_taskbar(true)
+                })
+                .build();
+            #[cfg(not(target_os = "macos"))]
+            let result = WebviewWindowBuilder::new(&app, LABEL, url)
+                .inner_size(WIDTH, HEIGHT)
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .focusable(false)
+                .focused(false)
+                .visible(false)
+                .build();
+            if let Err(error) = result {
+                log::warn!("Could not display local speech notice: {error}");
+                return;
+            }
+        }
+        if let Some(window) = app.get_webview_window(LABEL) {
+            let _ = window.set_ignore_cursor_events(true);
+            let _ = window.set_position(position);
+            let _ = window.show();
+            #[cfg(target_os = "macos")]
+            if let Ok(panel) = app.get_webview_panel(LABEL) {
+                panel.order_front_regardless();
+            }
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                if epoch == EPOCH.load(Ordering::Relaxed) {
+                    let _ = window.hide();
+                }
+            });
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let _ = app_handle.run_on_main_thread(show);
+    #[cfg(not(target_os = "macos"))]
+    std::thread::spawn(show);
+}
+
 /// Shows the recording overlay window with fade-in animation
 pub fn show_recording_overlay(app_handle: &AppHandle) {
     OVERLAY_SESSION_EPOCH.fetch_add(1, Ordering::Relaxed);

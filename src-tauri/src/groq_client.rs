@@ -410,10 +410,15 @@ pub async fn transcribe_samples_direct(
     }
 
     let parse_started = Instant::now();
-    let parsed: GroqTranscriptionResponse = response
-        .json()
-        .await
-        .map_err(|_| DirectTranscriptionError::parse(provider, "Failed to parse Groq response."))?;
+    let parsed: GroqTranscriptionResponse = response.json().await.map_err(|error| {
+        // A stalled response body is still a transport failure, even after
+        // successful headers. Malformed JSON must not trip local routing.
+        if error.is_timeout() || error.is_connect() {
+            DirectTranscriptionError::request(provider, error)
+        } else {
+            DirectTranscriptionError::parse(provider, "Failed to parse Groq response.")
+        }
+    })?;
     let parse_elapsed = parse_started.elapsed();
 
     debug!(

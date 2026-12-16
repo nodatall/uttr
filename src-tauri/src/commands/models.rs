@@ -112,6 +112,9 @@ pub(crate) fn select_dictation_model(
             .map_err(|e| e.to_string())?;
     }
     let live = update_settings(app_handle, |settings| {
+        if settings.dictation_model_id() != model_id {
+            transcription_manager.reset_groq_health();
+        }
         settings.select_dictation_model(model_id);
         settings.scribe_live_dictation
     })

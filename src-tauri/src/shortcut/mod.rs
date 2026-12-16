@@ -23,6 +23,7 @@ use tauri_plugin_autostart::ManagerExt;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::full_system_audio::FullSystemAudioSessionManager;
 use crate::managers::model::{GROQ_MODEL_WHISPER_LARGE_V3, OPENAI_MODEL_GPT_4O_TRANSCRIBE};
+use crate::managers::transcription::TranscriptionManager;
 use crate::settings::{
     self, get_settings, normalize_custom_vocabulary_terms, AutoSubmitKey, ByokValidationState,
     ClipboardHandling, KeyboardImplementation, OverlayPosition, PasteMethod, ShortcutBinding,
@@ -196,7 +197,7 @@ pub fn change_binding(
             b.current_binding = binding;
             settings.bindings.insert(id.clone(), b.clone());
             settings::write_settings(&app, settings);
-            tray::update_tray_menu(&app, &tray::TrayIconState::Idle, None);
+            tray::refresh_tray(&app);
             return Ok(BindingResponse {
                 success: true,
                 binding: Some(b.clone()),
@@ -244,7 +245,7 @@ pub fn change_binding(
 
     // Save the settings
     settings::write_settings(&app, settings);
-    tray::update_tray_menu(&app, &tray::TrayIconState::Idle, None);
+    tray::refresh_tray(&app);
 
     // Return the updated binding
     Ok(BindingResponse {
@@ -611,6 +612,9 @@ pub fn change_translate_to_english_setting(app: AppHandle, enabled: bool) -> Res
 #[specta::specta]
 pub fn change_selected_language_setting(app: AppHandle, language: String) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
+    if settings.selected_language != language {
+        app.state::<Arc<TranscriptionManager>>().reset_groq_health();
+    }
     settings.selected_language = language;
     settings::write_settings(&app, settings);
     Ok(())
@@ -713,6 +717,7 @@ pub fn change_update_checks_setting(app: AppHandle, enabled: bool) -> Result<(),
     let mut settings = settings::get_settings(&app);
     settings.update_checks_enabled = enabled;
     settings::write_settings(&app, settings);
+    tray::refresh_tray(&app);
 
     let _ = app.emit(
         "settings-changed",
@@ -993,6 +998,7 @@ pub fn change_post_process_api_key_setting(
     }
 
     if provider_id == "groq" {
+        app.state::<Arc<TranscriptionManager>>().reset_groq_health();
         settings.byok_validation_state = ByokValidationState::Unknown;
         settings.byok_enabled = false;
     }
@@ -1135,7 +1141,7 @@ pub fn change_app_language_setting(app: AppHandle, language: String) -> Result<(
     settings::write_settings(&app, settings);
 
     // Refresh the tray menu with the new language
-    tray::update_tray_menu(&app, &tray::TrayIconState::Idle, Some(&language));
+    tray::refresh_tray(&app);
 
     Ok(())
 }

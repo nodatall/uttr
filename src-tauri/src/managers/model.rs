@@ -554,6 +554,17 @@ impl ModelManager {
             .collect()
     }
 
+    // The picker hides older engines that can still be installed and usable.
+    pub(super) fn downloaded_local_models(&self) -> Vec<ModelInfo> {
+        self.available_models
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|model| model.is_downloaded && !is_cloud_model_id(&model.id))
+            .cloned()
+            .collect()
+    }
+
     pub fn get_model_info(&self, model_id: &str) -> Option<ModelInfo> {
         let models = self.available_models.lock().unwrap();
         models.get(model_id).cloned()

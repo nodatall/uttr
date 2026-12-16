@@ -1204,10 +1204,15 @@ async fn transcribe_full_pass_with_timeout(
                     .into(),
             )
         }
-        Err(_) => Err(anyhow::anyhow!(
-            "Transcription timed out after {}s",
-            timeout_duration.as_secs()
-        )),
+        Err(_) => {
+            if let Some(context) = dictation {
+                context.record_direct_timeout();
+            }
+            Err(anyhow::anyhow!(
+                "Transcription timed out after {}s",
+                timeout_duration.as_secs()
+            ))
+        }
     }
 }
 
@@ -1581,6 +1586,7 @@ where
         operation_id,
         DictationOperationTerminalState::Completed,
     );
+    drop(states);
     complete();
     true
 }
@@ -1613,7 +1619,7 @@ fn report_transcription_failure(
     completion_mode: TranscriptionCompletionMode,
     operation_id: OperationId,
     message: String,
-) {
+) -> bool {
     publish_transcription_error_if_operation_active(operation_id, || {
         if completion_mode == TranscriptionCompletionMode::Standard {
             // Global dictation often runs with the main webview hidden or unloaded.
@@ -1625,7 +1631,7 @@ fn report_transcription_failure(
         } else {
             let _ = app.emit("transcription-error", message);
         }
-    });
+    })
 }
 
 fn show_recovered_dictation(
@@ -4134,9 +4140,13 @@ fn handle_transcription_stop(
         let samples_clone = samples.clone();
         let has_incremental_progress = use_incremental
             && if completion_mode == TranscriptionCompletionMode::Standard {
-                tm_for_worker.has_dictation_incremental_progress(&binding_id, operation_id)
+                tm_for_worker.has_dictation_incremental_progress(
+                    &binding_id,
+                    operation_id,
+                    samples.len(),
+                )
             } else {
-                tm_for_worker.has_incremental_progress(&binding_id)
+                tm_for_worker.has_incremental_progress(&binding_id, samples.len())
             };
         if completion_mode == TranscriptionCompletionMode::FullSystemOverlay {
             emit_session_window_state(
@@ -4768,6 +4778,9 @@ fn handle_transcription_stop(
                                 dictation_history_entry_id,
                                 operation_id,
                                 || {
+                                if let Some(context) = &dictation_context {
+                                    tm_for_paste.commit_dictation_route(context);
+                                }
                                 if let Some(history_entry_id) = dictation_history_entry_id {
                                     if release_smoke_enabled() {
                                         log::info!(
@@ -4854,6 +4867,9 @@ fn handle_transcription_stop(
                     change_tray_icon(&ah, TrayIconState::Idle);
                 } else {
                     complete_transcription_ui_if_active(completion_mode, operation_id, || {
+                        if let Some(context) = &dictation_context {
+                            tm_for_worker.commit_dictation_route(context);
+                        }
                         restore_ui_after_transcription(&ah, &completion_context);
                     });
                 }
@@ -4907,7 +4923,16 @@ fn handle_transcription_stop(
                     return;
                 }
                 error!("Global Shortcut Transcription error: {}", err);
-                report_transcription_failure(&ah, completion_mode, operation_id, err.to_string());
+                if report_transcription_failure(&ah, completion_mode, operation_id, err.to_string())
+                {
+                    if let Some(context) = &dictation_context {
+                        if !is_effectively_silent_audio(&samples_clone)
+                            && !context.reject_whole_recording(samples_clone.len(), "direct_error")
+                        {
+                            tm_for_worker.commit_dictation_route(context);
+                        }
+                    }
+                }
                 restore_ui_after_transcription(&ah, &completion_context);
             }
         }
@@ -5015,19 +5040,14 @@ impl TranscribeAction {
         if !is_edit_mode && (self.post_process || settings.post_process_enabled) {
             store_active_context_async(&binding_id);
         }
-        let use_incremental =
-            live_gate.is_none() && should_use_incremental_transcription(&settings, &tm);
-
         let binding_id = binding_id.to_string();
         let rm = app.state::<Arc<AudioRecordingManager>>();
-        let dictation_context = if self.completion_mode == TranscriptionCompletionMode::Standard {
+        let mut dictation_context = if self.completion_mode == TranscriptionCompletionMode::Standard
+        {
             let analysis = operation_id
                 .map(|operation_id| rm.begin_dictation_analysis(&binding_id, operation_id));
             let context =
                 DictationRequestContext::new(&binding_id, operation_id.unwrap_or(0), analysis);
-            // Legacy direct starts have explicit dictation policy but no trusted
-            // operation evidence; replacing the context invalidates older analysis.
-            tm.begin_dictation_context(context.clone());
             Some(context)
         } else {
             None
@@ -5039,8 +5059,6 @@ impl TranscribeAction {
         let is_always_on = settings.always_on_microphone;
         let should_show_warming = !is_always_on && !rm.is_microphone_open();
         debug!("Microphone mode - always_on: {}", is_always_on);
-
-        change_tray_icon(app, TrayIconState::Recording);
 
         let mut recording_started = false;
         if is_always_on {
@@ -5127,6 +5145,9 @@ impl TranscribeAction {
             }
         }
 
+        if recording_started {
+            change_tray_icon(app, TrayIconState::Recording);
+        }
         if is_edit_mode && recording_started {
             let context_start = Instant::now();
             let snapshot = capture_ask_selection_start_context();
@@ -5161,6 +5182,23 @@ impl TranscribeAction {
         }
         tm.cancel_incremental_session();
         let using_scribe = live_gate.is_some();
+        if let Some(context) = dictation_context.as_mut().filter(|_| recording_started) {
+            if operation_id.is_some() && !using_scribe {
+                tm.choose_dictation_route(
+                    context,
+                    &settings,
+                    start_time,
+                    active_meeting_binding_for_quick_dictation(app, &binding_id).is_some(),
+                );
+            }
+            tm.begin_dictation_context(context.clone());
+        }
+        let local_override = dictation_context
+            .as_ref()
+            .and_then(DictationRequestContext::local_override);
+        let use_incremental = !using_scribe
+            && local_override.is_none()
+            && should_use_incremental_transcription(&settings, &tm);
         if let (true, Some(operation), Some(gate), Some(context)) = (
             recording_started,
             operation_id,
@@ -5190,7 +5228,11 @@ impl TranscribeAction {
         };
         // Keep visual recording feedback on the hot path. Local model preload
         // is useful, but it can wait until after the overlay has been requested.
-        if !using_scribe && (preload_model_id.is_empty() || !is_cloud_model_id(&preload_model_id)) {
+        if let Some(model_id) = local_override {
+            tm.preload_local_override(model_id);
+        } else if !using_scribe
+            && (preload_model_id.is_empty() || !is_cloud_model_id(&preload_model_id))
+        {
             tm.initiate_model_load();
         } else {
             debug!(
@@ -5272,8 +5314,12 @@ impl ShortcutAction for TranscribeAction {
             .as_ref()
             .and_then(|session| session.verified_release_hold())
             .or(observed_fn_hold);
-        let use_incremental =
-            scribe.is_none() && should_use_incremental_transcription(&settings, &tm);
+        let use_incremental = scribe.is_none()
+            && tm.signal_incremental_stop(
+                binding_id,
+                (self.completion_mode == TranscriptionCompletionMode::Standard)
+                    .then_some(operation_id),
+            );
         let is_edit_mode = self.completion_mode == TranscriptionCompletionMode::EditMode;
         warn!(
             "[ask-hotkey] action_stop binding={} completion_mode={} is_edit_mode={}",
@@ -5285,25 +5331,6 @@ impl ShortcutAction for TranscribeAction {
             },
             is_edit_mode
         );
-        change_tray_icon(app, TrayIconState::Transcribing);
-        if is_edit_mode {
-            show_transcribing_overlay(app);
-        } else {
-            spawn_deferred_overlay_state(app, DeferredOverlayState::Transcribing);
-        }
-        log::info!(
-            "[latency] transcribe stop checkpoint binding={} operation={} phase=ui-handled elapsed_ms={}",
-            binding_id,
-            operation_id,
-            stop_time.elapsed().as_millis()
-        );
-        if use_incremental {
-            if self.completion_mode == TranscriptionCompletionMode::Standard {
-                tm.signal_dictation_incremental_stop(binding_id, operation_id);
-            } else {
-                tm.signal_incremental_stop(binding_id);
-            }
-        }
         log::info!(
             "[latency] transcribe stop checkpoint binding={} operation={} phase=incremental-stop-handled elapsed_ms={}",
             binding_id,
@@ -5329,6 +5356,18 @@ impl ShortcutAction for TranscribeAction {
         };
         log::info!(
             "[latency] transcribe stop checkpoint binding={} operation={} phase=capture-stop-complete elapsed_ms={}",
+            binding_id,
+            operation_id,
+            stop_time.elapsed().as_millis()
+        );
+        change_tray_icon(app, TrayIconState::Transcribing);
+        if is_edit_mode {
+            show_transcribing_overlay(app);
+        } else {
+            spawn_deferred_overlay_state(app, DeferredOverlayState::Transcribing);
+        }
+        log::info!(
+            "[latency] transcribe stop checkpoint binding={} operation={} phase=ui-handled elapsed_ms={}",
             binding_id,
             operation_id,
             stop_time.elapsed().as_millis()
@@ -6620,7 +6659,11 @@ mod tests {
         let completion = AtomicBool::new(false);
         assert!(complete_dictation_operation_if_active(
             completed_operation,
-            || completion.store(true, Ordering::Relaxed),
+            || {
+                // UI dispatch during paste must not hold the terminal-state lock.
+                assert!(!cancel_dictation_operation(completed_operation));
+                completion.store(true, Ordering::Relaxed);
+            },
         ));
         assert!(completion.load(Ordering::Relaxed));
         assert!(!cancel_dictation_operation(completed_operation));
