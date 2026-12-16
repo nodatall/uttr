@@ -42,7 +42,7 @@ Visual mockup: [ui-mockup-uttr-performance.html](ui-mockup-uttr-performance.html
 - [x] Aim for navigation under 50 ms and smooth 60 fps playback.
 - [x] Have the test press Play as soon as available. Aim for playback to advance within one second of Stop when the meeting already qualifies for History and quick dictation is inactive. Report the full wait in every case.
 - [x] Keep measured reductions in work or waiting without sacrificing quality or reliability. Stop tuning when gains fall within measurement noise.
-- [ ] Run repository checks, inspect native and browser flows, capture visual evidence and update the guides. Report missed targets and leave unverified results open.
+- [x] Run repository checks, inspect native and browser flows, capture visual evidence and update the guides. Report missed targets and leave unverified results open.
 
 Deliver implementation instruction:
 Load `$deliver` and check pending decisions and required reviews. Once implementation is authorized for this revision, complete every checkbox, final review, local commits and finalization using the selected archive or cleanup mode.

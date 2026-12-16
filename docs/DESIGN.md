@@ -114,6 +114,7 @@ Depth should be subtle. Use borders, soft transparency, and small shadows to sep
 - Raised panels can use `tokens.elevation.raised`.
 - Active or selected surfaces can use a faint green inset/glow, not a large glow effect.
 - Avoid decorative gradient blobs, floating orbs, bokeh, or purely atmospheric backgrounds.
+- Keep backdrop blur off the nearly opaque app shell. Reserve it for surfaces such as modal backdrops.
 
 # Shapes
 
@@ -132,6 +133,8 @@ Do not nest cards inside cards. A settings group may contain rows; a modal may c
 ## Navigation
 
 The desktop app sidebar is compact and persistent. Inactive items are muted; active items use restrained green background, icon, and dot treatment. Keep labels short and predictable.
+
+If macOS input permissions are missing, show both grant states even on a hidden launch. Recheck while the user grants access. If checks time out or startup fails, show a retry action. Wait for confirmed access before enabling shortcuts.
 
 ## Settings Groups
 
@@ -163,6 +166,10 @@ The recording overlay should feel immediate and lightweight. It may use the app 
 
 Start the recording bar's 90 ms fade-in as soon as the shortcut is pressed. Skip the fade for reduced motion. Moving from Fn preview to recording and receiving repeated native show events must keep the bar visible without restarting the fade or interrupting the waveform.
 
+Animate only active waveforms. Clear stale levels between recordings and keep the meeting waveform independent of quick dictation.
+
+When a temporary Groq fallback starts local recognition, show a separate notice without taking focus, even if the app and recording bar are hidden. Explain the 30-second limit and that text cleanup is unchanged. Keep the selected model visible in settings.
+
 When Groq recovers a failed cloud dictation, paste the recovered text before showing a native alert. Name the original provider, explain the failure, and tell the user which model transcribed the recording and whether their selection was saved. If the retry fails, show both failures in the alert.
 
 Full-system meeting recording uses the session/settings surface for status and should not show the compact bottom recording overlay while passively recording. If normal dictation runs during a meeting, show the compact overlay only for that nested dictation/transcribing flow, then return to the meeting state with the bottom overlay hidden.
@@ -182,6 +189,12 @@ Meeting raw transcripts may show compact source labels when source information i
 When a saved video is available, append its local path to the copied raw transcript and mention the path in the Copy tooltip.
 
 Show a small video icon beside the meeting date when a video is saved. Open saved meetings within History, with a way back to the list. Keep recording controls on Record.
+
+Show the latest 20 dictations including stars. Page through all meetings with **Newer meetings** and **Older meetings**. Copy full text even from a shortened preview. Restore keyboard focus on return or move it to a neighboring entry after deletion.
+
+Use the same progress messages in History and the saved meeting view. Offer playback as soon as audio is saved. Name pending, failed or interrupted work separately for transcription, summary and video. Keep partial text and playable audio available. Enable a new Start when the current operation releases, even if summary or video is still pending.
+
+Keep the open player's source, position and focus through updates. Offer newly finished video on reopen. Highlight all active phrases, including overlaps, and clear highlights in gaps. Keep timed phrases keyboard accessible even in long transcripts.
 
 ## Meeting Screen Capture
 

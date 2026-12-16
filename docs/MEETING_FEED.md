@@ -52,10 +52,15 @@ with (folder / "events.jsonl").open("rb") as stream:
 - `cursor` samples the macOS pointer independently of JPEGs. Match its `capture_ms` to the speech interval. Multiply normalized `x` and `y` by image width and height to locate the pointer from the upper left. Both coordinates are null off the selected display or when unavailable.
 - `video_start` marks the first frame accepted by the movie writer. `video_error` signals a writer failure. Both carry `capture_ms`. JPEGs and audio can continue after a video error.
 - `gap` reports interrupted capture, a failed image or dropped events. `screen_end` gives the stop time in `capture_ms` and a reason. Audio can continue. Avoid guessing across gaps, missing images or ambiguous targets. Wait for the whole request and ask for clarification when needed.
-- `session_end` closes a healthy feed after final results drain. Media export can still be in progress.
+- The first Stop sets the cutoff for audio and screen capture even if a private quick dictation delays shutdown. Speech captured before Stop can arrive after `screen_end`. A recording may already be playable in History while those phrases arrive.
+- `session_end` closes a healthy feed after speech drains. Summary and video export can still be in progress. An interrupted feed may never receive this event.
 
 ## Saved files
 
-The feed lives under Uttr’s app data in `recordings/meeting-<uuid>/`. On Stop, Uttr saves the mixed audio beside that folder as `meeting-<uuid>.wav` and, for video meetings, combines it with `screen.mov` into `recording.mp4` inside the folder. A failed export leaves the separate tracks. A crash before Stop can leave completed movie fragments without audio. If the History entry fails to save, check the folder and adjacent WAV.
+The feed lives under Uttr’s app data in `recordings/meeting-<uuid>/`. Audio is staged privately outside the feed and can still be saved if the feed fails. After Stop, valid video or a captured transcript qualifies the recording for History. Uttr also keeps nonempty audio when transcription fails or times out. An audio-only session with no transcript and no speech error is discarded along with its feed.
 
-Meetings stay in History until manually deleted. Deleting a meeting removes the WAV and folder together. Discarding a meeting removes its temporary feed. Readers should handle missing files.
+The saved mix is `recordings/meeting-<uuid>.wav`. For video meetings, Uttr combines the WAV with `screen.mov` in the background. Wait for `recording.mp4` inside the feed folder before using the combined movie. Failed export leaves the separate tracks.
+
+After an interruption, Uttr can finish saving a qualified draft from its completed WAV on restart. It marks unfinished work interrupted and never resends speech or summary requests automatically. Earlier interruptions can leave private files outside History. Check the `meeting-stage-<uuid>/` folder shown by Uttr for `audio.wav` or `mixed.f32le`, a headerless 16 kHz mono recording of little-endian 32-bit floats. These files may be incomplete.
+
+Meetings stay in History until manually deleted. Deletion cancels outstanding work and waits for writers before removing the meeting folder and WAV. Readers should handle missing files.
