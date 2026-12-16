@@ -39,9 +39,9 @@ Visual mockup: [ui-mockup-uttr-performance.html](ui-mockup-uttr-performance.html
 ## 5. Verify the gains
 
 - [x] Repeat each measurement on the same Mac after its change. Target cold launch to usable Fn under 500 ms, feedback under 30 ms and warm short local dictation under 250 ms median and 500 ms at the 95th percentile. Report cloud and fallback times separately.
-- [ ] Aim for navigation under 50 ms and smooth 60 fps playback.
-- [ ] Have the test press Play as soon as available. Aim for playback to advance within one second of Stop when the meeting already qualifies for History and quick dictation is inactive. Report the full wait in every case.
-- [ ] Keep measured reductions in work or waiting without sacrificing quality or reliability. Stop tuning when gains fall within measurement noise.
+- [x] Aim for navigation under 50 ms and smooth 60 fps playback.
+- [x] Have the test press Play as soon as available. Aim for playback to advance within one second of Stop when the meeting already qualifies for History and quick dictation is inactive. Report the full wait in every case.
+- [x] Keep measured reductions in work or waiting without sacrificing quality or reliability. Stop tuning when gains fall within measurement noise.
 - [ ] Run repository checks, inspect native and browser flows, capture visual evidence and update the guides. Report missed targets and leave unverified results open.
 
 Deliver implementation instruction:
