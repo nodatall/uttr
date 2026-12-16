@@ -3,7 +3,7 @@ use crate::access::{
     premium_feature_access_message, refresh_entitlement_state,
 };
 use crate::actions::finalize_transcription_output;
-use crate::audio_toolkit::import_audio_file;
+use crate::audio_toolkit::stage_audio_file;
 use crate::byok_secrets::{load_groq_api_key, load_openai_api_key};
 use crate::diagnostics::{report_byok_transcription_failure, report_missing_byok_api_key};
 use crate::groq_client::{
@@ -58,10 +58,25 @@ impl FileTranscriptionCancellation {
             Ok(())
         }
     }
+
+    async fn run_import_io<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&AtomicBool) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, String> {
+        self.ensure_active()?;
+        let token = Arc::clone(&self.token);
+        let result = tokio::task::spawn_blocking(move || work(&token)).await;
+        self.ensure_active()?;
+        result
+            .map_err(|err| format!("Failed to import audio file: {err}"))?
+            .map_err(|err| format!("Failed to import audio file: {err}"))
+    }
 }
 
 impl Drop for FileTranscriptionCancellation {
     fn drop(&mut self) {
+        // A blocking decode/read can outlive a dropped command future.
+        self.token.store(true, Ordering::Release);
         let mut active = ACTIVE_FILE_TRANSCRIPTION.lock().unwrap();
         if active
             .as_ref()
@@ -500,26 +515,22 @@ pub async fn transcribe_audio_file(
     let cancellation = FileTranscriptionCancellation::begin()?;
     emit_file_transcription_progress(&app, 5, "Importing audio file", None, None);
 
-    cancellation.ensure_active()?;
-
     let import_path = path.clone();
-    let imported = tokio::task::spawn_blocking(move || import_audio_file(&import_path))
-        .await
-        .map_err(|err| format!("Failed to import audio file: {}", err))?
-        .map_err(|err| format!("Failed to import audio file: {}", err))?;
-    cancellation.ensure_active()?;
+    let mut imported = cancellation
+        .run_import_io(move |token| stage_audio_file(import_path, || token.load(Ordering::Acquire)))
+        .await?;
 
     let file_name = Path::new(&path)
         .file_name()
         .and_then(|name| name.to_str())
         .map(|name| name.to_string())
-        .unwrap_or_else(|| imported.path.to_string_lossy().to_string());
+        .unwrap_or_else(|| path.clone());
 
     let settings = get_settings(&app);
     let model_id = resolve_file_transcription_model_id(&settings.selected_model);
     let route = resolve_file_transcription_route(&app, &model_id);
     let chunk_limit_bytes = safe_chunk_limit_bytes(route);
-    let chunks = plan_chunk_ranges(imported.samples.len(), chunk_limit_bytes)?;
+    let chunks = plan_chunk_ranges(imported.sample_count(), chunk_limit_bytes)?;
     if chunks.is_empty() {
         return Err("The selected audio file did not contain any usable audio.".to_string());
     }
@@ -540,7 +551,7 @@ pub async fn transcribe_audio_file(
     let total_chunks = chunks.len() as u32;
     let mut stitched_transcription = String::new();
 
-    for (index, chunk) in chunks.iter().enumerate() {
+    for (index, chunk) in chunks.into_iter().enumerate() {
         cancellation.ensure_active()?;
 
         let current_chunk = (index + 1) as u32;
@@ -555,15 +566,23 @@ pub async fn transcribe_audio_file(
             Some(total_chunks),
         );
 
+        let samples;
+        (imported, samples) = cancellation
+            .run_import_io(move |token| {
+                let samples = imported
+                    .read_samples(chunk.start..chunk.end, || token.load(Ordering::Acquire))?;
+                Ok((imported, samples))
+            })
+            .await?;
         let chunk_text = transcribe_chunk_with_groq(
             &app,
             route,
             &model_id,
-            &imported.samples[chunk.start..chunk.end],
+            &samples,
             backend_install_token.as_deref(),
             &settings.selected_language,
             settings.translate_to_english,
-            chunk_unique_audio_seconds(*chunk, current_chunk),
+            chunk_unique_audio_seconds(chunk, current_chunk),
             current_chunk,
             total_chunks,
         )
@@ -573,6 +592,7 @@ pub async fn transcribe_audio_file(
 
         stitch_transcription_text(&mut stitched_transcription, &chunk_text);
     }
+    drop(imported);
 
     emit_file_transcription_progress(&app, 90, "Stitching transcript", None, Some(total_chunks));
     emit_file_transcription_progress(
@@ -629,6 +649,27 @@ mod tests {
     static FILE_CANCEL_TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
     #[tokio::test]
+    async fn cancellation_during_import_discards_the_result_before_upload() {
+        let _lock = FILE_CANCEL_TEST_LOCK.lock().unwrap();
+        for fail in [false, true] {
+            let cancellation = FileTranscriptionCancellation::begin().unwrap();
+            let result = cancellation
+                .run_import_io(move |token| {
+                    request_file_transcription_cancel();
+                    assert!(token.load(Ordering::Acquire));
+                    anyhow::ensure!(!fail, "worker cancelled");
+                    Ok(vec![0.5])
+                })
+                .await;
+            assert_eq!(result.unwrap_err(), "Transcription cancelled");
+        }
+        let cancellation = FileTranscriptionCancellation::begin().unwrap();
+        let worker_token = Arc::clone(&cancellation.token);
+        drop(cancellation);
+        assert!(worker_token.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn cancellation_during_file_post_processing_prevents_persistence_result() {
         let _lock = FILE_CANCEL_TEST_LOCK.lock().unwrap();
         let cancellation = FileTranscriptionCancellation::begin().unwrap();
@@ -681,9 +722,26 @@ mod tests {
         )
         .unwrap();
         assert!(proxy_ranges.len() < direct_ranges.len());
-        for range in proxy_ranges {
-            let bytes = groq_client::estimate_wav_size_bytes(range.end - range.start).unwrap();
-            assert!(bytes <= safe_chunk_limit_bytes(FileTranscriptionRoute::BackendProxy));
+        for route in [
+            FileTranscriptionRoute::DirectGroq,
+            FileTranscriptionRoute::DirectOpenAi,
+            FileTranscriptionRoute::BackendProxy,
+        ] {
+            let limit = safe_chunk_limit_bytes(route);
+            let max = max_chunk_samples(limit).unwrap();
+            for count in [max, max + 1, FILE_TRANSCRIPTION_SAMPLE_RATE * 7200] {
+                let ranges = plan_chunk_ranges(count, limit).unwrap();
+                assert_eq!(ranges.first().unwrap().start, 0);
+                assert_eq!(ranges.last().unwrap().end, count);
+                for pair in ranges.windows(2) {
+                    assert_eq!(pair[0].end - pair[1].start, 32_000);
+                }
+                for range in ranges {
+                    let bytes =
+                        groq_client::estimate_wav_size_bytes(range.end - range.start).unwrap();
+                    assert!(bytes <= limit);
+                }
+            }
         }
     }
 
@@ -697,17 +755,26 @@ mod tests {
 
     #[test]
     fn overlap_only_counts_once_for_usage_seconds() {
-        let first = ChunkRange {
-            start: 0,
-            end: FILE_TRANSCRIPTION_SAMPLE_RATE * 20,
-        };
-        let second = ChunkRange {
-            start: FILE_TRANSCRIPTION_SAMPLE_RATE * 18,
-            end: FILE_TRANSCRIPTION_SAMPLE_RATE * 30,
-        };
-
-        assert_eq!(chunk_unique_audio_seconds(first, 1), 20);
-        assert_eq!(chunk_unique_audio_seconds(second, 2), 10);
+        let rate = FILE_TRANSCRIPTION_SAMPLE_RATE;
+        let limit = groq_client::estimate_wav_size_bytes(rate * 20).unwrap();
+        for (count, seconds, text) in [
+            (rate * 30, vec![20, 10], "First two words stay"),
+            (rate * 30 + 1, vec![20, 11], "First two words stay"),
+            (rate * 38 + 1, vec![20, 18, 1], "First two words stay last"),
+        ] {
+            let chunks = plan_chunk_ranges(count, limit).unwrap();
+            assert_eq!(chunks.len(), seconds.len());
+            let responses = ["First two words", "Two words stay", "stay last"];
+            let mut stitched = String::new();
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                assert_eq!(
+                    chunk_unique_audio_seconds(chunk, (i + 1) as u32),
+                    seconds[i]
+                );
+                stitch_transcription_text(&mut stitched, responses[i]);
+            }
+            assert_eq!(stitched, text);
+        }
     }
 
     #[test]
@@ -733,6 +800,12 @@ mod tests {
 
         assert_eq!(history.len(), 5);
         assert_eq!(history[0].file_name, "new.wav");
+        assert_eq!(history[0].source_path.as_deref(), Some("/tmp/new.wav"));
+        assert_eq!(history[0].transcription_text, "new transcript");
+        assert_eq!(
+            history[0].post_processed_text.as_deref(),
+            Some("new transcript")
+        );
         assert_eq!(history[1].file_name, "older-0.wav");
         assert_eq!(history[4].file_name, "older-3.wav");
     }
