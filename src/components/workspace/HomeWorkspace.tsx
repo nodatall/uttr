@@ -29,7 +29,6 @@ import { Button } from "@/components/ui/Button";
 import { HistorySettings } from "@/components/settings/history/HistorySettings";
 import type {
   HistoryPreview,
-  MeetingStatus,
   MeetingFeedStatus,
   MeetingPlayback,
 } from "@/bindings";
@@ -55,6 +54,7 @@ export interface SessionWindowState {
   summaryText?: string | null;
   rawTranscriptText?: string | null;
   historyEntryId?: number | null;
+  finishingOperationId?: number;
 }
 
 interface HomeWorkspaceProps {
@@ -858,7 +858,7 @@ interface SessionSummaryPanelProps {
   complete: boolean;
   isStarting: boolean;
   playback: MeetingPlayback | null;
-  status?: MeetingStatus | null;
+  progress: React.ReactNode;
   rawTranscript: string;
   sessionBody: string;
   summaryPreamble: string;
@@ -871,7 +871,7 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
   complete,
   isStarting,
   playback,
-  status,
+  progress,
   rawTranscript,
   sessionBody,
   summaryPreamble,
@@ -899,10 +899,8 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
                 </div>
               )}
               {recording && <MeetingFeedControls />}
-              {complete && status && (
-                <div className="mr-auto">
-                  <MeetingProgress status={status} />
-                </div>
+              {complete && progress && (
+                <div className="mr-auto">{progress}</div>
               )}
               {complete && (rawTranscript || playback) && (
                 <Button
@@ -994,7 +992,7 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
       {complete && reviewOpen && (
         <RawTranscriptDialog
           rawTranscript={rawTranscript}
-          status={status}
+          progress={progress}
           playback={playback}
           onClose={() => setReviewOpen(false)}
         />
@@ -1220,7 +1218,7 @@ const MeetingPlayer = ({
 };
 
 interface RawTranscriptDialogProps {
-  status?: MeetingStatus | null;
+  progress: React.ReactNode;
   rawTranscript: string;
   playback: MeetingPlayback | null;
   onClose: () => void;
@@ -1229,7 +1227,7 @@ interface RawTranscriptDialogProps {
 const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
   rawTranscript,
   playback,
-  status,
+  progress,
   onClose,
 }) => {
   const { t } = useTranslation();
@@ -1336,7 +1334,7 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2">
-            <MeetingProgress status={status} />
+            {progress}
             {rawTranscript && (
               <button
                 type="button"
@@ -1449,9 +1447,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   // A committed WAV is playable while Stop still owns the speech workers.
   const processing =
     isSessionProcessing(sessionState.stage) ||
-    (sessionState.stage === "complete" &&
-      historyEntryId != null &&
-      (!saved || entry?.meeting?.transcript === "pending"));
+    sessionState.finishingOperationId != null;
 
   useEffect(() => {
     if (preview && saved && !entry && !saved.failed) showHistory();
@@ -1484,7 +1480,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         ? ""
         : sessionState.summaryText
     )?.trim() ||
-    (preview && !entry
+    ((preview || saved?.failed) && !entry
       ? saved?.failed
         ? t("settings.history.loadFailed", {
             defaultValue: "Could not load history.",
@@ -1648,7 +1644,18 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
           complete={complete}
           isStarting={isStarting}
           playback={saved?.playback ?? null}
-          status={entry?.meeting}
+          progress={
+            saved?.failed && entry ? (
+              <span role="status" className="text-sm text-amber-200">
+                {t("settings.history.refreshFailed", {
+                  defaultValue:
+                    "Could not refresh meeting details. Showing the last saved version.",
+                })}
+              </span>
+            ) : (
+              entry?.meeting && <MeetingProgress status={entry.meeting} />
+            )
+          }
           rawTranscript={rawTranscript}
           sessionBody={sessionBody}
           summaryPreamble={parsedSummary.preamble}

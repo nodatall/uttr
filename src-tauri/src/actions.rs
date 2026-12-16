@@ -164,6 +164,8 @@ struct SessionWindowStatePayload {
     summary_text: Option<String>,
     raw_transcript_text: Option<String>,
     history_entry_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finishing_operation_id: Option<OperationId>,
 }
 
 struct FullSystemLiveRuntime {
@@ -1898,6 +1900,7 @@ fn session_window_state_payload(
             summary_text: None,
             raw_transcript_text: None,
             history_entry_id: None,
+            finishing_operation_id: None,
         },
         FullSystemProgressStage::Transcribing => SessionWindowStatePayload {
             stage: "transcribing".to_string(),
@@ -1908,6 +1911,7 @@ fn session_window_state_payload(
             summary_text: None,
             raw_transcript_text: None,
             history_entry_id: None,
+            finishing_operation_id: None,
         },
         FullSystemProgressStage::Processing => SessionWindowStatePayload {
             stage: "processing".to_string(),
@@ -1918,6 +1922,7 @@ fn session_window_state_payload(
             summary_text: None,
             raw_transcript_text: None,
             history_entry_id: None,
+            finishing_operation_id: None,
         },
         FullSystemProgressStage::Complete => SessionWindowStatePayload {
             stage: "complete".to_string(),
@@ -1928,6 +1933,7 @@ fn session_window_state_payload(
             summary_text,
             raw_transcript_text,
             history_entry_id,
+            finishing_operation_id: None,
         },
     }
 }
@@ -1944,6 +1950,7 @@ fn emit_active_session_window_state(app: &AppHandle) {
             summary_text: None,
             raw_transcript_text: None,
             history_entry_id: None,
+            finishing_operation_id: None,
         },
     );
 }
@@ -1960,6 +1967,7 @@ fn emit_idle_session_window_state(app: &AppHandle) {
             summary_text: None,
             raw_transcript_text: None,
             history_entry_id: None,
+            finishing_operation_id: None,
         },
     );
 }
@@ -2139,7 +2147,7 @@ struct MeetingPublication<'a> {
 }
 
 impl MeetingPublication<'_> {
-    fn publish_if_ready(&self, app: Option<&AppHandle>) {
+    fn publish_if_ready(&self, session: Option<(&AppHandle, OperationId)>) {
         let runtime = self.runtime;
         if self.job.get().is_some() {
             return;
@@ -2171,18 +2179,16 @@ impl MeetingPublication<'_> {
             let job = self
                 .history
                 .publish_meeting(self.audio, &text, status, &runtime.cancel)?;
-            if let Some(app) = app {
-                // This is the last session event. Detail refreshes carry only
-                // the durable ID, including while a newer meeting is active.
-                emit_session_window_state(
-                    app,
-                    session_window_state_payload(
-                        FullSystemProgressStage::Complete,
-                        None,
-                        None,
-                        Some(job.id),
-                    ),
+            if let Some((app, operation_id)) = session {
+                let mut state = session_window_state_payload(
+                    FullSystemProgressStage::Complete,
+                    None,
+                    None,
+                    Some(job.id),
                 );
+                state.subtitle = "The recording is available under Meetings.".into();
+                state.finishing_operation_id = Some(operation_id);
+                emit_session_window_state(app, state);
             }
             if video {
                 let export = job.clone();
@@ -2407,6 +2413,7 @@ fn emit_live_session_summary_state(
             summary_text: body,
             raw_transcript_text: None,
             history_entry_id: None,
+            finishing_operation_id: None,
         },
     );
 }
@@ -2443,6 +2450,7 @@ fn emit_live_session_transcribed_state(
             summary_text: body,
             raw_transcript_text: None,
             history_entry_id: None,
+            finishing_operation_id: None,
         },
     );
 }
@@ -3386,6 +3394,7 @@ async fn settle_live_transcription(
                 summary_text: runtime.displayed_summary(),
                 raw_transcript_text: None,
                 history_entry_id: None,
+                finishing_operation_id: None,
             },
         );
     }
@@ -3502,6 +3511,7 @@ async fn update_meeting_summary(
                 summary_text: runtime.displayed_summary(),
                 raw_transcript_text: None,
                 history_entry_id: None,
+                finishing_operation_id: None,
             },
         );
     });
@@ -4015,6 +4025,7 @@ async fn await_full_system_live_worker_stop(
 async fn finish_full_system_live_session(
     app: &AppHandle,
     binding_id: &str,
+    operation_id: OperationId,
     tail_samples: Option<FullSystemSessionTranscriptionSamples>,
     tm: Arc<TranscriptionManager>,
     history: &Arc<HistoryManager>,
@@ -4060,7 +4071,7 @@ async fn finish_full_system_live_session(
         history,
         job: OnceLock::new(),
     };
-    publication.publish_if_ready(Some(app));
+    publication.publish_if_ready(Some((app, operation_id)));
 
     // Each source settles its original in-flight request before reading its
     // own tail, one bounded phrase at a time.
@@ -4073,7 +4084,7 @@ async fn finish_full_system_live_session(
             Err(err) => {
                 warn!("Could not read queued meeting phrase ({:?})", err.kind());
                 mark_full_system_live_transcription_failure(&session.runtime, false);
-                publication.publish_if_ready(Some(app));
+                publication.publish_if_ready(Some((app, operation_id)));
                 break;
             }
         };
@@ -4088,7 +4099,7 @@ async fn finish_full_system_live_session(
             Some(timeout),
         )
         .await;
-        publication.publish_if_ready(Some(app));
+        publication.publish_if_ready(Some((app, operation_id)));
         if !keep_going || *session.runtime.cancel.borrow() {
             break;
         }
@@ -4143,7 +4154,7 @@ async fn finish_full_system_live_session(
             }
             Err(error) => {
                 warn!("Could not save final meeting transcript: {error}");
-                let _ = app.emit("transcription-error", MEETING_STORAGE_ERROR);
+                let _ = app.emit("transcription-error", "Audio saved. Uttr could not save the final transcript, so it may be incomplete.");
             }
             _ => {}
         }
@@ -5864,6 +5875,7 @@ impl ShortcutAction for FullSystemTranscribeAction {
             let result = finish_full_system_live_session(
                 &live_app,
                 &live_binding_id,
+                operation_id,
                 live_tail_samples,
                 Arc::clone(&live_tm),
                 &live_hm,
@@ -5882,6 +5894,7 @@ impl ShortcutAction for FullSystemTranscribeAction {
                         summary_text: Some(MEETING_STORAGE_ERROR.into()),
                         raw_transcript_text: None,
                         history_entry_id: None,
+                        finishing_operation_id: None,
                     },
                 );
                 change_tray_icon(&live_app, TrayIconState::Idle);

@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 const DEBOUNCE: Duration = Duration::from_millis(30);
 const PROCESSING_WATCHDOG: Duration = Duration::from_secs(20);
@@ -139,6 +139,7 @@ enum ControlEffect {
     CancelStoppingDictationProcessing(Operation),
     ClearQuickUi(OperationId),
     ReleaseDictationOperation(OperationId),
+    ReleaseMeeting(OperationId),
     IgnoreCancel,
 }
 
@@ -797,7 +798,11 @@ fn handle_meeting_stop(app: &AppHandle, stage: &mut Stage) {
 }
 
 fn apply_control_command(stage: &mut Stage, command: &Command) -> Vec<ControlEffect> {
-    match command {
+    let stopping = match stage {
+        Stage::MeetingStopping { meeting, .. } => Some(meeting.id),
+        _ => None,
+    };
+    let mut effects = match command {
         Command::StopMeeting => apply_meeting_stop_command(stage),
         Command::UserCancel => apply_user_cancel_command(stage),
         Command::CancelFinished => {
@@ -826,7 +831,13 @@ fn apply_control_command(stage: &mut Stage, command: &Command) -> Vec<ControlEff
             effects
         }
         Command::Input { .. } | Command::StartMeeting { .. } => Vec::new(),
+    };
+    // Speech and a nested dictation may finish in either order. Only the
+    // transition back to Idle permits another Start, regardless of History.
+    if let (Some(operation_id), Stage::Idle) = (stopping, stage) {
+        effects.push(ControlEffect::ReleaseMeeting(operation_id));
     }
+    effects
 }
 
 fn apply_meeting_stop_command(stage: &mut Stage) -> Vec<ControlEffect> {
@@ -1096,6 +1107,11 @@ fn execute_control_effects(app: &AppHandle, effects: Vec<ControlEffect>) {
             }
             ControlEffect::ReleaseDictationOperation(operation_id) => {
                 crate::actions::release_dictation_operation(operation_id);
+            }
+            ControlEffect::ReleaseMeeting(operation_id) => {
+                if let Err(error) = app.emit("meeting-released", operation_id) {
+                    warn!("Could not announce meeting release: {error}");
+                }
             }
             ControlEffect::IgnoreCancel => {
                 shortcut::unregister_cancel_shortcut(app);
@@ -1530,6 +1546,7 @@ impl MeetingControlTestDriver {
             vec![
                 ControlEffect::ClearQuickUi(meeting_id),
                 ControlEffect::ReleaseDictationOperation(meeting_id),
+                ControlEffect::ReleaseMeeting(meeting_id),
             ]
         );
         assert_eq!(self.stage, Stage::Idle);
@@ -1809,17 +1826,28 @@ mod tests {
             }
         );
 
-        finish_processing_stage(&mut stage, &meeting.binding_id, meeting.id);
+        let finished = |op: &Operation| Command::ProcessingFinished {
+            binding_id: op.binding_id.clone(),
+            operation_id: op.id,
+        };
+        assert!(!apply_control_command(&mut stage, &finished(&meeting))
+            .contains(&ControlEffect::ReleaseMeeting(meeting.id)));
         assert_eq!(
             stage,
             Stage::MeetingStopping {
-                meeting,
+                meeting: meeting.clone(),
                 dictation: Some(QuickDictationStage::Processing(quick.clone())),
                 meeting_finished: true,
             }
         );
-        finish_processing_stage(&mut stage, &quick.binding_id, quick.id);
-        assert_eq!(stage, Stage::Idle);
+        for last in [finished(&quick), Command::UserCancel] {
+            let mut pending = stage.clone();
+            assert!(apply_control_command(&mut pending, &last)
+                .contains(&ControlEffect::ReleaseMeeting(meeting.id)));
+            assert_eq!(pending, Stage::Idle);
+            assert!(!apply_control_command(&mut pending, &finished(&meeting))
+                .contains(&ControlEffect::ReleaseMeeting(meeting.id)));
+        }
     }
 
     #[test]
@@ -1950,6 +1978,7 @@ mod tests {
             vec![
                 ControlEffect::ClearQuickUi(meeting.id),
                 ControlEffect::ReleaseDictationOperation(meeting.id),
+                ControlEffect::ReleaseMeeting(meeting.id),
             ]
         );
         assert_eq!(stage, Stage::Idle);

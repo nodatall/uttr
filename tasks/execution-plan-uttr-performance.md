@@ -32,7 +32,7 @@ Visual mockup: [ui-mockup-uttr-performance.html](ui-mockup-uttr-performance.html
 - [x] Write private, recoverable audio as it arrives. Bound memory during a two-hour meeting with stalled transcription. Keep both audio sources in sync with video through silence and the first Stop. Exclude private quick dictation. Test interruptions and disk failure.
 - [x] Offer playback as soon as saved audio qualifies for History under existing rules. Finish speech, summaries and video in the background without interrupting playback.
 - [x] Keep one entry through restart and prevent deleted recordings from returning. Never automatically repeat paid requests after restart.
-- [ ] Allow a new meeting once capture and speech processing are free. Check that finishing the previous export leaves it undisturbed.
+- [x] Allow a new meeting once capture and speech processing are free. Check that finishing the previous export leaves it undisturbed.
 - [x] Summarize new speech in time order with a short overlap and the last valid summary. Skip unchanged requests. Retain the current method wherever tests cannot confirm early facts and late corrections survive.
 - [ ] Import files in bounded blocks. Preserve the 512 MiB and two-hour limits, overlap, billing, word order, cancellation and file history.
 

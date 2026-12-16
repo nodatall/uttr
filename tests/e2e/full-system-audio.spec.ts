@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { indexTurns } from "../../src/components/workspace/activeTurns";
 import type { MeetingPlayback, MeetingStatus } from "../../src/bindings";
 
@@ -11,6 +11,7 @@ type SessionWindowState = {
   summaryText: string | null;
   rawTranscriptText: string | null;
   historyEntryId: number | null;
+  finishingOperationId?: number;
 };
 
 type FullSystemAudioTestState = {
@@ -129,6 +130,7 @@ declare global {
   interface Window {
     __testState: FullSystemAudioTestState;
     __historyUpdated: (id: number) => void;
+    __meetingReleased: (operationId: number) => void;
     __holdHistoryDetail?: boolean;
     __releaseHistoryDetail?: () => void;
   }
@@ -252,6 +254,23 @@ const createTestState = (
       },
 });
 
+function meetingAudioUrl() {
+  const wav = Buffer.alloc(44 + 8000 * 10, 128);
+  wav.write("RIFF");
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(8000, 28);
+  wav.writeUInt16LE(1, 32);
+  wav.writeUInt16LE(8, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(wav.length - 44, 40);
+  return "data:audio/wav;base64," + wav.toString("base64");
+}
+
 async function installBrowserMocks(
   page: Page,
   state: FullSystemAudioTestState,
@@ -286,6 +305,8 @@ async function installBrowserMocks(
 
     window.__testState = testState;
     window.__historyUpdated = (id) => dispatchTauriEvent("history-updated", id);
+    window.__meetingReleased = (id) =>
+      dispatchTauriEvent("meeting-released", id);
     if (!testState.useSettingsIpc) {
       (
         window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
@@ -1510,7 +1531,19 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
   });
 
-  test("starts each new meeting timer at zero", async ({ page }, testInfo) => {
+  for (const failure of ["write", "refresh"] as const) {
+    test(`starts each new meeting timer at zero after a failed History ${failure}`, async ({
+      page,
+    }, testInfo) => {
+      await checkMeetingRelease(page, testInfo, failure);
+    });
+  }
+
+  async function checkMeetingRelease(
+    page: Page,
+    testInfo: TestInfo,
+    failure: "write" | "refresh",
+  ) {
     const state = createTestState(false, true);
     state.sessionWindowState = {
       stage: "active",
@@ -1531,6 +1564,7 @@ test.describe("full-system audio settings", () => {
       summaryText: "First session summary.",
       rawTranscriptText: "First session transcript.",
       historyEntryId: 42,
+      finishingOperationId: 9,
     };
     state.startFullSystemAudioSessionEvent = {
       stage: "active",
@@ -1562,7 +1596,7 @@ test.describe("full-system audio settings", () => {
       },
     ];
     state.meetingPlayback = {
-      42: { audio_path: "session.wav", video_path: null, turns: [] },
+      42: { audio_path: meetingAudioUrl(), video_path: null, turns: [] },
     };
     await installBrowserMocks(page, state);
 
@@ -1579,14 +1613,67 @@ test.describe("full-system audio settings", () => {
     await expect(
       workspace.getByRole("button", { name: /^Processing$/i }),
     ).toBeDisabled();
-    await page.screenshot({ path: testInfo.outputPath("speech-pending.png") });
-    await page.evaluate(() => {
-      window.__testState.historyEntries[0].meeting!.transcript = "ready";
-      window.__historyUpdated(42);
+    await page.screenshot({
+      path: testInfo.outputPath("speech-pending.png"),
     });
+    await page.getByRole("button", { name: /Settings/i }).click();
+    await page.getByRole("button", { name: /^Meetings$/i }).click();
+    await expect(
+      workspace.getByRole("button", { name: "Play recording" }),
+    ).toBeEnabled();
+    await workspace.getByRole("button", { name: "Play recording" }).click();
+    const dialog = page.getByRole("dialog");
+    const audio = dialog.locator("audio");
+    await audio.evaluate(async (media: HTMLAudioElement) => {
+      media.currentTime = 1;
+      await media.play();
+    });
+    await page.evaluate((failure) => {
+      const state = window.__testState;
+      if (failure === "refresh") {
+        state.commandFailures = {
+          get_history_entry: {
+            error: "synthetic refresh failure",
+            transport: true,
+          },
+        };
+      } else {
+        state.historyEntries[0].meeting!.transcript = "failed";
+        state.historyEntries[0].meeting!.summary = "interrupted";
+      }
+      window.__historyUpdated(42);
+      window.__meetingReleased(8);
+    }, failure);
+    await expect(
+      dialog.getByText(
+        failure === "write"
+          ? /Transcription failed. Summary interrupted. Audio saved./
+          : /Could not refresh meeting details./,
+      ),
+    ).toBeVisible();
+    await expect(
+      workspace.getByRole("button", { name: /^Processing$/i }),
+    ).toBeDisabled();
+    await page.evaluate(() => window.__meetingReleased(9));
     await expect(
       workspace.getByRole("button", { name: /^Start$/i }),
-    ).toBeVisible();
+    ).toBeEnabled();
+    await expect(audio).toHaveJSProperty("paused", false);
+    expect(
+      await audio.evaluate((el: HTMLAudioElement) => el.currentTime),
+    ).toBeGreaterThanOrEqual(1);
+    await page.screenshot({
+      path: testInfo.outputPath("playing.png"),
+      animations: "disabled",
+    });
+    await dialog.getByRole("button", { name: "Close recording" }).click();
+    await expect(
+      workspace.getByRole("button", { name: "Play recording" }),
+    ).toBeEnabled();
+    await page.screenshot({
+      path: testInfo.outputPath("released.png"),
+      animations: "disabled",
+    });
 
     await page.evaluate(() => {
       const root = document.querySelector('[data-testid="home-workspace"]');
@@ -1642,13 +1729,17 @@ test.describe("full-system audio settings", () => {
       const row = window.__testState.historyEntries[0];
       row.meeting!.video = "ready";
       row.meeting!.summary = "ready";
+      window.__meetingReleased(9);
       window.__historyUpdated(42);
     });
     await expect(
       workspace.getByRole("button", { name: /^Stop$/i }),
     ).toBeVisible();
-    await page.screenshot({ path: testInfo.outputPath("next-meeting.png") });
-  });
+    await page.screenshot({
+      path: testInfo.outputPath("next-meeting.png"),
+      animations: "disabled",
+    });
+  }
 
   test("shows saved session summary separately from the raw transcript", async ({
     page,
@@ -2102,19 +2193,6 @@ test.describe("full-system audio settings", () => {
     page,
   }, testInfo) => {
     const state = createTestState(false, true);
-    const wav = Buffer.alloc(44 + 8000 * 10, 128);
-    wav.write("RIFF");
-    wav.writeUInt32LE(wav.length - 8, 4);
-    wav.write("WAVEfmt ", 8);
-    wav.writeUInt32LE(16, 16);
-    wav.writeUInt16LE(1, 20);
-    wav.writeUInt16LE(1, 22);
-    wav.writeUInt32LE(8000, 24);
-    wav.writeUInt32LE(8000, 28);
-    wav.writeUInt16LE(1, 32);
-    wav.writeUInt16LE(8, 34);
-    wav.write("data", 36);
-    wav.writeUInt32LE(wav.length - 44, 40);
     state.historyEntries = [
       {
         id: 7,
@@ -2136,7 +2214,7 @@ test.describe("full-system audio settings", () => {
     ];
     state.meetingPlayback = {
       7: {
-        audio_path: "data:audio/wav;base64," + wav.toString("base64"),
+        audio_path: meetingAudioUrl(),
         video_path: null,
         turns: [],
       },

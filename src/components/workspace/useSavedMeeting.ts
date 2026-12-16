@@ -56,7 +56,7 @@ export function useSavedMeeting(id?: number | null, fileName?: string) {
         if (!active || token !== sequence) return;
         setResult((current) =>
           current?.id === id && current.entry
-            ? current
+            ? { ...current, failed: true }
             : { id, entry: null, playback: null, failed: true },
         );
       }

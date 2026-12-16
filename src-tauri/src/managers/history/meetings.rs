@@ -49,13 +49,28 @@ impl MeetingJob {
         transcript: MeetingPart,
         summary: MeetingPart,
     ) -> Result<bool> {
-        self.update(
+        let result = self.update(
             "UPDATE transcription_history SET transcription_text=?3, post_processed_text=?4,
                 post_process_prompt=?5, meeting_status=json_set(meeting_status, '$.transcript', json(?6), '$.summary', json(?7))
              WHERE id=?1 AND file_name=?2 AND recording_source='full_system_audio'",
             params![self.id, self.file_name, text.transcript, text.summary, text.prompt,
                 serde_json::to_string(&transcript)?, serde_json::to_string(&summary)?],
-        )
+        );
+        if result.is_err() {
+            // A status-only update can still succeed when a large text write
+            // fails. Retain the early transcript and any completed summary.
+            if let Err(error) = self.update(
+                "UPDATE transcription_history SET meeting_status=json_set(meeting_status,
+                    '$.transcript', 'failed', '$.summary',
+                    CASE json_extract(meeting_status, '$.summary') WHEN 'pending' THEN 'interrupted'
+                        ELSE json_extract(meeting_status, '$.summary') END)
+                 WHERE id=?1 AND file_name=?2 AND recording_source='full_system_audio'",
+                params![self.id, self.file_name],
+            ) {
+                log::warn!("Could not mark final transcript save failure: {error}");
+            }
+        }
+        result
     }
 
     pub fn finish_summary(&self, text: &MeetingText, status: MeetingPart) -> Result<bool> {
@@ -415,6 +430,27 @@ mod tests {
         assert!(wav.exists());
         let row = history.get_entry_by_id(job.id).await.unwrap().unwrap();
         assert_eq!(row.meeting.unwrap().video, MeetingPart::Failed);
+        // A late write failure must leave the early text and playback intact.
+        let conn = history.get_connection().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_speech BEFORE UPDATE OF transcription_text ON transcription_history
+             BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+        ).unwrap();
+        assert!(job
+            .finish_speech(
+                &text("first + tail"),
+                MeetingPart::Ready,
+                MeetingPart::Pending
+            )
+            .is_err());
+        let row = history.get_entry_by_id(job.id).await.unwrap().unwrap();
+        assert_eq!(row.transcription_text, "first");
+        let status = row.meeting.unwrap();
+        assert_eq!(status.transcript, MeetingPart::Failed);
+        assert_eq!(status.summary, MeetingPart::Interrupted);
+        assert_eq!(status.video, MeetingPart::Failed);
+        assert!(history.get_meeting_playback(job.id).await.is_some());
+        conn.execute_batch("DROP TRIGGER fail_speech;").unwrap();
         history
             .get_connection()
             .unwrap()
@@ -431,7 +467,7 @@ mod tests {
             .unwrap());
         let row = history.get_entry_by_id(job.id).await.unwrap().unwrap();
         assert_eq!(row.transcription_text, "first");
-        assert_eq!(row.meeting.unwrap().summary, MeetingPart::Pending);
+        assert_eq!(row.meeting.unwrap().summary, MeetingPart::Interrupted);
     }
 
     #[tokio::test]

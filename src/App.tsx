@@ -134,6 +134,7 @@ interface AppState {
 type AppAction =
   | { type: "section"; section: SidebarSection }
   | { type: "clock_tick"; now: number }
+  | { type: "meeting_released"; operationId: number }
   | { type: "show_history_entry"; entryId: number | null; token: number }
   | {
       type: "session_window_state";
@@ -215,6 +216,16 @@ const appReducer = (state: AppState, action: AppAction): AppState => {
         historyFocusRequest: {
           entryId: action.entryId,
           token: action.token,
+        },
+      };
+    case "meeting_released":
+      if (state.sessionWindowState.finishingOperationId !== action.operationId)
+        return state;
+      return {
+        ...state,
+        sessionWindowState: {
+          ...state.sessionWindowState,
+          finishingOperationId: undefined,
         },
       };
     case "session_window_state": {
@@ -354,6 +365,17 @@ function useAppController() {
 
     return () => {
       if (unlistenFn) unlistenFn();
+    };
+  }, []);
+
+  // Session ownership survives leaving the workspace and selecting a different
+  // recording. Releasing it must not change the current route or player.
+  useEffect(() => {
+    const unlisten = listen<number>("meeting-released", ({ payload }) => {
+      dispatch({ type: "meeting_released", operationId: payload });
+    });
+    return () => {
+      void unlisten.then((stop) => stop());
     };
   }, []);
 
