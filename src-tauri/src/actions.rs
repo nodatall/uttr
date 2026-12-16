@@ -1,5 +1,6 @@
 mod meeting_audio;
 mod meeting_speech;
+mod meeting_summary;
 
 use meeting_audio::AudioStage;
 pub(crate) use meeting_audio::MeetingWav;
@@ -46,6 +47,7 @@ use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
 use log::{debug, error, warn};
 use meeting_speech::SpeechTrack;
+use meeting_summary::{MeetingTranscript, SummaryRequest};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -173,7 +175,7 @@ struct FullSystemLiveRuntime {
     final_transcription_timed_out: AtomicBool,
     final_transcription_failed: AtomicBool,
     chunk_count: AtomicU64,
-    transcript_text: Mutex<String>,
+    transcript: Mutex<MeetingTranscript>,
     summary_text: Mutex<Option<String>>,
     summary_provider: Mutex<Option<String>>,
     summary_error: Mutex<Option<String>>,
@@ -185,7 +187,6 @@ struct FullSystemLiveRuntime {
     audio_failed: AtomicBool,
     audio_pending: tokio::sync::Notify,
     audio_state: Mutex<FullSystemLiveAudioState>,
-    last_transcript_source: Mutex<Option<FullSystemTranscriptionSource>>,
 }
 
 impl FullSystemLiveRuntime {
@@ -204,7 +205,7 @@ impl FullSystemLiveRuntime {
             final_transcription_timed_out: AtomicBool::new(false),
             final_transcription_failed: AtomicBool::new(false),
             chunk_count: AtomicU64::new(0),
-            transcript_text: Mutex::new(String::new()),
+            transcript: Mutex::default(),
             summary_text: Mutex::new(None),
             summary_provider: Mutex::new(None),
             summary_error: Mutex::new(None),
@@ -222,7 +223,6 @@ impl FullSystemLiveRuntime {
                 in_flight: Vec::new(),
                 request_count: 0,
             }),
-            last_transcript_source: Mutex::new(None),
         }
     }
 
@@ -2013,16 +2013,11 @@ fn append_live_transcription_segments(
     runtime: &FullSystemLiveRuntime,
     transcription_segments: &[LabeledTranscriptSegment],
 ) {
-    let mut transcript = runtime.transcript_text.lock().unwrap();
-    let mut last_source = runtime.last_transcript_source.lock().unwrap();
-    for segment in transcription_segments {
-        append_labeled_live_text(
-            &mut transcript,
-            &mut last_source,
-            segment.source,
-            &segment.text,
-        );
-    }
+    runtime
+        .transcript
+        .lock()
+        .unwrap()
+        .append(transcription_segments);
 }
 
 fn commit_full_system_live_transcription_segments(
@@ -2074,17 +2069,33 @@ fn close_meeting_audio(runtime: &FullSystemLiveRuntime) -> anyhow::Result<Meetin
 }
 
 impl FullSystemLiveRuntime {
-    fn meeting_text(&self) -> MeetingText {
-        // A summary completed after an earlier speech error may have replaced
-        // its notice. Keep the warning in the saved text in either order.
-        if self.final_transcription_timed_out.load(Ordering::Relaxed) {
-            mark_full_system_live_transcription_failure(self, true);
-        } else if self.final_transcription_failed.load(Ordering::Relaxed) {
-            mark_full_system_live_transcription_failure(self, false);
+    // Keep recording diagnostics out of the previous summary sent to providers.
+    fn displayed_summary(&self) -> Option<String> {
+        let mut summary = self.summary_text.lock().unwrap().clone();
+        for (failed, notice) in [
+            (
+                &self.final_transcription_failed,
+                TRANSCRIPTION_FAILURE_NOTICE,
+            ),
+            (
+                &self.final_transcription_timed_out,
+                FINAL_TRANSCRIPTION_TIMEOUT_NOTICE,
+            ),
+        ] {
+            if failed.load(Ordering::Relaxed) {
+                summary = Some(match summary {
+                    Some(text) => format!("{notice}\n\n{text}"),
+                    None => notice.into(),
+                });
+            }
         }
+        summary
+    }
+
+    fn meeting_text(&self) -> MeetingText {
         MeetingText {
-            transcript: self.transcript_text.lock().unwrap().clone(),
-            summary: self.summary_text.lock().unwrap().clone(),
+            transcript: self.transcript.lock().unwrap().text.clone(),
+            summary: self.displayed_summary(),
             prompt: Some(format!(
                 "Live session summary via {} after {} chunk(s)",
                 self.summary_provider
@@ -2103,7 +2114,7 @@ impl FullSystemLiveRuntime {
     }
 
     fn summary_status(&self) -> MeetingPart {
-        if self.transcript_text.lock().unwrap().trim().is_empty() {
+        if self.transcript.lock().unwrap().text.trim().is_empty() {
             MeetingPart::Unavailable
         } else if self.summarized_chunks.load(Ordering::Acquire)
             == self.chunk_count.load(Ordering::Relaxed)
@@ -2138,7 +2149,7 @@ impl MeetingPublication<'_> {
             .as_ref()
             .is_some_and(|feed| feed.recording().has_video);
         if !video
-            && runtime.transcript_text.lock().unwrap().trim().is_empty()
+            && runtime.transcript.lock().unwrap().text.trim().is_empty()
             && (!runtime.speech_failed() || self.audio.is_empty())
         {
             return;
@@ -2199,7 +2210,9 @@ async fn finish_meeting_summary(
         return;
     }
     if runtime.summary_status() == MeetingPart::Pending {
-        update_meeting_summary(&app, &runtime, true).await;
+        if let Some(request) = runtime.summary_request(true) {
+            update_meeting_summary(&app, &runtime, request, true).await;
+        }
     }
     let status = match runtime.summary_status() {
         MeetingPart::Pending => MeetingPart::Failed,
@@ -2488,10 +2501,10 @@ Use exactly this shape:
 Rendered sections must map only to: Current gist, Key points."#
 }
 
-fn build_live_summary_prompt(transcript_text: &str, previous_summary: Option<String>) -> String {
+fn build_live_summary_prompt(transcript_text: &str, previous_summary: Option<&str>) -> String {
     let previous = previous_summary
         .filter(|summary| !summary.trim().is_empty())
-        .unwrap_or_else(|| "No previous summary yet.".to_string());
+        .unwrap_or("No previous summary yet.");
     format!(
         "Update the live meeting summary incrementally.\n\nRules:\n- Use only facts supported by the transcript.\n- Do not invent decisions, tasks, names, deadlines, or speakers.\n- Preserve useful existing information.\n- Merge duplicates.\n- Use only Current gist and Key points.\n- Do not include action items, timelines, decisions, open questions, or raw transcript.\n- Make key points more expanded than terse bullets: use short topic bullets with one to three concrete supporting details when the transcript supports them.\n- Keep the gist concise and keep key point detail readable in a desktop meeting UI.\n\nPrevious rendered summary:\n{}\n\nTranscript so far:\n{}\n\n{}",
         previous,
@@ -2511,7 +2524,7 @@ fn extract_json_object(text: &str) -> Option<&str> {
 
     let start = without_fence.find('{')?;
     let end = without_fence.rfind('}')?;
-    (start <= end).then_some(&without_fence[start..=end])
+    without_fence.get(start..=end)
 }
 
 fn parse_meeting_summary_state(text: &str) -> Option<MeetingSummaryState> {
@@ -2567,16 +2580,10 @@ fn render_meeting_summary_markdown(state: &MeetingSummaryState) -> String {
     output.trim().to_string()
 }
 
-fn normalize_live_summary_output(raw_summary: &str, previous_summary: Option<&str>) -> String {
-    if let Some(state) = parse_meeting_summary_state(raw_summary) {
-        return render_meeting_summary_markdown(&state);
-    }
-
-    previous_summary
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty())
-        .unwrap_or_else(|| raw_summary.trim())
-        .to_string()
+fn normalize_live_summary_output(raw_summary: &str) -> Result<String, String> {
+    parse_meeting_summary_state(raw_summary)
+        .map(|state| render_meeting_summary_markdown(&state))
+        .ok_or_else(|| "The live summary response was invalid.".to_string())
 }
 
 async fn ensure_backend_summary_install_token(app: &AppHandle) -> Result<String, String> {
@@ -2602,8 +2609,7 @@ async fn summarize_live_session(
     previous_summary: Option<String>,
     chunk_count: u64,
 ) -> Result<LiveSummaryResult, String> {
-    let previous_summary_for_backend = previous_summary.clone();
-    let prompt = build_live_summary_prompt(transcript_text, previous_summary);
+    let prompt = build_live_summary_prompt(transcript_text, previous_summary.as_deref());
 
     match summary_client::summarize_with_codex_app(
         prompt.clone(),
@@ -2613,10 +2619,7 @@ async fn summarize_live_session(
     {
         Ok(summary) => {
             return Ok(LiveSummaryResult {
-                summary: normalize_live_summary_output(
-                    &summary,
-                    previous_summary_for_backend.as_deref(),
-                ),
+                summary,
                 provider_label: "Codex".to_string(),
             });
         }
@@ -2636,29 +2639,25 @@ async fn summarize_live_session(
                 &provider,
                 api_key,
                 model,
-                prompt.clone(),
+                prompt,
                 FULL_SYSTEM_SUMMARY_SYSTEM_PROMPT,
             )
             .await?;
 
             return Ok(LiveSummaryResult {
-                summary: normalize_live_summary_output(
-                    &summary,
-                    previous_summary_for_backend.as_deref(),
-                ),
+                summary,
                 provider_label: "OpenAI BYOK".to_string(),
             });
         }
     }
 
-    let install_token = ensure_backend_summary_install_token(app).await?;
-    let result = summary_client::summarize_with_backend(
-        &install_token,
+    let body = summary_client::backend_summary_body(
         transcript_text,
-        previous_summary_for_backend.as_deref(),
+        previous_summary.as_deref(),
         chunk_count,
-    )
-    .await?;
+    )?;
+    let install_token = ensure_backend_summary_install_token(app).await?;
+    let result = summary_client::summarize_with_backend(&install_token, body).await?;
 
     let mut settings = get_settings(app);
     settings.anonymous_trial_state = result.trial_state;
@@ -2667,10 +2666,7 @@ async fn summarize_live_session(
     write_settings(app, settings);
 
     Ok(LiveSummaryResult {
-        summary: normalize_live_summary_output(
-            &result.summary,
-            previous_summary_for_backend.as_deref(),
-        ),
+        summary: result.summary,
         provider_label: "Uttr backend".to_string(),
     })
 }
@@ -3357,32 +3353,15 @@ fn reap_full_system_live_transcription_task(transcription_task: FullSystemLiveTr
 }
 
 fn mark_full_system_live_transcription_failure(runtime: &FullSystemLiveRuntime, timed_out: bool) {
-    let notice = if timed_out {
+    if timed_out {
         runtime
             .final_transcription_timed_out
             .store(true, Ordering::Relaxed);
-        FINAL_TRANSCRIPTION_TIMEOUT_NOTICE
     } else {
         runtime
             .final_transcription_failed
             .store(true, Ordering::Relaxed);
-        TRANSCRIPTION_FAILURE_NOTICE
-    };
-
-    let mut summary_text = runtime.summary_text.lock().unwrap();
-    if summary_text
-        .as_deref()
-        .is_some_and(|summary| summary.contains(notice))
-    {
-        return;
     }
-    let existing_summary = summary_text.take();
-    *summary_text = Some(
-        existing_summary
-            .filter(|summary| !summary.trim().is_empty())
-            .map(|summary| format!("{}\n\n{}", notice, summary))
-            .unwrap_or_else(|| notice.to_string()),
-    );
 }
 
 async fn settle_live_transcription(
@@ -3404,7 +3383,7 @@ async fn settle_live_transcription(
                 subtitle: "Capturing system audio and microphone audio.".to_string(),
                 progress_label: format!("Transcribing chunk {}", chunk_index),
                 progress_value: 0.0,
-                summary_text: runtime.summary_text.lock().unwrap().clone(),
+                summary_text: runtime.displayed_summary(),
                 raw_transcript_text: None,
                 history_entry_id: None,
             },
@@ -3467,7 +3446,7 @@ async fn settle_live_transcription(
                 emit_live_session_summary_state(
                     app,
                     runtime.chunk_count.load(Ordering::Relaxed),
-                    runtime.summary_text.lock().unwrap().clone(),
+                    runtime.displayed_summary(),
                     runtime.summary_error.lock().unwrap().clone(),
                 );
             }
@@ -3482,7 +3461,7 @@ async fn settle_live_transcription(
             emit_live_session_transcribed_state(
                 app,
                 completed_chunk,
-                runtime.summary_text.lock().unwrap().clone(),
+                runtime.displayed_summary(),
                 runtime.summary_error.lock().unwrap().clone(),
             );
         }
@@ -3493,16 +3472,10 @@ async fn settle_live_transcription(
 async fn update_meeting_summary(
     app: &AppHandle,
     runtime: &FullSystemLiveRuntime,
+    request: SummaryRequest,
     is_final_chunk: bool,
 ) {
-    let (transcript_so_far, completed_chunk) = {
-        let text = runtime.transcript_text.lock().unwrap();
-        (text.clone(), runtime.chunk_count.load(Ordering::Relaxed))
-    };
-    if transcript_so_far.trim().is_empty() || runtime.summary_disabled.load(Ordering::Relaxed) {
-        return;
-    }
-
+    let completed_chunk = request.completed_chunks;
     fn while_live(runtime: &FullSystemLiveRuntime, is_final_chunk: bool, emit: impl FnOnce()) {
         if is_final_chunk {
             return;
@@ -3526,7 +3499,7 @@ async fn update_meeting_summary(
                 subtitle: "Capturing system audio and microphone audio.".to_string(),
                 progress_label: format!("Summarizing chunk {}", completed_chunk),
                 progress_value: 0.0,
-                summary_text: runtime.summary_text.lock().unwrap().clone(),
+                summary_text: runtime.displayed_summary(),
                 raw_transcript_text: None,
                 history_entry_id: None,
             },
@@ -3540,38 +3513,47 @@ async fn update_meeting_summary(
         _ = cancel.wait_for(|cancelled| *cancelled) => return,
         result = summarize_live_session_with_timeout(
             app,
-            &transcript_so_far,
+            &request.transcript,
             previous_summary,
             completed_chunk,
         ) => result,
     };
-    match result {
-        Ok(result) => {
-            let summary = result.summary;
-            *runtime.summary_text.lock().unwrap() = Some(summary.clone());
-            *runtime.summary_provider.lock().unwrap() = Some(result.provider_label);
+    record_summary_result(runtime, completed_chunk, result);
+    while_live(runtime, is_final_chunk, || {
+        emit_live_session_summary_state(
+            app,
+            completed_chunk,
+            runtime.displayed_summary(),
+            runtime.summary_error.lock().unwrap().clone(),
+        )
+    });
+}
+
+fn record_summary_result(
+    runtime: &FullSystemLiveRuntime,
+    completed_chunk: u64,
+    result: Result<LiveSummaryResult, String>,
+) {
+    let parsed = result.and_then(|result| {
+        Ok((
+            normalize_live_summary_output(&result.summary)?,
+            result.provider_label,
+        ))
+    });
+    match parsed {
+        Ok((summary, provider)) => {
+            *runtime.summary_text.lock().unwrap() = Some(summary);
+            *runtime.summary_provider.lock().unwrap() = Some(provider);
             *runtime.summary_error.lock().unwrap() = None;
             runtime
                 .summarized_chunks
                 .store(completed_chunk, Ordering::Release);
-            while_live(runtime, is_final_chunk, || {
-                emit_live_session_summary_state(app, completed_chunk, Some(summary), None)
-            });
         }
         Err(error) => {
-            let message = friendly_live_summary_error(&error);
             if should_pause_live_summaries(&error) {
                 runtime.summary_disabled.store(true, Ordering::Relaxed);
             }
-            *runtime.summary_error.lock().unwrap() = Some(message.clone());
-            while_live(runtime, is_final_chunk, || {
-                emit_live_session_summary_state(
-                    app,
-                    completed_chunk,
-                    runtime.summary_text.lock().unwrap().clone(),
-                    Some(message),
-                );
-            });
+            *runtime.summary_error.lock().unwrap() = Some(friendly_live_summary_error(&error));
         }
     }
 }
@@ -3858,7 +3840,6 @@ fn start_full_system_live_session(
     });
     let worker_handle = tauri::async_runtime::spawn(async move {
         let mut last_summary = Instant::now();
-        let mut summarized = 0;
         while !worker_runtime.stop_requested.load(Ordering::Relaxed) {
             if let Err(err) = drain_pending_audio(&worker_runtime) {
                 stop_for_audio_error(&worker_runtime, &worker_app, err);
@@ -3931,9 +3912,7 @@ fn start_full_system_live_session(
                 }
             }
 
-            let completed = worker_runtime.chunk_count.load(Ordering::Relaxed);
-            if completed > summarized
-                && last_summary.elapsed() >= FULL_SYSTEM_LIVE_SUMMARY_INTERVAL
+            if last_summary.elapsed() >= FULL_SYSTEM_LIVE_SUMMARY_INTERVAL
                 && !worker_runtime.stop_requested.load(Ordering::Relaxed)
                 && worker_runtime
                     .summary_task
@@ -3942,14 +3921,15 @@ fn start_full_system_live_session(
                     .as_ref()
                     .is_none_or(|handle| handle.inner().is_finished())
             {
-                last_summary = Instant::now();
-                summarized = completed;
-                let app = worker_app.clone();
-                let runtime = worker_runtime.clone();
-                *worker_runtime.summary_task.lock().unwrap() =
-                    Some(tauri::async_runtime::spawn(async move {
-                        update_meeting_summary(&app, &runtime, false).await;
-                    }));
+                if let Some(request) = worker_runtime.summary_request(false) {
+                    last_summary = Instant::now();
+                    let app = worker_app.clone();
+                    let runtime = worker_runtime.clone();
+                    *worker_runtime.summary_task.lock().unwrap() =
+                        Some(tauri::async_runtime::spawn(async move {
+                            update_meeting_summary(&app, &runtime, request, false).await;
+                        }));
+                }
             }
             let _ = timeout(
                 FULL_SYSTEM_LIVE_CHUNK_POLL_INTERVAL,
@@ -7427,7 +7407,7 @@ mod tests {
         }
 
         assert_eq!(
-            runtime.transcript_text.lock().unwrap().as_str(),
+            runtime.transcript.lock().unwrap().text.as_str(),
             "Me: local speaker\n\nThem: remote speaker"
         );
         assert_eq!(
@@ -7532,7 +7512,7 @@ mod tests {
         .await
         .expect("late transcription reaper completed");
 
-        assert!(runtime.transcript_text.lock().unwrap().is_empty());
+        assert!(runtime.transcript.lock().unwrap().text.is_empty());
         assert_eq!(runtime.chunk_count.load(Ordering::Relaxed), 0);
     }
 
@@ -7703,7 +7683,7 @@ mod tests {
     fn live_summary_prompt_requests_only_supported_sections() {
         let prompt = build_live_summary_prompt(
             "Discussed launch timing and follow-up work.",
-            Some("## Current gist\nEarlier notes.".to_string()),
+            Some("## Current gist\nEarlier notes."),
         );
 
         assert!(prompt.contains("current_gist"));
@@ -7745,11 +7725,17 @@ mod tests {
     }
 
     #[test]
-    fn invalid_live_summary_output_keeps_previous_summary() {
-        let previous = "## Current gist\nThe existing summary should remain.";
-        let normalized = normalize_live_summary_output("not json", Some(previous));
-
-        assert_eq!(normalized, previous);
+    fn invalid_live_summary_output_is_an_error() {
+        for raw in [
+            "not json",
+            "} before {",
+            "}{",
+            "{}",
+            r#"{"current_gist":"  "}"#,
+            r#"{"current_gist":"ok","key_points":[3]}"#,
+        ] {
+            assert!(normalize_live_summary_output(raw).is_err(), "{raw}");
+        }
     }
 
     #[test]

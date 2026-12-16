@@ -261,6 +261,14 @@ impl AudioStage {
         self.queue(block.source).push(block)
     }
 
+    pub(super) fn pending_start_ns(&self) -> Option<u64> {
+        self.microphone
+            .pending_since
+            .into_iter()
+            .chain(self.system.pending_since)
+            .min()
+    }
+
     pub(super) fn pop_ready(
         &mut self,
         source: Option<Source>,
@@ -328,11 +336,13 @@ impl AudioStage {
 }
 
 // Each record is a host timestamp, sample count and unmixed float samples.
-// Only the two cursors are retained, even if transcription stalls for hours.
+// Keep constant-size cursors and time bounds, even for hours of backlog.
 struct PhraseQueue {
     file: File,
     head: u64,
     end: u64,
+    pending_since: Option<u64>,
+    ordered_tail: Option<u64>,
 }
 
 impl PhraseQueue {
@@ -341,6 +351,8 @@ impl PhraseQueue {
             file,
             head: 0,
             end: 0,
+            pending_since: None,
+            ordered_tail: None,
         }
     }
 
@@ -353,6 +365,17 @@ impl PhraseQueue {
         }
         self.file.seek(SeekFrom::Start(self.end))?;
         self.file.write_all(&bytes)?;
+        if self.head == self.end
+            || self
+                .ordered_tail
+                .is_some_and(|tail| tail <= block.capture_ns)
+        {
+            self.ordered_tail = Some(block.capture_ns);
+        } else {
+            // A clock jump invalidates FIFO timestamp order until this queue drains.
+            self.ordered_tail = None;
+        }
+        self.pending_since = Some(self.pending_since.unwrap_or(u64::MAX).min(block.capture_ns));
         self.end += bytes.len() as u64;
         Ok(())
     }
@@ -380,6 +403,11 @@ impl PhraseQueue {
             self.file.set_len(0)?;
             self.head = 0;
             self.end = 0;
+            self.pending_since = None;
+            self.ordered_tail = None;
+        } else if self.ordered_tail.is_some() {
+            // This phrase is now in flight ahead of the rest of its track.
+            self.pending_since = Some(capture_ns);
         }
         Ok(Some(FullSystemLiveChunk {
             source_samples: vec![Block {

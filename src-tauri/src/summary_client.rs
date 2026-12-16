@@ -208,7 +208,7 @@ fn run_codex_app_text_task(
     system_prompt: String,
     developer_instructions: &'static str,
     service_name: &'static str,
-    empty_error: &'static str,
+    empty_error: Option<&'static str>,
     failure_label: &'static str,
 ) -> Result<String, String> {
     let started = Instant::now();
@@ -408,7 +408,9 @@ fn run_codex_app_text_task(
             if status == "completed" {
                 let output = agent_text.trim();
                 if output.is_empty() {
-                    return Err(empty_error.to_string());
+                    if let Some(error) = empty_error {
+                        return Err(error.to_string());
+                    }
                 }
                 debug!(
                     "Codex app-server {} completed in {}ms for thread {:?}",
@@ -436,7 +438,7 @@ fn run_codex_app_summary(prompt: String, system_prompt: String) -> Result<String
         system_prompt,
         "Do not use tools. Return only the requested live session summary.",
         "uttr-summary",
-        "Codex returned an empty summary.",
+        None, // Validate completed replies, including empty ones, without provider fallback.
         "Codex summary",
     )
 }
@@ -447,7 +449,7 @@ fn run_codex_app_transform(prompt: String, system_prompt: String) -> Result<Stri
         system_prompt,
         "Do not use tools. Return only the replacement text. Do not explain.",
         "uttr-edit-mode",
-        "Codex returned an empty edit.",
+        Some("Codex returned an empty edit."),
         "Codex edit transform",
     )
 }
@@ -484,11 +486,34 @@ pub async fn summarize_with_provider(
         .ok_or_else(|| "OpenAI returned an empty summary.".to_string())
 }
 
-pub async fn summarize_with_backend(
-    install_token: &str,
+// Match the proxy's JavaScript string lengths and Content-Length check.
+// Return the exact bytes to send, so escaping is accounted for only once.
+pub fn backend_summary_body(
     transcript_text: &str,
     previous_summary: Option<&str>,
     chunk_count: u64,
+) -> Result<Vec<u8>, String> {
+    if transcript_text.encode_utf16().count() > 80_000 {
+        return Err("Transcript is too long to summarize in one request.".into());
+    }
+    if previous_summary.is_some_and(|text| text.encode_utf16().count() > 12_000) {
+        return Err("Previous summary is too long.".into());
+    }
+    let body = serde_json::to_vec(&BackendSummaryRequest {
+        transcript_text,
+        previous_summary,
+        chunk_count,
+    })
+    .map_err(|error| format!("Failed to encode backend summary request: {error}"))?;
+    if body.len() > 512 * 1024 {
+        return Err("Summary request exceeds the 512 KB limit.".into());
+    }
+    Ok(body)
+}
+
+pub async fn summarize_with_backend(
+    install_token: &str,
+    body: Vec<u8>,
 ) -> Result<BackendSummaryResult, String> {
     if install_token.trim().is_empty() {
         return Err("Install token is required for backend summaries.".to_string());
@@ -497,11 +522,8 @@ pub async fn summarize_with_backend(
     let response = BACKEND_SUMMARY_CLIENT
         .post(format!("{}/api/session/summary", backend_base_url()))
         .header("install-token", install_token.trim())
-        .json(&BackendSummaryRequest {
-            transcript_text,
-            previous_summary,
-            chunk_count,
-        })
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
         .send()
         .await
         .map_err(|error| format!("Backend summary request failed: {}", error))?;
@@ -530,4 +552,46 @@ pub async fn summarize_with_backend(
 
 pub fn summarize_codex_unavailable(error: &str) {
     warn!("Codex summary route unavailable: {}", error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backend_summary_body;
+
+    #[test]
+    fn backend_summary_limits_count_utf16_and_exact_escaped_json_bytes() {
+        let transcript = "🦊".repeat(40_000);
+        let previous = "🦊".repeat(6_000);
+        for (text, summary, valid) in [
+            (transcript.clone(), previous.clone(), true),
+            (format!("{transcript}a"), previous.clone(), false),
+            (transcript, format!("{previous}a"), false),
+        ] {
+            let body = backend_summary_body(&text, Some(&summary), 12);
+            assert_eq!(body.is_ok(), valid);
+            if let Ok(bytes) = body {
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(value["transcript_text"], text);
+                assert_eq!(value["previous_summary"], summary);
+            }
+        }
+
+        // Each control character uses six JSON bytes. Fill the remaining
+        // bytes with ASCII so both fields stay under their UTF-16 limits.
+        let text = "\0".repeat(80_000);
+        let mut summary = "\0".repeat(7_000);
+        let length = backend_summary_body(&text, Some(&summary), 1)
+            .unwrap()
+            .len();
+        summary.push_str(&"a".repeat(512 * 1024 - length));
+        assert!(summary.len() < 12_000);
+        assert_eq!(
+            backend_summary_body(&text, Some(&summary), 1)
+                .unwrap()
+                .len(),
+            512 * 1024
+        );
+        summary.push('a');
+        assert!(backend_summary_body(&text, Some(&summary), 1).is_err());
+    }
 }

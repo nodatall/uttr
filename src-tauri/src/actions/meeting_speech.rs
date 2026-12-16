@@ -45,6 +45,11 @@ impl SpeechTrack {
         self.start_ns + self.pending.len() as u64 * SAMPLE_NS
     }
 
+    pub(super) fn pending_start_ns(&self) -> Option<u64> {
+        // Even the silent lead can still become part of the next phrase.
+        (!self.pending.is_empty()).then_some(self.start_ns)
+    }
+
     pub(super) fn push(&mut self, block: Block, ready: &mut VecDeque<FullSystemLiveChunk>) {
         if self.end_ns().abs_diff(block.capture_ns) > SAMPLE_NS {
             self.flush(block.source, ready);
