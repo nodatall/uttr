@@ -2616,12 +2616,14 @@ async fn summarize_live_session(
     transcript_text: &str,
     previous_summary: Option<String>,
     chunk_count: u64,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<LiveSummaryResult, String> {
     let prompt = build_live_summary_prompt(transcript_text, previous_summary.as_deref());
 
     match summary_client::summarize_with_codex_app(
         prompt.clone(),
         FULL_SYSTEM_SUMMARY_SYSTEM_PROMPT.to_string(),
+        cancel.clone(),
     )
     .await
     {
@@ -2631,7 +2633,12 @@ async fn summarize_live_session(
                 provider_label: "Codex".to_string(),
             });
         }
-        Err(error) => summary_client::summarize_codex_unavailable(&error),
+        Err(error) => {
+            if *cancel.borrow() {
+                return Err(error);
+            }
+            summary_client::summarize_codex_unavailable(&error);
+        }
     }
 
     let settings = get_settings(app);
@@ -2643,6 +2650,9 @@ async fn summarize_live_session(
                 .map(|model| model.trim())
                 .filter(|model| !model.is_empty())
                 .unwrap_or(FULL_SYSTEM_SUMMARY_MODEL_FALLBACK);
+            if *cancel.borrow() {
+                return Err("Meeting summary cancelled.".into());
+            }
             let summary = summary_client::summarize_with_provider(
                 &provider,
                 api_key,
@@ -2665,6 +2675,9 @@ async fn summarize_live_session(
         chunk_count,
     )?;
     let install_token = ensure_backend_summary_install_token(app).await?;
+    if *cancel.borrow() {
+        return Err("Meeting summary cancelled.".into());
+    }
     let result = summary_client::summarize_with_backend(&install_token, body).await?;
 
     let mut settings = get_settings(app);
@@ -2684,10 +2697,11 @@ async fn summarize_live_session_with_timeout(
     transcript_text: &str,
     previous_summary: Option<String>,
     chunk_count: u64,
+    cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<LiveSummaryResult, String> {
     match timeout(
         FULL_SYSTEM_LIVE_SUMMARY_TIMEOUT,
-        summarize_live_session(app, transcript_text, previous_summary, chunk_count),
+        summarize_live_session(app, transcript_text, previous_summary, chunk_count, cancel),
     )
     .await
     {
@@ -3520,12 +3534,13 @@ async fn update_meeting_summary(
     let mut cancel = runtime.cancel.subscribe();
     let result = tokio::select! {
         biased;
-        _ = cancel.wait_for(|cancelled| *cancelled) => return,
+        _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => return,
         result = summarize_live_session_with_timeout(
             app,
             &request.transcript,
             previous_summary,
             completed_chunk,
+            runtime.cancel.subscribe(),
         ) => result,
     };
     record_summary_result(runtime, completed_chunk, result);
@@ -4142,15 +4157,11 @@ async fn finish_full_system_live_session(
     } else {
         MeetingPart::Ready
     };
-    if job.cancelled() {
-        let task = runtime.summary_task.lock().unwrap().take();
-        if let Some(task) = task {
-            let _ = task.await;
-        }
-    } else {
+    if !job.cancelled() {
         match job.finish_speech(&text, transcript, summary) {
             Ok(true) if summary == MeetingPart::Pending => {
                 tauri::async_runtime::spawn(finish_meeting_summary(app.clone(), runtime, job));
+                return Ok(true);
             }
             Err(error) => {
                 warn!("Could not save final meeting transcript: {error}");
@@ -4158,6 +4169,13 @@ async fn finish_full_system_live_session(
             }
             _ => {}
         }
+    }
+    // Cancellation can race finish_speech or an earlier database failure.
+    // Keep the registered job alive until the live writer has actually exited.
+    let task = runtime.summary_task.lock().unwrap().take();
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
     }
     Ok(true)
 }

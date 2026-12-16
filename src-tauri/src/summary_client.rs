@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, watch};
 
 const CODEX_SUMMARY_TIMEOUT: Duration = Duration::from_secs(25);
 const BACKEND_SUMMARY_TIMEOUT: Duration = Duration::from_secs(45);
@@ -78,8 +80,20 @@ fn codex_summary_model() -> String {
 }
 
 fn write_json_line(stdin: &mut std::process::ChildStdin, value: Value) -> Result<(), String> {
+    write_request(stdin, value, None)
+}
+
+fn write_request(
+    stdin: &mut std::process::ChildStdin,
+    value: Value,
+    process: Option<&CodexProcess>,
+) -> Result<(), String> {
     let line = serde_json::to_string(&value)
         .map_err(|error| format!("Failed to encode Codex app-server request: {}", error))?;
+    // Serializing a long transcript can race with cancellation.
+    if let Some(process) = process {
+        process.check_cancelled()?;
+    }
     stdin
         .write_all(line.as_bytes())
         .and_then(|_| stdin.write_all(b"\n"))
@@ -198,12 +212,59 @@ fn spawn_codex_app_server() -> Result<Child, String> {
     ))
 }
 
-fn stop_codex_app_server(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+// The worker owns both pipes. Keep the child accessible independently so
+// cancellation can interrupt a blocked read or write without locking a pipe.
+#[derive(Default)]
+struct CodexProcess {
+    child: Mutex<Option<Child>>,
+    stopping: AtomicBool,
+    cancel: Option<watch::Receiver<bool>>,
+}
+
+impl CodexProcess {
+    fn check_cancelled(&self) -> Result<(), String> {
+        if self.stopping.load(Ordering::Acquire)
+            || self.cancel.as_ref().is_some_and(|rx| *rx.borrow())
+        {
+            return Err("Meeting summary cancelled.".into());
+        }
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for CodexProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// A dropped future (including a timeout) must not detach work holding a
+// transcript. Join a dedicated OS thread, never a task scheduled on Tokio.
+struct SummaryWorker {
+    process: Arc<CodexProcess>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SummaryWorker {
+    fn drop(&mut self) {
+        self.process.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn run_codex_app_text_task(
+    process: &CodexProcess,
+    spawn: impl FnOnce() -> Result<Child, String>,
     prompt: String,
     system_prompt: String,
     developer_instructions: &'static str,
@@ -212,16 +273,15 @@ fn run_codex_app_text_task(
     failure_label: &'static str,
 ) -> Result<String, String> {
     let started = Instant::now();
-    let mut child = spawn_codex_app_server()?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Codex app-server stdin was not available.".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Codex app-server stdout was not available.".to_string())?;
+    process.check_cancelled()?;
+    let mut child = spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    *process.child.lock().unwrap() = Some(child);
+    // If cancellation won during spawn, the process guard now owns cleanup.
+    process.check_cancelled()?;
+    let mut stdin = stdin.ok_or_else(|| "Codex app-server stdin was not available.".to_string())?;
+    let stdout = stdout.ok_or_else(|| "Codex app-server stdout was not available.".to_string())?;
     let rx = spawn_codex_summary_reader(stdout);
 
     write_json_line(
@@ -265,28 +325,30 @@ fn run_codex_app_text_task(
     loop {
         let elapsed = started.elapsed();
         if elapsed >= CODEX_SUMMARY_TIMEOUT {
-            stop_codex_app_server(&mut child);
             return Err("Codex summary timed out.".to_string());
         }
 
-        let message = match rx.recv_timeout(CODEX_SUMMARY_TIMEOUT - elapsed) {
+        // A descendant can inherit stdout, so killing the direct child
+        // doesn't guarantee EOF. Bound cancellation latency for summaries.
+        let remaining = CODEX_SUMMARY_TIMEOUT - elapsed;
+        let wait = if process.cancel.is_some() {
+            process.check_cancelled()?;
+            remaining.min(Duration::from_millis(50))
+        } else {
+            remaining
+        };
+        let message = match rx.recv_timeout(wait) {
             Ok(Ok(message)) => message,
             Ok(Err(error)) => {
-                stop_codex_app_server(&mut child);
                 return Err(error);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                stop_codex_app_server(&mut child);
-                return Err("Codex summary timed out.".to_string());
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                stop_codex_app_server(&mut child);
                 return Err("Codex app-server exited before returning a summary.".to_string());
             }
         };
 
         if let Some(error) = message.get("error") {
-            stop_codex_app_server(&mut child);
             return Err(format!("Codex app-server request failed: {}", error));
         }
 
@@ -298,7 +360,6 @@ fn run_codex_app_text_task(
                     .unwrap_or(&Value::Null)
                     .is_null();
                 if !has_account {
-                    stop_codex_app_server(&mut child);
                     return Err("Codex is installed but not authenticated.".to_string());
                 }
             }
@@ -334,12 +395,11 @@ fn run_codex_app_text_task(
                     .and_then(|thread| thread.get("id"))
                     .and_then(Value::as_str)
                 else {
-                    stop_codex_app_server(&mut child);
                     return Err("Codex app-server did not return a thread id.".to_string());
                 };
                 thread_id = Some(id.to_string());
 
-                write_json_line(
+                write_request(
                     &mut stdin,
                     codex_request(
                         5,
@@ -356,6 +416,7 @@ fn run_codex_app_text_task(
                             "effort": "low"
                         }),
                     ),
+                    Some(process),
                 )?;
             }
             Some(_) | None => {}
@@ -404,7 +465,6 @@ fn run_codex_app_text_task(
                 .and_then(|params| params.get("turn"))
                 .ok_or_else(|| "Codex app-server turn completed without a turn.".to_string())?;
             let status = turn.get("status").and_then(Value::as_str).unwrap_or("");
-            stop_codex_app_server(&mut child);
             if status == "completed" {
                 let output = agent_text.trim();
                 if output.is_empty() {
@@ -432,19 +492,10 @@ fn run_codex_app_text_task(
     }
 }
 
-fn run_codex_app_summary(prompt: String, system_prompt: String) -> Result<String, String> {
-    run_codex_app_text_task(
-        prompt,
-        system_prompt,
-        "Do not use tools. Return only the requested live session summary.",
-        "uttr-summary",
-        None, // Validate completed replies, including empty ones, without provider fallback.
-        "Codex summary",
-    )
-}
-
 fn run_codex_app_transform(prompt: String, system_prompt: String) -> Result<String, String> {
     run_codex_app_text_task(
+        &CodexProcess::default(),
+        spawn_codex_app_server,
         prompt,
         system_prompt,
         "Do not use tools. Return only the replacement text. Do not explain.",
@@ -457,10 +508,48 @@ fn run_codex_app_transform(prompt: String, system_prompt: String) -> Result<Stri
 pub async fn summarize_with_codex_app(
     prompt: String,
     system_prompt: String,
+    cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || run_codex_app_summary(prompt, system_prompt))
+    run_codex_summary(prompt, system_prompt, cancel, spawn_codex_app_server).await
+}
+
+async fn run_codex_summary(
+    prompt: String,
+    system_prompt: String,
+    cancel: watch::Receiver<bool>,
+    spawn: impl FnOnce() -> Result<Child, String> + Send + 'static,
+) -> Result<String, String> {
+    let process = Arc::new(CodexProcess {
+        cancel: Some(cancel),
+        stopping: AtomicBool::new(false),
+        child: Mutex::new(None),
+    });
+    let (send, receive) = oneshot::channel();
+    let worker = process.clone();
+    let thread = std::thread::Builder::new()
+        .name("meeting-summary".into())
+        .spawn(move || {
+            let result = run_codex_app_text_task(
+                &worker,
+                spawn,
+                prompt,
+                system_prompt,
+                "Do not use tools. Return only the requested live session summary.",
+                "uttr-summary",
+                None, // Validate completed replies, including empty ones, without provider fallback.
+                "Codex summary",
+            );
+            let _ = send.send(result);
+        })
+        .map_err(|err| format!("Could not start summary worker: {err}"))?;
+    let _guard = SummaryWorker {
+        process,
+        thread: Some(thread),
+    };
+    tokio::time::timeout(CODEX_SUMMARY_TIMEOUT, receive)
         .await
-        .map_err(|error| format!("Codex summary task failed: {}", error))?
+        .map_err(|_| "Codex summary timed out.".to_string())?
+        .map_err(|error| format!("Codex summary task failed: {error}"))?
 }
 
 pub async fn transform_with_codex_app(
@@ -593,5 +682,143 @@ mod tests {
         );
         summary.push('a');
         assert!(backend_summary_body(&text, Some(&summary), 1).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod summary_process_tests {
+    use super::*;
+    use crate::actions::MeetingWav;
+    use crate::managers::history::{HistoryManager, MeetingPart, MeetingStatus, MeetingText};
+    use std::{fs, path::Path};
+    use tokio::time::{sleep, timeout};
+
+    // A private stdio peer. It acknowledges thread/start only when released,
+    // and records whether turn/start arrived, never the prompt itself.
+    fn stub(dir: &Path) -> Result<Child, String> {
+        Command::new("/bin/sh")
+            .current_dir(dir)
+            .arg("-c")
+            .arg(r#"
+                while IFS= read -r line; do
+                    case "$line" in
+                        *model/list*) echo '{"id":3,"result":{"data":[{"id":"test-mini"}]}}' ;;
+                        *thread/start*)
+                            if test -f inherit; then sleep 2 </dev/null & fi
+                            echo "$$" > pid
+                            touch ready
+                            until test -f release; do sleep .01 </dev/null >/dev/null; done
+                            echo '{"id":4,"result":{"thread":{"id":"fixture"}}}' ;;
+                        *turn/start*)
+                            touch sent
+                            echo '{"method":"item/agentMessage/delta","params":{"delta":"reply"}}'
+                            echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}' ;;
+                    esac
+                done
+                touch closed
+            "#)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())
+    }
+
+    async fn wait_for(path: &Path) {
+        timeout(Duration::from_secs(3), async {
+            while !path.exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stub did not reach the expected phase");
+    }
+
+    #[tokio::test]
+    async fn summary_delete_waits_for_worker_and_never_submits_a_late_turn() {
+        for case in ["delete", "cancel-before-write", "drop", "success"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let history = Arc::new(HistoryManager::new_for_test(dir).unwrap());
+            let wav = MeetingWav::test_audio(dir, uuid::Uuid::new_v4(), &[0.1; 160]);
+            let signal = watch::channel(false).0;
+            let job = history
+                .publish_meeting(
+                    &wav,
+                    &MeetingText {
+                        transcript: "fixture".into(),
+                        summary: None,
+                        prompt: None,
+                    },
+                    MeetingStatus {
+                        audio: MeetingPart::Ready,
+                        transcript: MeetingPart::Ready,
+                        summary: MeetingPart::Pending,
+                        video: MeetingPart::Unavailable,
+                    },
+                    &signal,
+                )
+                .unwrap();
+            let id = job.id;
+            if case == "drop" {
+                fs::write(dir.join("inherit"), []).unwrap();
+            }
+            let stub_dir = dir.to_owned();
+            let mut request = Box::pin(run_codex_summary(
+                "fixture".into(),
+                "fixture".into(),
+                signal.subscribe(),
+                move || stub(&stub_dir),
+            ));
+            let ready = dir.join("ready");
+            tokio::select! {
+                _ = wait_for(&ready) => (),
+                result = &mut request => panic!("unexpected early completion: {result:?}"),
+            }
+            let pid: i32 = fs::read_to_string(dir.join("pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut deletion = Box::pin(history.delete_entry(id));
+            if case == "delete" || case == "cancel-before-write" {
+                assert!(futures_util::poll!(&mut deletion).is_pending());
+                assert!(*signal.borrow());
+                assert!(history.get_entry_by_id(id).await.unwrap().is_some());
+            }
+            if case == "cancel-before-write" || case == "success" {
+                fs::write(dir.join("release"), []).unwrap();
+                if case == "cancel-before-write" {
+                    // The worker must check the signal without waiting for the
+                    // async select to be polled again.
+                    wait_for(&dir.join("closed")).await;
+                    assert!(request.as_mut().await.is_err());
+                } else {
+                    assert_eq!(request.as_mut().await.unwrap(), "reply");
+                }
+            }
+            // Dropping the future here models either losing side of the
+            // cancellation select or expiration of the outer timeout.
+            let start = Instant::now();
+            drop(request);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            // SAFETY: pid belongs to our own stub. A reaped child has no
+            // remaining wait status, even if it previously exited on EOF.
+            assert_eq!(
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            assert_eq!(dir.join("sent").exists(), case == "success");
+            assert_eq!(signal.receiver_count(), 1);
+            drop(job);
+            timeout(Duration::from_secs(2), deletion)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(history.get_entry_by_id(id).await.unwrap().is_none());
+        }
     }
 }
