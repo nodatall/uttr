@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { MeetingPlayback } from "../../src/bindings";
+import { indexTurns } from "../../src/components/workspace/activeTurns";
+import type { MeetingPlayback, MeetingStatus } from "../../src/bindings";
 
 type SessionWindowState = {
   stage: string;
@@ -95,6 +96,7 @@ type FullSystemAudioTestState = {
     post_process_prompt: string | null;
     recording_source: string;
     has_video?: boolean;
+    meeting?: MeetingStatus;
   }>;
   meetingFeed?: { folder: string | null; screen: string };
   meetingPlayback?: Record<number, MeetingPlayback>;
@@ -126,6 +128,9 @@ type FullSystemAudioTestState = {
 declare global {
   interface Window {
     __testState: FullSystemAudioTestState;
+    __historyUpdated: (id: number) => void;
+    __holdHistoryDetail?: boolean;
+    __releaseHistoryDetail?: () => void;
   }
 }
 
@@ -280,6 +285,7 @@ async function installBrowserMocks(
     };
 
     window.__testState = testState;
+    window.__historyUpdated = (id) => dispatchTauriEvent("history-updated", id);
     if (!testState.useSettingsIpc) {
       (
         window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
@@ -515,15 +521,85 @@ async function installBrowserMocks(
                   has_byok_secret: hasElevenLabsKey(),
                 }
               : e2eState.installAccess;
-          case "get_history_entries":
+          case "delete_history_entry":
+            e2eState.historyEntries = e2eState.historyEntries.filter(
+              (row) => row.id !== args.id,
+            );
+            dispatchTauriEvent("history-updated", args.id);
+            return null;
+          case "get_audio_file_path":
+            return args.fileName;
+          case "get_history_entry":
+          case "get_dictation_history":
+          case "get_meeting_history": {
+            const status = (
+              row: FullSystemAudioTestState["historyEntries"][number],
+            ) =>
+              row.recording_source === "full_system_audio"
+                ? (row.meeting ?? {
+                    audio: "ready",
+                    transcript: row.transcription_text
+                      ? "ready"
+                      : "unavailable",
+                    summary: row.post_processed_text ? "ready" : "unavailable",
+                    video: row.has_video ? "ready" : "unavailable",
+                  })
+                : null;
+            if (cmd === "get_history_entry") {
+              const row = e2eState.historyEntries.find(
+                (row) => row.id === args.id,
+              );
+              const detail = row
+                ? structuredClone({ ...row, meeting: status(row) })
+                : null;
+              if (window.__holdHistoryDetail) {
+                window.__holdHistoryDetail = false;
+                await new Promise<void>((resolve) => {
+                  window.__releaseHistoryDetail = resolve;
+                });
+              }
+              return detail;
+            }
+            const cursor = args.cursor as {
+              id: number;
+              timestamp: number;
+            } | null;
+            const meetings = cmd === "get_meeting_history";
+            const rows = e2eState.historyEntries
+              .filter(
+                (row) =>
+                  (row.recording_source === "full_system_audio") === meetings &&
+                  (!cursor ||
+                    row.timestamp < cursor.timestamp ||
+                    (row.timestamp === cursor.timestamp && row.id > cursor.id)),
+              )
+              .sort((a, b) => b.timestamp - a.timestamp || a.id - b.id);
+            const entries = rows.slice(0, 20).map((row) => {
+              const text = row.post_processed_text || row.transcription_text;
+              return {
+                id: row.id,
+                file_name: row.file_name,
+                timestamp: row.timestamp,
+                saved: row.saved,
+                display_text: meetings ? text.slice(0, 400) : text,
+                meeting: status(row),
+              };
+            });
+            const next =
+              rows.length > 20
+                ? { id: rows[19].id, timestamp: rows[19].timestamp }
+                : null;
             if (e2eState.historyDelayMs) {
               await new Promise((resolve) =>
                 setTimeout(resolve, e2eState.historyDelayMs),
               );
             }
-            return e2eState.historyEntries;
+            return meetings ? { entries, next } : entries;
+          }
           case "get_meeting_playback":
-            return e2eState.meetingPlayback?.[Number(args.id)] ?? null;
+            return structuredClone(
+              e2eState.meetingPlayback?.[Number(args.id)] ?? null,
+            );
           case "check_custom_sounds":
             return e2eState.customSounds;
           case "get_available_microphones":
@@ -1959,6 +2035,233 @@ test.describe("full-system audio settings", () => {
     await expect(page.getByText(/Meeting summary/)).toHaveCount(0);
   });
 
+  test("active turns match a full scan for overlaps, gaps, boundaries and backward seeks", () => {
+    const turns = [
+      [0, 30000],
+      [5000, 7000],
+      [5000, 6000],
+      [9000, 14000],
+      [33000, 34000],
+    ].map(([start_ms, end_ms]) => ({ start_ms, end_ms }));
+    const activeAt = indexTurns(turns);
+    for (const time of [
+      0, 5000, 5500, 6000, 7000, 14000, 30000, 33000, 34000, 6500, 3000, 9000,
+      0,
+    ]) {
+      const expected = turns.flatMap((turn, index) =>
+        turn.start_ms <= time && time < turn.end_ms ? [index] : [],
+      );
+      expect(activeAt(time)).toEqual(new Set(expected));
+    }
+  });
+
+  test("keeps playing saved audio when speech and video arrive, ignoring stale updates", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    const wav = Buffer.alloc(44 + 8000 * 10, 128);
+    wav.write("RIFF");
+    wav.writeUInt32LE(wav.length - 8, 4);
+    wav.write("WAVEfmt ", 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(8000, 24);
+    wav.writeUInt32LE(8000, 28);
+    wav.writeUInt16LE(1, 32);
+    wav.writeUInt16LE(8, 34);
+    wav.write("data", 36);
+    wav.writeUInt32LE(wav.length - 44, 40);
+    state.historyEntries = [
+      {
+        id: 7,
+        file_name: "session.wav",
+        timestamp: 1717200000,
+        saved: false,
+        title: "Session",
+        transcription_text: "",
+        post_processed_text: null,
+        post_process_prompt: null,
+        recording_source: "full_system_audio",
+        meeting: {
+          audio: "ready",
+          transcript: "pending",
+          summary: "unavailable",
+          video: "pending",
+        },
+      },
+    ];
+    state.meetingPlayback = {
+      7: {
+        audio_path: "data:audio/wav;base64," + wav.toString("base64"),
+        video_path: null,
+        turns: [],
+      },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    await expect(
+      page.getByText(/Audio saved · Finishing transcript/),
+    ).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("pending-history.png") });
+    await page
+      .getByRole("button", { name: "Meeting recording" })
+      .press("Enter");
+    await page.getByRole("button", { name: "Play recording" }).click();
+    const dialog = page.getByRole("dialog");
+    const audio = dialog.locator("audio");
+    await audio.evaluate(async (media: HTMLAudioElement) => {
+      media.currentTime = 1;
+      await media.play();
+      window.__historyUpdated(8);
+      window.__holdHistoryDetail = true;
+      window.__historyUpdated(7);
+    });
+    await page.waitForFunction(() => !!window.__releaseHistoryDetail);
+    const detailCalls = await page.evaluate(() => {
+      const mock = window.__testState;
+      const row = mock.historyEntries[0];
+      row.transcription_text = "Me: Welcome.\nThem: Hello.";
+      row.meeting = {
+        audio: "ready",
+        transcript: "ready",
+        summary: "interrupted",
+        video: "ready",
+      };
+      const playback = mock.meetingPlayback![7];
+      playback.video_path = "/tests/e2e/fixtures/meeting.webm";
+      playback.turns = [
+        {
+          source: "microphone",
+          start_ms: 0,
+          end_ms: 9000,
+          approximate: false,
+          text: "Welcome.",
+        },
+        {
+          source: "system_audio",
+          start_ms: 2000,
+          end_ms: 3000,
+          approximate: false,
+          text: "Hello.",
+        },
+      ];
+      const calls = mock.invokedCommands.filter(
+        (c) => c.cmd === "get_history_entry",
+      ).length;
+      window.__historyUpdated(7);
+      return calls;
+    });
+    expect(detailCalls).toBe(2);
+    await expect(
+      dialog.getByText(/Summary interrupted. Audio saved./),
+    ).toBeVisible();
+    await page.evaluate(() => window.__releaseHistoryDetail?.());
+    await expect(audio).toHaveJSProperty("paused", false);
+    expect(
+      await audio.evaluate((el: HTMLAudioElement) => el.currentTime),
+    ).toBeGreaterThanOrEqual(1);
+    await expect(dialog.locator("video")).toHaveCount(0);
+    await expect(
+      dialog.getByRole("button", { name: "Close raw transcript" }),
+    ).toBeFocused();
+    await page.evaluate(() => {
+      window.__testState.commandFailures = {
+        get_meeting_playback: { error: "Temporary IPC error", transport: true },
+      };
+      window.__testState.historyEntries[0].meeting!.summary = "failed";
+      window.__historyUpdated(7);
+    });
+    await expect(
+      dialog.getByText(/Summary failed. Audio saved./),
+    ).toBeVisible();
+    await expect(audio).toHaveJSProperty("paused", false);
+    await audio.evaluate((el: HTMLAudioElement) => {
+      window.__testState.commandFailures = {};
+      el.pause();
+    });
+    for (const [position, active] of [
+      [2.5, 2],
+      [4, 1],
+      [9.5, 0],
+      [2, 2],
+      [1, 1],
+    ]) {
+      await audio.evaluate((el: HTMLAudioElement, t) => {
+        el.currentTime = t;
+      }, position);
+      await expect(dialog.locator('[aria-current="time"]')).toHaveCount(active);
+    }
+    await page.screenshot({
+      path: testInfo.outputPath("refreshed-playback.png"),
+    });
+    await page.keyboard.press("Escape");
+    await page
+      .getByRole("button", { name: "Raw transcript and video" })
+      .click();
+    await expect(dialog.locator("video")).toHaveJSProperty("duration", 6);
+    await page.evaluate(() => {
+      window.__testState.historyEntries = [];
+      window.__historyUpdated(7);
+    });
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText("No meetings yet.")).toBeVisible();
+  });
+
+  test("copies full text beyond the preview and rejects late details after deletion", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    const text = "Review ".repeat(80) + "Complete.";
+    state.historyEntries = [
+      "full_system_audio",
+      "full_system_audio",
+      "dictation",
+    ].map((recording_source, i) => ({
+      id: i + 1,
+      file_name: `session-${i}.wav`,
+      timestamp: 1717200000,
+      saved: i === 2,
+      title: "Session",
+      transcription_text: i === 1 ? "Other meeting" : text,
+      post_processed_text: "",
+      post_process_prompt: null,
+      recording_source,
+    }));
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    const row = page.locator('[data-history-entry-id="1"]');
+    await expect(row).toBeVisible();
+    await expect(row).not.toContainText("Complete.");
+    const copies = () =>
+      page.evaluate(() =>
+        window.__testState.invokedCommands
+          .filter((c) => c.cmd === "plugin:clipboard-manager|write_text")
+          .map((c) => c.args.text),
+      );
+    const copy = row.getByTitle("Copy transcription to clipboard");
+    await copy.press("Enter");
+    await expect.poll(copies).toEqual([text]);
+    await page.evaluate(() => {
+      window.__holdHistoryDetail = true;
+    });
+    await copy.press("Enter");
+    await page.waitForFunction(() => !!window.__releaseHistoryDetail);
+    await row.getByTitle("Delete entry").press("Enter");
+    await expect(row).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Other meeting" }),
+    ).toBeFocused();
+    await page.evaluate(() => window.__releaseHistoryDetail?.());
+    await page.getByRole("button", { name: "Transcriptions" }).click();
+    await page
+      .getByRole("button", { name: /Review .*Complete/ })
+      .press("Enter");
+    await expect.poll(copies).toEqual([text, text]);
+  });
+
   test("does not cap Meetings history at the transcription preview limit", async ({
     page,
   }) => {
@@ -1987,9 +2290,26 @@ test.describe("full-system audio settings", () => {
     await expect(
       workspace.getByRole("button", { name: "Meeting summary 21" }),
     ).toBeVisible();
+    const oldest = workspace.getByRole("button", {
+      name: "Meeting summary 1",
+      exact: true,
+    });
+    await workspace
+      .getByRole("button", { name: "Older meetings" })
+      .press("Enter");
+    await expect(oldest).toBeVisible();
+    await expect(oldest).toBeFocused();
+    await oldest.press("Enter");
+    const back = workspace.getByRole("button", { name: "Back to history" });
+    await expect(back).toBeFocused();
+    await back.press("Enter");
+    await expect(oldest).toBeFocused();
+    await workspace
+      .getByRole("button", { name: "Newer meetings" })
+      .press("Enter");
     await expect(
-      workspace.getByRole("button", { name: "Meeting summary 1", exact: true }),
-    ).toBeVisible();
+      workspace.getByRole("button", { name: "Meeting summary 21" }),
+    ).toBeFocused();
     await expect(workspace.getByText(/Showing latest/)).toHaveCount(0);
   });
 

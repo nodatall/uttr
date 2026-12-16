@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
@@ -46,7 +46,60 @@ static MIGRATIONS: &[M] = &[
             ON transcription_history (timestamp DESC)
             WHERE saved = 0 AND recording_source != 'full_system_audio';",
     ),
+    M::up(
+        "CREATE INDEX IF NOT EXISTS transcription_history_dictation_timestamp_idx
+            ON transcription_history (timestamp DESC, id ASC)
+            WHERE recording_source != 'full_system_audio';",
+    ),
 ];
+
+// Without statistics SQLite can prefer the all-sources timestamp index,
+// walking every newer meeting before reaching the first dictation.
+const DICTATION_HISTORY: &str = "SELECT id, file_name, timestamp, saved,
+            coalesce(nullif(post_processed_text, ''), transcription_text) AS display_text
+     FROM transcription_history INDEXED BY transcription_history_dictation_timestamp_idx
+     WHERE recording_source != 'full_system_audio'
+     ORDER BY timestamp DESC, id ASC LIMIT 20";
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Type, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingPart {
+    Ready,
+    Unavailable,
+    Pending,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type, PartialEq, Eq)]
+pub struct MeetingStatus {
+    pub audio: MeetingPart,
+    pub transcript: MeetingPart,
+    pub summary: MeetingPart,
+    pub video: MeetingPart,
+}
+
+#[derive(Serialize, Type)]
+pub struct HistoryPreview {
+    id: i64,
+    file_name: String,
+    timestamp: i64,
+    saved: bool,
+    display_text: String,
+    meeting: Option<MeetingStatus>,
+}
+
+#[derive(Serialize, Deserialize, Type, Clone, Copy)]
+pub struct HistoryCursor {
+    timestamp: i64,
+    id: i64,
+}
+
+#[derive(Serialize, Type)]
+pub struct MeetingPage {
+    entries: Vec<HistoryPreview>,
+    next: Option<HistoryCursor>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct HistoryEntry {
@@ -59,7 +112,7 @@ pub struct HistoryEntry {
     pub post_processed_text: Option<String>,
     pub post_process_prompt: Option<String>,
     pub recording_source: String,
-    pub has_video: bool,
+    pub meeting: Option<MeetingStatus>,
 }
 
 pub struct HistoryManager {
@@ -322,7 +375,7 @@ impl HistoryManager {
 
         // Emit history updated event
         if let Some(app_handle) = &self.app_handle {
-            if let Err(e) = app_handle.emit("history-updated", ()) {
+            if let Err(e) = app_handle.emit("history-updated", entry_id) {
                 error!("Failed to emit history-updated event: {}", e);
             }
         }
@@ -492,6 +545,55 @@ impl HistoryManager {
         Ok(())
     }
 
+    pub fn get_dictation_history(&self) -> Result<Vec<HistoryPreview>> {
+        let conn = self.get_connection()?;
+        let mut stmt = conn.prepare(DICTATION_HISTORY)?;
+        let rows = stmt.query_map([], |row| history_preview(row, None))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_meeting_history(&self, cursor: Option<HistoryCursor>) -> Result<MeetingPage> {
+        const PAGE_SIZE: usize = 20;
+        let conn = self.get_connection()?;
+        // The existing timestamp index orders ties by rowid (id). Read one
+        // extra row for navigation, without probing its media.
+        let mut stmt = conn.prepare(
+            "SELECT id, file_name, timestamp, saved,
+                    substr(coalesce(nullif(post_processed_text, ''), transcription_text), 1, 400) AS display_text,
+                    transcription_text != '' AS has_transcript,
+                    coalesce(post_processed_text, '') != '' AS has_summary
+             FROM transcription_history
+             WHERE recording_source = 'full_system_audio' AND timestamp <= ?1
+               AND (timestamp < ?1 OR id > ?2)
+             ORDER BY timestamp DESC, id ASC LIMIT ?3",
+        )?;
+        let after = cursor.unwrap_or(HistoryCursor {
+            timestamp: i64::MAX,
+            id: i64::MIN,
+        });
+        let mut rows = stmt.query(params![after.timestamp, after.id, PAGE_SIZE + 1])?;
+        let mut entries = Vec::new();
+        let mut next = None;
+        while let Some(row) = rows.next()? {
+            if entries.len() == PAGE_SIZE {
+                next = entries.last().map(|entry: &HistoryPreview| HistoryCursor {
+                    timestamp: entry.timestamp,
+                    id: entry.id,
+                });
+                break;
+            }
+            let status = meeting_status(
+                &self.recordings_dir,
+                &row.get::<_, String>("file_name")?,
+                row.get("has_transcript")?,
+                row.get("has_summary")?,
+            );
+            entries.push(history_preview(row, Some(status))?);
+        }
+        Ok(MeetingPage { entries, next })
+    }
+
+    #[cfg(test)]
     pub async fn get_history_entries(&self) -> Result<Vec<HistoryEntry>> {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
@@ -549,7 +651,7 @@ impl HistoryManager {
 
         // Emit history updated event
         if let Some(app_handle) = &self.app_handle {
-            if let Err(e) = app_handle.emit("history-updated", ()) {
+            if let Err(e) = app_handle.emit("history-updated", id) {
                 error!("Failed to emit history-updated event: {}", e);
             }
         }
@@ -576,12 +678,12 @@ impl HistoryManager {
     }
 
     pub async fn get_meeting_playback(&self, id: i64) -> Option<MeetingPlayback> {
-        let entry = self.get_entry_by_id(id).await.ok()??;
-        if entry.recording_source != "full_system_audio" {
-            return None;
-        }
+        let file_name: String = self.get_connection().ok()?.query_row(
+            "SELECT file_name FROM transcription_history WHERE id = ?1 AND recording_source = 'full_system_audio'",
+            [id], |row| row.get(0),
+        ).ok()?;
         let root = self.recordings_dir.clone();
-        tokio::task::spawn_blocking(move || meeting_playback(&root, &entry.file_name))
+        tokio::task::spawn_blocking(move || meeting_playback(&root, &file_name))
             .await
             .ok()?
     }
@@ -605,7 +707,7 @@ impl HistoryManager {
 
         // Emit history updated event
         if let Some(app_handle) = &self.app_handle {
-            if let Err(e) = app_handle.emit("history-updated", ()) {
+            if let Err(e) = app_handle.emit("history-updated", id) {
                 error!("Failed to emit history-updated event: {}", e);
             }
         }
@@ -695,25 +797,59 @@ struct MeetingTurn {
     text: String,
 }
 
+fn history_preview(
+    row: &rusqlite::Row<'_>,
+    meeting: Option<MeetingStatus>,
+) -> rusqlite::Result<HistoryPreview> {
+    Ok(HistoryPreview {
+        id: row.get("id")?,
+        file_name: row.get("file_name")?,
+        timestamp: row.get("timestamp")?,
+        saved: row.get("saved")?,
+        display_text: row.get("display_text")?,
+        meeting,
+    })
+}
+
 fn history_entry(row: &rusqlite::Row<'_>, root: &Path) -> rusqlite::Result<HistoryEntry> {
     let file_name: String = row.get("file_name")?;
     let recording_source: String = row.get("recording_source")?;
-    let has_video = recording_source == "full_system_audio"
-        && meeting_folder(root, &file_name).is_some_and(|folder| {
-            root.symlink_metadata().is_ok_and(|m| m.is_dir()) && saved_video(&folder).is_some()
-        });
+    let transcription_text: String = row.get("transcription_text")?;
+    let post_processed_text: Option<String> = row.get("post_processed_text")?;
+    let meeting = (recording_source == "full_system_audio").then(|| {
+        meeting_status(
+            root,
+            &file_name,
+            !transcription_text.is_empty(),
+            post_processed_text
+                .as_ref()
+                .is_some_and(|text| !text.is_empty()),
+        )
+    });
     Ok(HistoryEntry {
         id: row.get("id")?,
         file_name,
         timestamp: row.get("timestamp")?,
         saved: row.get("saved")?,
         title: row.get("title")?,
-        transcription_text: row.get("transcription_text")?,
-        post_processed_text: row.get("post_processed_text")?,
+        transcription_text,
+        post_processed_text,
         post_process_prompt: row.get("post_process_prompt")?,
         recording_source,
-        has_video,
+        meeting,
     })
+}
+
+pub(crate) fn is_safe_recording_file_name(file_name: &str) -> bool {
+    let path = Path::new(file_name);
+    let mut components = path.components();
+    let is_single_normal_component =
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+
+    !file_name.trim().is_empty()
+        && is_single_normal_component
+        && path.file_name().and_then(|name| name.to_str()) == Some(file_name)
+        && path.extension().and_then(|extension| extension.to_str()) == Some("wav")
 }
 
 fn saved_video(folder: &Path) -> Option<PathBuf> {
@@ -723,29 +859,62 @@ fn saved_video(folder: &Path) -> Option<PathBuf> {
     .then_some(video)
 }
 
-fn meeting_playback(root: &Path, file_name: &str) -> Option<MeetingPlayback> {
-    let folder = meeting_folder(root, file_name)?;
-    if !root.symlink_metadata().ok()?.is_dir() {
-        return None;
+// The feed may have been unavailable at capture time. A saved WAV can
+// stand alone, but only a canonical meeting folder can supply video or turns.
+fn meeting_media(root: &Path, file_name: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) || !is_safe_recording_file_name(file_name)
+    {
+        return (None, None);
+    }
+    let folder = meeting_folder(root, file_name);
+    if file_name.starts_with("meeting-") && folder.is_none() {
+        return (None, None);
     }
     let audio = root.join(file_name);
-    let video = saved_video(&folder);
-    let events = folder.join("events.jsonl");
-    let has_folder = folder.symlink_metadata().is_ok_and(|m| m.is_dir());
     let has_audio = audio.symlink_metadata().is_ok_and(|m| m.is_file());
-    if video.is_none() && !has_audio {
+    (
+        has_audio.then_some(audio),
+        folder.as_deref().and_then(saved_video),
+    )
+}
+
+fn meeting_status(
+    root: &Path,
+    file_name: &str,
+    has_transcript: bool,
+    has_summary: bool,
+) -> MeetingStatus {
+    let (audio, video) = meeting_media(root, file_name);
+    let part = |ready: bool| {
+        if ready {
+            MeetingPart::Ready
+        } else {
+            MeetingPart::Unavailable
+        }
+    };
+    MeetingStatus {
+        audio: part(audio.is_some()),
+        video: part(video.is_some()),
+        transcript: part(has_transcript),
+        summary: part(has_summary),
+    }
+}
+
+fn meeting_playback(root: &Path, file_name: &str) -> Option<MeetingPlayback> {
+    let (audio, video) = meeting_media(root, file_name);
+    if video.is_none() && audio.is_none() {
         return None;
     }
-    let turns = if has_folder && events.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        File::open(events)
-            .map(read_meeting_turns)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let turns = meeting_folder(root, file_name)
+        .filter(|folder| folder.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        .map(|folder| folder.join("events.jsonl"))
+        .filter(|events| events.symlink_metadata().is_ok_and(|m| m.is_file()))
+        .and_then(|events| File::open(events).ok())
+        .map(read_meeting_turns)
+        .unwrap_or_default();
     Some(MeetingPlayback {
         video_path: video.map(|path| path.to_string_lossy().into_owned()),
-        audio_path: has_audio.then(|| audio.to_string_lossy().into_owned()),
+        audio_path: audio.map(|path| path.to_string_lossy().into_owned()),
         turns,
     })
 }
@@ -850,6 +1019,133 @@ mod tests {
         .expect("insert history entry");
     }
 
+    #[test]
+    fn newest_dictations_use_index_after_fresh_install_and_upgrade() {
+        for upgrade in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut conn = Connection::open(root.path().join("history.db")).unwrap();
+            if upgrade {
+                Migrations::new(MIGRATIONS[..6].to_vec())
+                    .to_latest(&mut conn)
+                    .unwrap();
+                insert_entry(&conn, 1, "legacy", None);
+            }
+            let manager = HistoryManager::new_for_test(root.path()).unwrap();
+            let plan: String = conn
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN {DICTATION_HISTORY}"),
+                    [],
+                    |row| row.get(3),
+                )
+                .unwrap();
+            assert!(
+                plan.contains("transcription_history_dictation_timestamp_idx"),
+                "{plan}"
+            );
+            let text = "full text ".repeat(100);
+            for i in 1..=25 {
+                insert_entry_with_source(
+                    &conn,
+                    100,
+                    &text,
+                    Some(if i == 2 { "processed" } else { "" }),
+                    i == 1,
+                    "dictation",
+                );
+            }
+            insert_entry_with_source(&conn, 101, "meeting", None, false, "full_system_audio");
+            let entries = manager.get_dictation_history().unwrap();
+            assert_eq!(entries.len(), 20);
+            assert!(entries[0].saved);
+            assert_eq!(entries[0].display_text, text);
+            assert_eq!(entries[1].display_text, "processed");
+            for (i, entry) in entries.iter().enumerate() {
+                assert_eq!(entry.id, i as i64 + 1 + i64::from(upgrade));
+                assert!(entry.meeting.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn meeting_pages_continue_across_ties_and_deleted_cursors() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let conn = manager.get_connection().unwrap();
+        let text = "🌏".repeat(800);
+        for i in 0..41 {
+            insert_entry_with_source(
+                &conn,
+                if i == 40 { 4 } else { 5 },
+                &text,
+                None,
+                false,
+                "full_system_audio",
+            );
+        }
+        let page = manager.get_meeting_history(None).unwrap();
+        assert_eq!(page.entries.len(), 20);
+        assert_eq!(page.entries[0].display_text.chars().count(), 400);
+        assert_eq!(
+            manager
+                .get_entry_by_id(1)
+                .await
+                .unwrap()
+                .unwrap()
+                .transcription_text,
+            text
+        );
+        let cursor = page.next.unwrap();
+        assert_eq!(cursor.id, 20);
+        manager.delete_entry(cursor.id).await.unwrap();
+        let page = manager.get_meeting_history(Some(cursor)).unwrap();
+        assert_eq!(page.entries[0].id, 21);
+        assert_eq!(page.next.unwrap().id, 40);
+        let last = manager.get_meeting_history(page.next).unwrap();
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].id, 41);
+        assert!(last.next.is_none());
+    }
+
+    #[tokio::test]
+    async fn meeting_without_feed_uses_local_audio_independently_of_star_and_text() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let id = manager
+            .save_meeting(None, &[0.1; 1600], String::new(), None, None)
+            .await
+            .unwrap();
+        let status = MeetingStatus {
+            audio: MeetingPart::Ready,
+            transcript: MeetingPart::Unavailable,
+            summary: MeetingPart::Unavailable,
+            video: MeetingPart::Unavailable,
+        };
+        assert_eq!(
+            manager.get_meeting_history(None).unwrap().entries[0]
+                .meeting
+                .as_ref(),
+            Some(&status)
+        );
+        manager.toggle_saved_status(id).await.unwrap();
+        let entry = manager.get_entry_by_id(id).await.unwrap().unwrap();
+        assert!(entry.saved);
+        assert_eq!(entry.meeting, Some(status));
+        let playback = manager.get_meeting_playback(id).await.unwrap();
+        let audio = manager.get_audio_file_path(&entry.file_name);
+        assert_eq!(playback.audio_path.as_deref(), audio.to_str());
+        assert!(playback.video_path.is_none() && playback.turns.is_empty());
+        fs::remove_file(audio).unwrap();
+        assert!(manager.get_meeting_playback(id).await.is_none());
+        assert_eq!(
+            manager.get_meeting_history(None).unwrap().entries[0]
+                .meeting
+                .as_ref()
+                .unwrap()
+                .audio,
+            MeetingPart::Unavailable
+        );
+    }
+
     #[tokio::test]
     async fn database_insert_failure_removes_newly_written_audio() {
         let root = tempfile::tempdir().expect("create history root");
@@ -914,7 +1210,10 @@ mod tests {
         assert_eq!(
             entries
                 .iter()
-                .filter(|entry| entry.has_video)
+                .filter(|entry| entry
+                    .meeting
+                    .as_ref()
+                    .is_some_and(|status| status.video == MeetingPart::Ready))
                 .map(|entry| entry.id)
                 .collect::<Vec<_>>(),
             vec![id]

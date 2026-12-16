@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useReducer } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { AudioPlayer } from "../../ui/AudioPlayer";
 import { Button } from "../../ui/Button";
@@ -6,71 +6,20 @@ import { Copy, Star, Check, Trash2, FolderOpen, Video } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { readFile } from "@tauri-apps/plugin-fs";
-import { commands, type HistoryEntry } from "@/bindings";
+import {
+  commands,
+  type HistoryPreview,
+  type HistoryCursor,
+  type MeetingPage,
+} from "@/bindings";
+import { MeetingProgress } from "./MeetingProgress";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { toast } from "sonner";
 import { formatDateTime } from "@/utils/dateFormat";
 import { useOsType } from "@/hooks/useOsType";
 import { logFrontendStartup } from "@/lib/startupLog";
 
 const MAX_VISIBLE_HISTORY = 20;
-type HistoryTab = "dictations" | "sessions";
-type HistoryMode = "dictations" | "meetings" | "all";
-
-interface HistoryFocusRequest {
-  entryId: number | null;
-  token: number;
-}
-
-interface HistorySettingsState {
-  historyEntries: HistoryEntry[];
-  loading: boolean;
-  highlightedEntryId: number | null;
-  manualActiveTab: HistoryTab;
-  ignoredFocusToken: number | null;
-}
-
-type HistorySettingsAction =
-  | { type: "entries_loaded"; entries: HistoryEntry[] }
-  | { type: "loading_finished" }
-  | { type: "choose_tab"; tab: HistoryTab; ignoredFocusToken: number | null }
-  | { type: "highlight"; entryId: number }
-  | { type: "clear_highlight"; entryId: number };
-
-const historySettingsInitialState: HistorySettingsState = {
-  historyEntries: [],
-  loading: true,
-  highlightedEntryId: null,
-  manualActiveTab: "dictations",
-  ignoredFocusToken: null,
-};
-
-const historySettingsReducer = (
-  state: HistorySettingsState,
-  action: HistorySettingsAction,
-): HistorySettingsState => {
-  switch (action.type) {
-    case "entries_loaded":
-      return { ...state, historyEntries: action.entries, loading: false };
-    case "loading_finished":
-      return { ...state, loading: false };
-    case "choose_tab":
-      return {
-        ...state,
-        manualActiveTab: action.tab,
-        ignoredFocusToken: action.ignoredFocusToken,
-      };
-    case "highlight":
-      return { ...state, highlightedEntryId: action.entryId };
-    case "clear_highlight":
-      return {
-        ...state,
-        highlightedEntryId:
-          state.highlightedEntryId === action.entryId
-            ? null
-            : state.highlightedEntryId,
-      };
-  }
-};
-
 interface OpenRecordingsButtonProps {
   onClick: () => void;
   label: string;
@@ -114,23 +63,6 @@ const toggleSaved = async (id: number) => {
   }
 };
 
-const copyToClipboard = async (text: string) => {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch (error) {
-    console.error("Failed to copy to clipboard:", error);
-  }
-};
-
-const deleteAudioEntry = async (id: number) => {
-  try {
-    await commands.deleteHistoryEntry(id);
-  } catch (error) {
-    console.error("Failed to delete audio entry:", error);
-    throw error;
-  }
-};
-
 const openRecordingsFolder = async () => {
   try {
     await commands.openRecordingsFolder();
@@ -141,171 +73,161 @@ const openRecordingsFolder = async () => {
 
 interface HistorySettingsProps {
   onReady?: () => void;
-  focusRequest?: HistoryFocusRequest | null;
-  onOpenSessionEntry?: (entry: HistoryEntry) => void;
-  mode?: HistoryMode;
+  focusRequest?: { entryId: number | null; token: number } | null;
+  onOpenSessionEntry?: (entry: HistoryPreview) => void;
+  reviewing?: boolean;
+  mode: "dictations" | "meetings";
   compact?: boolean;
 }
 
-const useHistorySettingsController = ({
-  focusRequest = null,
+export const HistorySettings: React.FC<HistorySettingsProps> = ({
+  onReady,
+  focusRequest,
   onOpenSessionEntry,
-  mode = "dictations",
-  compact = false,
-}: HistorySettingsProps) => {
+  reviewing,
+  mode,
+  compact,
+}) => {
   const { t } = useTranslation();
   const osType = useOsType();
-  const [
-    {
-      historyEntries,
-      loading,
-      highlightedEntryId,
-      manualActiveTab,
-      ignoredFocusToken,
-    },
-    dispatch,
-  ] = useReducer(historySettingsReducer, historySettingsInitialState);
-  const dictationEntries = historyEntries.filter(
-    (entry) => entry.recording_source !== "full_system_audio",
+  const meetingsAreActive = mode === "meetings";
+  const [page, setPage] = useState<MeetingPage | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [cursors, setCursors] = useState<HistoryCursor[]>([]);
+  const cursor = cursors[cursors.length - 1] ?? null;
+  const [highlightedEntryId, setHighlightedEntryId] = useState<number | null>(
+    null,
   );
-  const sessionEntries = historyEntries.filter(
-    (entry) => entry.recording_source === "full_system_audio",
-  );
-  const showTabs = mode === "all";
+  const restoreFocus = useRef<number | "first" | null>(null);
+  const request = useRef(0);
+  const action = useRef(0);
+  const loading = !page && !failed;
+  const visibleEntries = page?.entries ?? [];
   const focusedEntryId = focusRequest?.entryId ?? null;
-  const focusToken = focusRequest?.token ?? null;
-  const focusedEntry =
-    focusedEntryId !== null
-      ? historyEntries.find((entry) => entry.id === focusedEntryId)
-      : undefined;
-  const focusedEntryTab =
-    mode === "all" &&
-    focusedEntry !== undefined &&
-    focusToken !== ignoredFocusToken
-      ? focusedEntry.recording_source === "full_system_audio"
-        ? "sessions"
-        : "dictations"
-      : null;
-  const activeTab =
-    mode === "meetings"
-      ? "sessions"
-      : mode === "dictations"
-        ? "dictations"
-        : (focusedEntryTab ?? manualActiveTab);
-  const activeEntries =
-    mode === "meetings"
-      ? sessionEntries
-      : mode === "dictations"
-        ? dictationEntries
-        : activeTab === "sessions"
-          ? sessionEntries
-          : dictationEntries;
-  const meetingsAreActive =
-    mode === "meetings" || (mode === "all" && activeTab === "sessions");
-  const visibleEntries = meetingsAreActive
-    ? activeEntries
-    : activeEntries.slice(0, MAX_VISIBLE_HISTORY);
-  const focusedEntryVisible =
-    focusedEntryId !== null &&
-    historyEntries.some((entry) => entry.id === focusedEntryId);
   const containerClass = compact
     ? "w-full space-y-4"
     : "mx-auto w-full max-w-3xl space-y-5";
-  const titleLabel =
-    mode === "meetings"
-      ? t("settings.history.meetingsTitle", {
-          defaultValue: "Past meetings",
-        })
-      : t("settings.history.title", {
-          defaultValue: "Transcriptions",
-        });
-  const emptyLabel =
-    mode === "meetings"
-      ? t("settings.history.emptySessions", {
-          defaultValue: "No meetings yet.",
-        })
-      : t("settings.history.emptyDictations", {
-          defaultValue: "No transcriptions yet.",
-        });
+  const titleLabel = meetingsAreActive
+    ? t("settings.history.meetingsTitle", { defaultValue: "Past meetings" })
+    : t("settings.history.title", { defaultValue: "Transcriptions" });
+  const emptyLabel = meetingsAreActive
+    ? t("settings.history.emptySessions", { defaultValue: "No meetings yet." })
+    : t("settings.history.emptyDictations", {
+        defaultValue: "No transcriptions yet.",
+      });
 
-  const loadHistoryEntries = useCallback(async () => {
+  const load = useCallback(async () => {
+    const token = ++request.current;
     try {
-      const result = await commands.getHistoryEntries();
-      if (result.status === "ok") {
-        dispatch({ type: "entries_loaded", entries: result.data });
+      const result = meetingsAreActive
+        ? await commands.getMeetingHistory(cursor)
+        : await commands.getDictationHistory();
+      if (request.current !== token) return;
+      if (result.status === "error") throw result.error;
+      const next = Array.isArray(result.data)
+        ? { entries: result.data, next: null }
+        : result.data;
+      if (!next.entries.length && cursor) {
+        setCursors((current) => current.slice(0, -1));
+        restoreFocus.current = "first";
+        return;
       }
-    } catch (error) {
-      console.error("Failed to load history entries:", error);
-    } finally {
-      dispatch({ type: "loading_finished" });
+      setFailed(false);
+      setPage(next);
+    } catch {
+      if (request.current === token) setFailed(true);
     }
-  }, []);
+  }, [meetingsAreActive, cursor]);
 
   useEffect(() => {
-    loadHistoryEntries();
-
-    // Listen for history update events
-    const setupListener = async () => {
-      const unlisten = await listen("history-updated", () => {
-        console.log("History updated, reloading entries...");
-        loadHistoryEntries();
-      });
-
-      // Return cleanup function
-      return unlisten;
+    if (reviewing) return;
+    let active = true;
+    const unlisten = listen<number | null>("history-updated", () => {
+      if (!active) return;
+      action.current++;
+      void load();
+    });
+    const initialRead = () => {
+      if (active) void load();
     };
-
-    let unlistenPromise = setupListener();
-
+    void unlisten.then(initialRead, initialRead);
     return () => {
-      unlistenPromise.then((unlisten) => {
-        if (unlisten) {
-          unlisten();
-        }
-      });
+      active = false;
+      request.current++;
+      action.current++;
+      void unlisten.then((stop) => stop()).catch(() => {});
     };
-  }, [loadHistoryEntries]);
+  }, [load, reviewing]);
 
-  const chooseTab = (tab: HistoryTab) => {
-    dispatch({ type: "choose_tab", tab, ignoredFocusToken: focusToken });
+  const goToPage = (stack: HistoryCursor[]) => {
+    request.current++;
+    action.current++;
+    restoreFocus.current = "first";
+    setPage(null);
+    setCursors(stack);
   };
 
   useEffect(() => {
-    if (focusedEntryId === null || loading) {
-      return;
-    }
-
-    const targetEntryId = focusedEntryId;
-    const entryElement = document.querySelector<HTMLElement>(
-      `[data-history-entry-id="${targetEntryId}"]`,
-    );
-
-    if (!entryElement) {
-      return;
-    }
-
-    dispatch({ type: "highlight", entryId: targetEntryId });
-    entryElement.scrollIntoView({
-      behavior: "smooth",
-      block: "center",
-    });
-
-    const timeoutId = window.setTimeout(() => {
-      dispatch({ type: "clear_highlight", entryId: targetEntryId });
-    }, 3200);
-
-    return () => {
-      window.clearTimeout(timeoutId);
-    };
-  }, [focusedEntryId, loading, visibleEntries]);
+    if (reviewing || onReady || !page || restoreFocus.current === null) return;
+    const id = restoreFocus.current;
+    restoreFocus.current = null;
+    const row =
+      page.entries.find((entry) => entry.id === id) ?? page.entries[0];
+    if (row)
+      document
+        .querySelector<HTMLButtonElement>(
+          `[data-history-entry-id="${row.id}"] button`,
+        )
+        ?.focus();
+  }, [page, onReady, reviewing]);
 
   useEffect(() => {
-    if (loading || focusedEntryId === null || !focusedEntryVisible) {
-      return;
-    }
-
+    if (focusedEntryId === null || loading) return;
+    const entry = document.querySelector<HTMLElement>(
+      `[data-history-entry-id="${focusedEntryId}"]`,
+    );
+    if (!entry) return;
+    setHighlightedEntryId(focusedEntryId);
+    entry.scrollIntoView({ behavior: "smooth", block: "center" });
     logFrontendStartup(`history settings visible id=${focusedEntryId}`);
-  }, [focusedEntryId, focusedEntryVisible, loading]);
+    const timeout = window.setTimeout(() => setHighlightedEntryId(null), 3200);
+    return () => window.clearTimeout(timeout);
+  }, [focusedEntryId, focusRequest?.token, loading]);
+
+  const copyEntry = async (entry: HistoryPreview) => {
+    const token = ++action.current;
+    let text = entry.display_text;
+    if (entry.meeting) {
+      const result = await commands.getHistoryEntry(entry.id);
+      if (token !== action.current) return false;
+      if (
+        result.status === "error" ||
+        !result.data ||
+        result.data.id !== entry.id ||
+        result.data.file_name !== entry.file_name
+      )
+        throw new Error();
+      text = result.data.post_processed_text || result.data.transcription_text;
+    }
+    if (!text) return false;
+    await writeText(text);
+    return token === action.current;
+  };
+
+  const deleteEntry = async (index: number) => {
+    action.current++;
+    const neighbor = visibleEntries[index + 1] ?? visibleEntries[index - 1];
+    restoreFocus.current = neighbor?.id ?? "first";
+    try {
+      const result = await commands.deleteHistoryEntry(
+        visibleEntries[index].id,
+      );
+      if (result.status === "error") throw result.error;
+    } catch {
+      restoreFocus.current = null;
+      toast.error(t("settings.history.deleteError"));
+    }
+  };
 
   const getAudioUrl = useCallback(
     async (fileName: string) => {
@@ -330,49 +252,6 @@ const useHistorySettingsController = ({
     [osType],
   );
 
-  return {
-    t,
-    historyEntries,
-    loading,
-    highlightedEntryId,
-    dictationEntries,
-    sessionEntries,
-    showTabs,
-    activeTab,
-    visibleEntries,
-    meetingsAreActive,
-    containerClass,
-    titleLabel,
-    emptyLabel,
-    compact,
-    chooseTab,
-    getAudioUrl,
-    onOpenSessionEntry,
-  };
-};
-
-export const HistorySettings: React.FC<HistorySettingsProps> = (props) => {
-  const {
-    t,
-    historyEntries,
-    loading,
-    highlightedEntryId,
-    dictationEntries,
-    sessionEntries,
-    showTabs,
-    activeTab,
-    visibleEntries,
-    meetingsAreActive,
-    containerClass,
-    titleLabel,
-    emptyLabel,
-    compact,
-    chooseTab,
-    getAudioUrl,
-    onOpenSessionEntry,
-  } = useHistorySettingsController(props);
-
-  const { onReady } = props;
   useEffect(() => {
     if (!onReady) return;
     if (!loading) {
@@ -384,7 +263,21 @@ export const HistorySettings: React.FC<HistorySettingsProps> = (props) => {
     return () => window.clearTimeout(timeout);
   }, [loading, onReady]);
 
-  if (loading || historyEntries.length === 0) {
+  if (reviewing) return null;
+  if (failed)
+    return (
+      <div className={containerClass}>
+        <p role="alert">
+          {t("settings.history.loadFailed", {
+            defaultValue: "Could not load history.",
+          })}
+        </p>
+        <Button variant="secondary" onClick={() => void load()}>
+          {t("settings.history.retry", { defaultValue: "Retry" })}
+        </Button>
+      </div>
+    );
+  if (loading || !visibleEntries.length) {
     return (
       <div className={containerClass}>
         <div className="space-y-2">
@@ -433,74 +326,62 @@ export const HistorySettings: React.FC<HistorySettingsProps> = (props) => {
           />
         </div>
       )}
-      {showTabs && (
-        <div className="flex rounded-full border border-white/8 bg-white/[0.025] p-1 w-fit">
-          <button
-            type="button"
-            onClick={() => chooseTab("dictations")}
-            className={`rounded-full px-3 py-1.5 text-sm font-medium transition ${
-              activeTab === "dictations"
-                ? "bg-logo-primary/14 text-logo-primary shadow-[inset_0_0_0_1px_rgba(103,215,163,0.18)]"
-                : "text-text/58 hover:bg-white/[0.04] hover:text-text"
-            }`}
-          >
-            {t("settings.history.dictations", { defaultValue: "Dictations" })}
-            <span className="ml-2 text-xs text-text/42">
-              {dictationEntries.length}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => chooseTab("sessions")}
-            className={`rounded-full px-3 py-1.5 text-sm font-medium transition ${
-              activeTab === "sessions"
-                ? "bg-logo-primary/14 text-logo-primary shadow-[inset_0_0_0_1px_rgba(103,215,163,0.18)]"
-                : "text-text/58 hover:bg-white/[0.04] hover:text-text"
-            }`}
-          >
-            {t("settings.history.sessions", { defaultValue: "Meetings" })}
-            <span className="ml-2 text-xs text-text/42">
-              {sessionEntries.length}
-            </span>
-          </button>
-        </div>
-      )}
       <div className="space-y-2">
         <div className="overflow-visible rounded-[18px] border border-white/7 bg-white/[0.02]">
-          {visibleEntries.length === 0 ? (
-            <div className="px-4 py-6 text-center text-text/50">
-              {emptyLabel}
-            </div>
-          ) : (
-            <div className="divide-y divide-white/6">
-              {visibleEntries.map((entry) => (
-                <HistoryEntryComponent
-                  key={entry.id}
-                  entry={entry}
-                  highlighted={entry.id === highlightedEntryId}
-                  onToggleSaved={() => toggleSaved(entry.id)}
-                  onCopyText={(text) => copyToClipboard(text)}
-                  onOpenSessionEntry={onOpenSessionEntry}
-                  getAudioUrl={getAudioUrl}
-                  deleteAudio={deleteAudioEntry}
-                />
-              ))}
-            </div>
-          )}
+          <div className="divide-y divide-white/6">
+            {visibleEntries.map((entry, index) => (
+              <HistoryEntryComponent
+                key={entry.id}
+                entry={entry}
+                highlighted={entry.id === highlightedEntryId}
+                onToggleSaved={() => toggleSaved(entry.id)}
+                onCopyText={() => copyEntry(entry)}
+                onOpenSessionEntry={
+                  onOpenSessionEntry &&
+                  (() => {
+                    action.current++;
+                    restoreFocus.current = entry.id;
+                    setPage(null);
+                    onOpenSessionEntry(entry);
+                  })
+                }
+                getAudioUrl={getAudioUrl}
+                deleteAudio={() => deleteEntry(index)}
+              />
+            ))}
+          </div>
         </div>
+        {(cursor || page?.next) && (
+          <div className="flex justify-between gap-3">
+            <Button
+              variant="secondary"
+              disabled={!cursor}
+              onClick={() => goToPage(cursors.slice(0, -1))}
+            >
+              {t("settings.history.newer", { defaultValue: "Newer meetings" })}
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={!page?.next}
+              onClick={() => page?.next && goToPage([...cursors, page.next])}
+            >
+              {t("settings.history.older", { defaultValue: "Older meetings" })}
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );
 };
 
 interface HistoryEntryProps {
-  entry: HistoryEntry;
+  entry: HistoryPreview;
   highlighted: boolean;
   onToggleSaved: () => void;
-  onCopyText: (text: string) => void;
-  onOpenSessionEntry?: (entry: HistoryEntry) => void;
+  onCopyText: () => Promise<boolean>;
+  onOpenSessionEntry?: () => void;
   getAudioUrl: (fileName: string) => Promise<string | null>;
-  deleteAudio: (id: number) => Promise<void>;
+  deleteAudio: () => Promise<void>;
 }
 
 const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
@@ -514,8 +395,8 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const [showCopied, setShowCopied] = useState(false);
-  const displayText = entry.post_processed_text || entry.transcription_text;
-  const isSession = entry.recording_source === "full_system_audio";
+  const displayText = entry.display_text;
+  const isSession = !!entry.meeting;
   const videoLabel = t("settings.history.videoAvailable", {
     defaultValue: "Video available",
   });
@@ -532,28 +413,27 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
     [getAudioUrl, entry.file_name],
   );
 
-  const handleCopyText = () => {
-    onCopyText(displayText);
-    setShowCopied(true);
-    setTimeout(() => setShowCopied(false), 2000);
+  const handleCopyText = async () => {
+    try {
+      if (!(await onCopyText())) return;
+      setShowCopied(true);
+      setTimeout(() => setShowCopied(false), 2000);
+    } catch {
+      toast.error(
+        t("settings.history.copyFailed", {
+          defaultValue: "Could not copy text.",
+        }),
+      );
+    }
   };
 
   const handlePrimaryClick = () => {
     if (isSession && onOpenSessionEntry) {
-      onOpenSessionEntry(entry);
+      onOpenSessionEntry();
       return;
     }
 
     handleCopyText();
-  };
-
-  const handleDeleteEntry = async () => {
-    try {
-      await deleteAudio(entry.id);
-    } catch (error) {
-      console.error("Failed to delete entry:", error);
-      alert(t("settings.history.deleteError"));
-    }
   };
 
   const formattedDate = formatDateTime(String(entry.timestamp), i18n.language);
@@ -569,13 +449,14 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
     >
       <div className="flex items-start justify-between gap-4">
         <div className="space-y-2">
-          <p className="flex items-center gap-2 text-sm font-medium text-text/86">
+          <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-text/86">
             {formattedDate}
-            {isSession && entry.has_video && (
+            {entry.meeting?.video === "ready" && (
               <span role="img" aria-label={videoLabel} title={videoLabel}>
                 <Video className="h-4 w-4 text-logo-primary" />
               </span>
             )}
+            <MeetingProgress status={entry.meeting} />
           </p>
           <button
             type="button"
@@ -604,7 +485,8 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
           <button
             type="button"
             onClick={handleCopyText}
-            className="rounded-lg p-2 text-text/42 transition-colors hover:bg-white/[0.04] hover:text-text"
+            disabled={!displayText}
+            className="disabled:opacity-40 rounded-lg p-2 text-text/42 transition-colors hover:bg-white/[0.04] hover:text-text"
             title={t("settings.history.copyToClipboard")}
           >
             {showCopied ? (
@@ -635,7 +517,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
           </button>
           <button
             type="button"
-            onClick={handleDeleteEntry}
+            onClick={deleteAudio}
             className="rounded-lg p-2 text-text/42 transition-colors cursor-pointer hover:bg-white/[0.04] hover:text-text"
             title={t("settings.history.delete")}
           >
@@ -643,10 +525,12 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
           </button>
         </div>
       </div>
-      <AudioPlayer
-        onLoadRequest={handleLoadAudio}
-        className="w-full border-t border-white/6 pt-3"
-      />
+      {(!entry.meeting || entry.meeting.audio === "ready") && (
+        <AudioPlayer
+          onLoadRequest={handleLoadAudio}
+          className="w-full border-t border-white/6 pt-3"
+        />
+      )}
     </div>
   );
 };

@@ -22,10 +22,10 @@ Visual mockup: [ui-mockup-uttr-performance.html](ui-mockup-uttr-performance.html
 
 ## 3. Open History and play recordings smoothly
 
-- [ ] Give History and the player shared states for saved audio, pending work and errors.
-- [ ] Add a local index to fetch the newest 20 dictations, including starred ones. Verify order and full copy with 2,000 newer meetings.
-- [ ] Load meeting previews in batches and details on demand. Keep all meetings reachable and check focus, playback, copy and deletion.
-- [ ] Update transcript highlights only when active phrases change. Check overlapping speakers, backward seeks and rapid navigation.
+- [x] Give History and the player shared states for saved audio, pending work and errors.
+- [x] Add a local index to fetch the newest 20 dictations, including starred ones. Verify order and full copy with 2,000 newer meetings.
+- [x] Load meeting previews in batches and details on demand. Keep all meetings reachable and check focus, playback, copy and deletion.
+- [x] Update transcript highlights only when active phrases change. Check overlapping speakers, backward seeks and rapid navigation.
 
 ## 4. Keep long recordings manageable
 

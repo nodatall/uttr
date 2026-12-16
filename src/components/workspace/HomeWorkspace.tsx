@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,10 +28,14 @@ import { commands } from "@/bindings";
 import { Button } from "@/components/ui/Button";
 import { HistorySettings } from "@/components/settings/history/HistorySettings";
 import type {
-  HistoryEntry,
+  HistoryPreview,
+  MeetingStatus,
   MeetingFeedStatus,
   MeetingPlayback,
 } from "@/bindings";
+import { MeetingProgress } from "@/components/settings/history/MeetingProgress";
+import { indexTurns } from "./activeTurns";
+import { useSavedMeeting } from "./useSavedMeeting";
 import { MeetingScreen, type ScreenChoice } from "./MeetingScreen";
 
 export type SessionWindowStage =
@@ -96,7 +101,7 @@ const MEETING_WAVE_SILENCE_GATE = 0.0025;
 const MEETING_WAVE_BASELINE_OFFSET_PX = 5;
 
 type SummarySectionKey = "current_gist" | "key_points";
-type MeetingView = "record" | "history" | HistoryEntry;
+type MeetingView = "record" | "history" | HistoryPreview;
 type PendingSessionAction = "start" | "stop" | null;
 
 interface SessionActionState {
@@ -583,6 +588,7 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
             </h1>
             {reviewingMeeting && (
               <button
+                autoFocus
                 type="button"
                 className="flex cursor-pointer items-center gap-2 text-sm text-text/70 hover:text-text"
                 onClick={onSelectHistory}
@@ -851,7 +857,8 @@ interface SessionSummaryPanelProps {
   live: boolean;
   complete: boolean;
   isStarting: boolean;
-  historyEntryId?: number | null;
+  playback: MeetingPlayback | null;
+  status?: MeetingStatus | null;
   rawTranscript: string;
   sessionBody: string;
   summaryPreamble: string;
@@ -863,31 +870,15 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
   live,
   complete,
   isStarting,
-  historyEntryId,
+  playback,
+  status,
   rawTranscript,
   sessionBody,
   summaryPreamble,
   summarySections,
 }) => {
   const { t } = useTranslation();
-  const [playback, setPlayback] = useState<MeetingPlayback | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
-
-  useEffect(() => {
-    if (!complete || historyEntryId == null) return;
-    let active = true;
-    commands
-      .getMeetingPlayback(historyEntryId)
-      .then((result) => {
-        if (active) setPlayback(result);
-      })
-      .catch(() => {
-        // The saved transcript is still available without the local files.
-      });
-    return () => {
-      active = false;
-    };
-  }, [complete, historyEntryId]);
 
   return (
     <div className="grid gap-4">
@@ -908,6 +899,11 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
                 </div>
               )}
               {recording && <MeetingFeedControls />}
+              {complete && status && (
+                <div className="mr-auto">
+                  <MeetingProgress status={status} />
+                </div>
+              )}
               {complete && (rawTranscript || playback) && (
                 <Button
                   type="button"
@@ -998,6 +994,7 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
       {complete && reviewOpen && (
         <RawTranscriptDialog
           rawTranscript={rawTranscript}
+          status={status}
           playback={playback}
           onClose={() => setReviewOpen(false)}
         />
@@ -1005,6 +1002,64 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
     </div>
   );
 };
+
+const TURN_GROUP_SIZE = 64;
+const TurnGroup = React.memo(function TurnGroup({
+  turns,
+  start,
+  duration,
+  seek,
+}: {
+  turns: MeetingPlayback["turns"];
+  start: number;
+  duration: number;
+  seek: (start: number) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div
+      style={{
+        contentVisibility: "auto",
+        containIntrinsicBlockSize: `auto ${Math.min(TURN_GROUP_SIZE, turns.length - start) * 56}px`,
+      }}
+    >
+      {turns.slice(start, start + TURN_GROUP_SIZE).map((turn, index) => {
+        return (
+          <button
+            key={index}
+            type="button"
+            data-start-ms={turn.start_ms}
+            disabled={turn.start_ms >= duration}
+            onClick={() => seek(turn.start_ms)}
+            className="grid w-full cursor-pointer grid-cols-[6rem_minmax(0,1fr)] gap-3 rounded-xl px-3 py-2 text-left text-sm hover:bg-white/[0.045] focus-visible:outline-logo-primary disabled:cursor-default disabled:opacity-60 aria-[current=time]:bg-logo-primary/10"
+          >
+            <span className="flex flex-col text-xs leading-5 text-text/60">
+              <span
+                className={
+                  turn.source === "microphone"
+                    ? "font-semibold text-logo-primary"
+                    : "font-semibold text-text/85"
+                }
+              >
+                {turn.source === "microphone" ? "Me" : "Them"}
+              </span>
+              <span className="tabular-nums">
+                {formatElapsedTime(turn.start_ms)}
+              </span>
+              {turn.approximate &&
+                t("workspace.home.approximate", {
+                  defaultValue: "Approximate",
+                })}
+            </span>
+            <span className="whitespace-pre-wrap break-words leading-6 text-text/85">
+              {turn.text}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+});
 
 const MeetingPlayer = ({
   playback,
@@ -1016,28 +1071,84 @@ const MeetingPlayer = ({
   const media = useRef<HTMLMediaElement | null>(null);
   const [videoFailed, setVideoFailed] = useState(false);
   const [audioFailed, setAudioFailed] = useState(false);
-  const [position, setPosition] = useState(0);
   const [duration, setDuration] = useState(0);
-  if (!playback) return children;
-
-  const video = !videoFailed && playback.video_path;
-  const path = video || (!audioFailed && playback.audio_path);
-  const Player = video ? "video" : "audio";
-  const seek = (startMs: number) => {
+  const [expanded, setExpanded] = useState(false);
+  // Keep the source selected when this dialog opened. Updated speech and a
+  // finished video can arrive during playback without resetting the media.
+  const [source] = useState(() => ({
+    video: playback?.video_path,
+    audio: playback?.audio_path,
+  }));
+  const video = !videoFailed && source.video;
+  const path = video || (!audioFailed && source.audio);
+  const rows = useRef<HTMLDivElement>(null);
+  // Mount the player and first phrases immediately. Add the rest in small
+  // groups so a long transcript doesn't block playback, scrolling or Escape.
+  const count = playback?.turns.length ?? 0;
+  const groups = Math.ceil(count / TURN_GROUP_SIZE);
+  const [showRemaining, setShowRemaining] = useState(false);
+  useEffect(() => {
+    if (groups > 1 && !showRemaining) {
+      React.startTransition(() => setShowRemaining(true));
+    }
+  }, [groups, showRemaining]);
+  const activeAt = useMemo(
+    () => indexTurns(playback?.turns ?? []),
+    [playback?.turns],
+  );
+  const highlighted = useRef(new Set<Element>());
+  useLayoutEffect(() => {
     const player = media.current;
-    if (!player) return;
-    player.currentTime = startMs / 1000;
-    void player.play().catch((error) => {
-      if (error.name !== "AbortError") {
-        toast.error(
-          t("workspace.home.playFailed", {
-            defaultValue: "Could not play the recording.",
-          }),
-        );
+    const list = rows.current;
+    if (!player || !list) return;
+    // Media time is independent of React rendering. Change only the rows
+    // crossing a boundary, including both speakers when turns overlap.
+    const rowAt = (i: number) =>
+      list.children[Math.floor(i / TURN_GROUP_SIZE)]?.children[
+        i % TURN_GROUP_SIZE
+      ];
+    const update = () => {
+      const next = new Set<Element>();
+      for (const i of activeAt(player.currentTime * 1000)) {
+        const row = rowAt(i);
+        if (!row?.hasAttribute("data-start-ms")) continue;
+        next.add(row);
+        if (!highlighted.current.has(row))
+          row.setAttribute("aria-current", "time");
       }
-    });
-  };
+      for (const row of highlighted.current)
+        if (!next.has(row)) row.removeAttribute("aria-current");
+      highlighted.current = next;
+    };
+    update();
+    player.addEventListener("timeupdate", update);
+    player.addEventListener("seeking", update);
+    return () => {
+      player.removeEventListener("timeupdate", update);
+      player.removeEventListener("seeking", update);
+    };
+  }, [activeAt, path, showRemaining]);
 
+  const seek = useCallback(
+    (startMs: number) => {
+      const player = media.current;
+      if (!player) return;
+      player.currentTime = startMs / 1000;
+      void player.play().catch((error) => {
+        if (error.name !== "AbortError") {
+          toast.error(
+            t("workspace.home.playFailed", {
+              defaultValue: "Could not play the recording.",
+            }),
+          );
+        }
+      });
+    },
+    [t],
+  );
+
+  if (!playback) return children;
+  const Player = video ? "video" : "audio";
   return (
     <>
       {path && (
@@ -1057,9 +1168,6 @@ const MeetingPlayer = ({
           onLoadedMetadata={(event) =>
             setDuration(event.currentTarget.duration * 1000)
           }
-          onTimeUpdate={(event) =>
-            setPosition(event.currentTarget.currentTime * 1000)
-          }
           onError={() => {
             setDuration(0);
             if (video) setVideoFailed(true);
@@ -1075,51 +1183,32 @@ const MeetingPlayer = ({
         </p>
       )}
       {path && playback.turns.length > 0 ? (
-        <div className="overflow-auto p-3">
-          {playback.turns.map((turn, index) => {
-            const active = position >= turn.start_ms && position < turn.end_ms;
-            return (
-              <button
-                key={index}
-                type="button"
-                data-start-ms={turn.start_ms}
-                disabled={turn.start_ms >= duration}
-                onClick={() => seek(turn.start_ms)}
-                aria-current={active ? "time" : undefined}
-                className="grid w-full cursor-pointer grid-cols-[6rem_minmax(0,1fr)] gap-3 rounded-xl px-3 py-2 text-left text-sm hover:bg-white/[0.045] focus-visible:outline-logo-primary disabled:cursor-default disabled:opacity-60 aria-[current=time]:bg-logo-primary/10"
-              >
-                <span className="flex flex-col text-xs leading-5 text-text/60">
-                  <span
-                    className={
-                      turn.source === "microphone"
-                        ? "font-semibold text-logo-primary"
-                        : "font-semibold text-text/85"
-                    }
-                  >
-                    {turn.source === "microphone" ? "Me" : "Them"}
-                  </span>
-                  <span className="tabular-nums">
-                    {formatElapsedTime(turn.start_ms)}
-                  </span>
-                  {turn.approximate &&
-                    t("workspace.home.approximate", {
-                      defaultValue: "Approximate",
-                    })}
-                </span>
-                <span className="whitespace-pre-wrap break-words leading-6 text-text/85">
-                  {turn.text}
-                </span>
-              </button>
-            );
-          })}
+        <div className="overflow-auto p-3" ref={rows}>
+          {Array.from(
+            {
+              length: showRemaining ? groups : 1,
+            },
+            (_, i) => (
+              <TurnGroup
+                key={i}
+                start={i * TURN_GROUP_SIZE}
+                turns={playback.turns}
+                duration={duration}
+                seek={seek}
+              />
+            ),
+          )}
           {children && (
-            <details className="mt-2 border-t border-white/8">
+            <details
+              onToggle={(event) => setExpanded(event.currentTarget.open)}
+              className="mt-2 border-t border-white/8"
+            >
               <summary className="cursor-pointer px-3 py-2 text-sm text-text/70">
                 {t("workspace.home.fullTranscript", {
                   defaultValue: "Full transcript",
                 })}
               </summary>
-              {children}
+              {expanded && children}
             </details>
           )}
         </div>
@@ -1131,6 +1220,7 @@ const MeetingPlayer = ({
 };
 
 interface RawTranscriptDialogProps {
+  status?: MeetingStatus | null;
   rawTranscript: string;
   playback: MeetingPlayback | null;
   onClose: () => void;
@@ -1139,6 +1229,7 @@ interface RawTranscriptDialogProps {
 const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
   rawTranscript,
   playback,
+  status,
   onClose,
 }) => {
   const { t } = useTranslation();
@@ -1245,6 +1336,7 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2">
+            <MeetingProgress status={status} />
             {rawTranscript && (
               <button
                 type="button"
@@ -1267,6 +1359,7 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
             )}
             <button
               type="button"
+              autoFocus
               onClick={onClose}
               className="grid h-9 w-9 cursor-pointer place-items-center rounded-full border border-white/10 bg-white/[0.04] text-text/70 transition hover:bg-white/[0.08] hover:text-text"
               aria-label={
@@ -1283,10 +1376,11 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
             </button>
           </div>
         </div>
-        <MeetingPlayer playback={playback}>
+        <MeetingPlayer key={playback ? "media" : "text"} playback={playback}>
           {rawTranscript && (
             <div className="overflow-auto p-5">
-              {labeledTranscriptTurns.length > 0 ? (
+              {labeledTranscriptTurns.length > 0 &&
+              (playback || labeledTranscriptTurns.length <= TURN_GROUP_SIZE) ? (
                 <div className="grid gap-4">
                   {labeledTranscriptTurns.map((turn, index) => (
                     <article
@@ -1345,8 +1439,18 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const processing = isSessionProcessing(sessionState.stage);
   const meetingView = live ? "record" : selectedMeetingView;
   const showingHistory = meetingView !== "record";
-  const entry = typeof meetingView === "object" ? meetingView : null;
-  const complete = !!entry || sessionState.stage === "complete";
+  const preview = typeof meetingView === "object" ? meetingView : null;
+  const complete = !!preview || sessionState.stage === "complete";
+  const historyEntryId = preview?.id ?? sessionState.historyEntryId;
+  const saved = useSavedMeeting(
+    complete && meetingView !== "history" ? historyEntryId : null,
+    preview?.file_name,
+  );
+  const entry = saved?.entry;
+
+  useEffect(() => {
+    if (preview && saved && !entry && !saved.failed) showHistory();
+  }, [preview, saved, entry, showHistory]);
   const elapsedMs = recordingStartedAt
     ? Math.max(0, (recordingStoppedAt ?? clockNow) - recordingStartedAt)
     : 0;
@@ -1364,28 +1468,43 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const rawTranscript =
     (entry
       ? entry.transcription_text
-      : sessionState.rawTranscriptText
+      : preview
+        ? ""
+        : sessionState.rawTranscriptText
     )?.trim() ?? "";
   const sessionBody =
-    (entry ? entry.post_processed_text : sessionState.summaryText)?.trim() ||
-    (complete && !rawTranscript
-      ? t("workspace.home.noTranscript", {
-          defaultValue: "No transcript was captured for this session.",
-        })
-      : complete
-        ? t("workspace.home.summaryUnavailable", {
-            defaultValue:
-              "Summary is unavailable for this session. Open the raw transcript to review what was captured.",
+    (entry
+      ? entry.post_processed_text
+      : preview
+        ? ""
+        : sessionState.summaryText
+    )?.trim() ||
+    (preview && !entry
+      ? saved?.failed
+        ? t("settings.history.loadFailed", {
+            defaultValue: "Could not load history.",
           })
-        : t("workspace.home.liveBody", {
-            defaultValue:
-              "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
-          }));
+        : t("settings.history.loading")
+      : entry?.meeting?.summary === "pending" ||
+          entry?.meeting?.transcript === "pending"
+        ? ""
+        : complete && !rawTranscript
+          ? t("workspace.home.noTranscript", {
+              defaultValue: "No transcript was captured for this session.",
+            })
+          : complete
+            ? t("workspace.home.summaryUnavailable", {
+                defaultValue:
+                  "Summary is unavailable for this session. Open the raw transcript to review what was captured.",
+              })
+            : t("workspace.home.liveBody", {
+                defaultValue:
+                  "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
+              }));
   const parsedSummary = useMemo(
     () => parseSummarySections(sessionBody),
     [sessionBody],
   );
-  const historyEntryId = entry?.id ?? sessionState.historyEntryId;
   const pendingAction =
     sessionState === sessionAction.observedState ? sessionAction.pending : null;
   const isStarting = pendingAction === "start";
@@ -1479,7 +1598,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     >
       <HomeHeader
         showingHistory={showingHistory}
-        reviewingMeeting={!!entry}
+        reviewingMeeting={!!preview}
         live={live}
         complete={complete}
         showElapsed={showElapsed}
@@ -1492,7 +1611,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         onStartSession={handleStartSession}
         onStopSession={handleStopSession}
         onSelectRecord={() => selectView("record")}
-        onSelectHistory={() => setOpeningHistory(meetingView !== "history")}
+        onSelectHistory={() =>
+          preview ? showHistory() : setOpeningHistory(meetingView !== "history")
+        }
       />
 
       {!showingHistory &&
@@ -1503,10 +1624,11 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
           <MeetingScreen choice={screen} onChange={setScreen} />
         )}
 
-      {!live && (openingHistory || meetingView === "history") && (
+      {!live && (openingHistory || showingHistory) && (
         <div hidden={openingHistory}>
           <HistorySettings
             mode="meetings"
+            reviewing={!!preview}
             compact
             onReady={openingHistory ? showHistory : undefined}
             onOpenSessionEntry={selectView}
@@ -1520,7 +1642,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
           live={live}
           complete={complete}
           isStarting={isStarting}
-          historyEntryId={historyEntryId}
+          playback={saved?.playback ?? null}
+          status={entry?.meeting}
           rawTranscript={rawTranscript}
           sessionBody={sessionBody}
           summaryPreamble={parsedSummary.preamble}
