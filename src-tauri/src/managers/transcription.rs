@@ -166,7 +166,27 @@ impl DictationRequestContext {
         self.groq.as_ref()?.local_model.as_deref()
     }
 
-    pub(crate) fn record_direct_timeout(&self) {
+    pub(crate) fn allows_groq_recovery(&self) -> bool {
+        // Press-time direct Groq and temporary local routes are both terminal.
+        // Neither can become an OpenAI request if settings change during capture.
+        self.groq.is_none()
+    }
+
+    pub(crate) fn timeout_error(
+        &self,
+        settings: &AppSettings,
+        duration: Duration,
+    ) -> anyhow::Error {
+        if self.allows_groq_recovery() && openai_api_model_name(&settings.selected_model).is_some()
+        {
+            return ProviderFailure::OpenAi(groq_client::DirectTranscriptionErrorKind::Timeout)
+                .into();
+        }
+        self.record_direct_timeout();
+        anyhow::anyhow!("Transcription timed out after {}s", duration.as_secs())
+    }
+
+    fn record_direct_timeout(&self) {
         if let Some(route) = &self.groq {
             route.finished(Some(groq_client::DirectTranscriptionErrorKind::Timeout));
         }
@@ -430,7 +450,6 @@ struct IncrementalRuntime {
     stop_requested: AtomicBool,
     stop_wake: Notify,
     failure: Mutex<Option<anyhow::Error>>,
-    in_flight: AtomicBool,
     next_chunk_start: AtomicUsize,
     chunk_count: AtomicU64,
     assembled_raw: Mutex<String>,
@@ -448,11 +467,10 @@ impl IncrementalRuntime {
         let _ = timeout(interval, self.stop_wake.notified()).await;
     }
 
-    fn has_progress(&self, sample_count: usize) -> bool {
-        // Do not introduce a join delay for an unfinished short opening.
-        (self.in_flight.load(Ordering::SeqCst)
-            && sample_count >= MIN_ONE_CHUNK_INCREMENTAL_FINALIZATION_SAMPLES)
-            || self.chunk_count.load(Ordering::Relaxed) > 0
+    fn has_progress(&self) -> bool {
+        // A first request still awaiting its response cannot justify the
+        // four-second join budget. Stop only joins after published progress.
+        self.chunk_count.load(Ordering::Relaxed) > 0
             || self.next_chunk_start.load(Ordering::Relaxed) > 0
             || self
                 .failure
@@ -467,7 +485,6 @@ impl IncrementalRuntime {
             stop_requested: AtomicBool::new(false),
             stop_wake: Notify::new(),
             failure: Mutex::new(None),
-            in_flight: AtomicBool::new(false),
             next_chunk_start: AtomicUsize::new(0),
             chunk_count: AtomicU64::new(0),
             assembled_raw: Mutex::new(String::new()),
@@ -772,24 +789,17 @@ fn has_enough_incremental_progress_for_finalization(chunk_count: u64, sample_cou
         || (chunk_count >= 1 && sample_count >= MIN_ONE_CHUNK_INCREMENTAL_FINALIZATION_SAMPLES)
 }
 
-// Short openings are reusable only for standalone direct Groq. Proxy
-// accounting and all other routes keep the established 15-second rule.
-fn incremental_tail_start(
-    chunk_count: u64,
-    covered: usize,
-    sample_count: usize,
-    direct_opening: bool,
-) -> Option<usize> {
-    if covered == 0 || covered > sample_count || sample_count < CHUNK_SAMPLES {
+// With less than five seconds of new audio, the overlapping tail can
+// disagree with the opening (including in languages without word spaces).
+// We cannot detect that before paying for the tail. Keep the original
+// threshold and go straight to the full pass for short recordings.
+fn incremental_tail_start(chunk_count: u64, covered: usize, sample_count: usize) -> Option<usize> {
+    if covered == 0
+        || covered > sample_count
+        || sample_count < CHUNK_SAMPLES
+        || !has_enough_incremental_progress_for_finalization(chunk_count, sample_count)
+    {
         return None;
-    }
-    if !has_enough_incremental_progress_for_finalization(chunk_count, sample_count) {
-        if !direct_opening || chunk_count != 1 || covered != CHUNK_SAMPLES {
-            return None;
-        }
-        if covered == sample_count {
-            return Some(covered);
-        }
     }
     Some(covered.saturating_sub(CHUNK_OVERLAP_SAMPLES))
 }
@@ -1539,6 +1549,9 @@ impl TranscriptionManager {
                 .filter(|route| route.eligible(request.pass))
         });
         if let Some(route) = direct {
+            // Validate the exact credential passed to this request, including
+            // each incremental chunk and tail. Never retain the key in context.
+            route.validate_credential(&api_key)?;
             route.started();
         }
         log_dictation_attempt(&dictation, "groq", audio.len(), false);
@@ -2781,9 +2794,7 @@ impl TranscriptionManager {
                     (chunk_samples, None)
                 };
 
-                runtime.in_flight.store(true, Ordering::SeqCst);
                 if runtime.stop_requested.load(Ordering::SeqCst) {
-                    runtime.in_flight.store(false, Ordering::SeqCst);
                     break 'chunking;
                 }
                 let chunk_st = Instant::now();
@@ -2829,9 +2840,7 @@ impl TranscriptionManager {
                         *runtime.failure.lock().unwrap() = Some(err);
                     }
                 }
-                // Publish the completed result before clearing progress. Don't race
-                // Stop into discarding an in-flight opening or starting another.
-                runtime.in_flight.store(false, Ordering::SeqCst);
+                // Publish this result before honoring Stop. Never start another chunk.
                 if runtime.stop_requested.load(Ordering::SeqCst)
                     || runtime.failure.lock().unwrap().is_some()
                 {
@@ -2960,23 +2969,11 @@ impl TranscriptionManager {
 
         let completed_chunk_count = session.runtime.chunk_count.load(Ordering::Relaxed);
         let next_chunk_start = session.runtime.next_chunk_start.load(Ordering::Relaxed);
-        let short = full_samples.len() < MIN_ONE_CHUNK_INCREMENTAL_FINALIZATION_SAMPLES;
-        let tail_start = incremental_tail_start(
-            completed_chunk_count,
-            next_chunk_start,
-            full_samples.len(),
-            direct
-                && !session
-                    .runtime
-                    .assembled_raw
-                    .lock()
-                    .unwrap()
-                    .trim()
-                    .is_empty(),
-        )
-        .ok_or_else(|| {
-            anyhow::anyhow!("Not enough incremental progress for chunked finalization")
-        })?;
+        let tail_start =
+            incremental_tail_start(completed_chunk_count, next_chunk_start, full_samples.len())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Not enough incremental progress for chunked finalization")
+                })?;
         let tail_audio = full_samples[tail_start..].to_vec();
         let (tail_audio, tail_dictation) = if let Some(context) = &session.runtime.dictation {
             context
@@ -2990,9 +2987,6 @@ impl TranscriptionManager {
             (tail_audio, None)
         };
         let tail_sample_count = tail_audio.len();
-        if short && tail_sample_count != full_samples.len() - tail_start {
-            anyhow::bail!("Incremental tail incomplete; using full-pass fallback");
-        }
         info!(
             "Incremental finalization state completed_chunks={} next_chunk_start={} full_samples={} tail_samples={}",
             completed_chunk_count,
@@ -3002,7 +2996,6 @@ impl TranscriptionManager {
         );
 
         if !tail_audio.is_empty() {
-            session.runtime.in_flight.store(true, Ordering::Relaxed);
             let tail_st = Instant::now();
             let settings = get_settings(&self.app_handle);
             let tail_timeout = incremental_tail_timeout(completed_chunk_count);
@@ -3017,7 +3010,6 @@ impl TranscriptionManager {
                 ),
             )
             .await;
-            session.runtime.in_flight.store(false, Ordering::Relaxed);
 
             if tail_result.is_err() {
                 if let Some(context) = &session.runtime.dictation {
@@ -3025,13 +3017,7 @@ impl TranscriptionManager {
                 }
             }
             match tail_result {
-                Ok(Ok(DictationTranscription::NoSpeech)) if short => {
-                    anyhow::bail!("Incremental tail unavailable")
-                }
                 Ok(Ok(DictationTranscription::NoSpeech)) => {}
-                Ok(Ok(DictationTranscription::Text(text))) if short && text.trim().is_empty() => {
-                    anyhow::bail!("Incremental tail empty")
-                }
                 Ok(Ok(DictationTranscription::Text(tail_text))) => {
                     if self.cancel_requested.load(Ordering::Relaxed) {
                         return Err(anyhow::anyhow!("Transcription cancelled"));
@@ -3172,7 +3158,6 @@ impl TranscriptionManager {
         &self,
         binding_id: &str,
         operation_id: u64,
-        sample_count: usize,
     ) -> bool {
         let guard = self.incremental_session.lock().unwrap();
         guard.as_ref().is_some_and(|session| {
@@ -3181,7 +3166,7 @@ impl TranscriptionManager {
                 .dictation
                 .as_ref()
                 .is_some_and(|context| context.matches(binding_id, operation_id))
-                && session.runtime.has_progress(sample_count)
+                && session.runtime.has_progress()
         })
     }
 
@@ -3201,7 +3186,7 @@ impl TranscriptionManager {
         }
     }
 
-    pub fn has_incremental_progress(&self, binding_id: &str, sample_count: usize) -> bool {
+    pub fn has_incremental_progress(&self, binding_id: &str) -> bool {
         let guard = self.incremental_session.lock().unwrap();
         let Some(session) = guard.as_ref() else {
             return false;
@@ -3211,7 +3196,7 @@ impl TranscriptionManager {
             return false;
         }
 
-        session.runtime.has_progress(sample_count)
+        session.runtime.has_progress()
     }
 
     pub fn cancel_incremental_session(&self) {
@@ -3715,12 +3700,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_wakes_a_sleeping_worker_and_preserves_in_flight_progress() {
+    async fn stop_wakes_a_sleeping_worker_and_waits_only_after_completed_progress() {
         for stop_before_wait in [true, false] {
             let runtime = IncrementalRuntime::with_dictation(None);
-            assert!(!runtime.has_progress(15 * SAMPLE_RATE));
-            runtime.in_flight.store(true, Ordering::SeqCst);
-            assert!(!runtime.has_progress(14 * SAMPLE_RATE));
+            assert!(!runtime.has_progress());
             if stop_before_wait {
                 runtime.stop();
             }
@@ -3732,10 +3715,11 @@ mod tests {
             }
             timeout(Duration::from_secs(1), wait).await.unwrap();
             assert!(runtime.stop_requested.load(Ordering::SeqCst));
-            assert!(runtime.has_progress(15 * SAMPLE_RATE));
+            // An unfinished first request still has no published progress,
+            // regardless of how much audio was captured while it was stalled.
+            assert!(!runtime.has_progress());
             runtime.chunk_count.store(1, Ordering::Relaxed);
-            runtime.in_flight.store(false, Ordering::SeqCst);
-            assert!(runtime.has_progress(15 * SAMPLE_RATE));
+            assert!(runtime.has_progress());
         }
     }
 
@@ -3763,30 +3747,14 @@ mod tests {
 
         for seconds in [9, 10, 12, 14, 15, 16, 20, 24] {
             let samples = seconds * SAMPLE_RATE;
-            let start = incremental_tail_start(1, CHUNK_SAMPLES, samples, true);
+            let start = incremental_tail_start(1, CHUNK_SAMPLES, samples);
             assert_eq!(
                 start,
-                match seconds {
-                    9 => None,
-                    10 => Some(CHUNK_SAMPLES),
-                    _ => Some(CHUNK_SAMPLES - CHUNK_OVERLAP_SAMPLES),
-                }
+                (seconds >= 15).then_some(CHUNK_SAMPLES - CHUNK_OVERLAP_SAMPLES)
             );
-            assert_eq!(
-                incremental_tail_start(1, CHUNK_SAMPLES, samples, false).is_some(),
-                seconds >= 15
-            );
-            assert!(incremental_tail_start(0, 0, samples, true).is_none());
-            if let Some(start) = start {
-                let mut text = String::from("keep this opening");
-                if samples > CHUNK_SAMPLES {
-                    assert_eq!(start + CHUNK_OVERLAP_SAMPLES, CHUNK_SAMPLES);
-                    append_stitched_text(&mut text, "this opening and the last word");
-                    assert_eq!(text, "keep this opening and the last word");
-                }
-            }
+            assert!(incremental_tail_start(0, 0, samples).is_none());
         }
-        assert!(incremental_tail_start(1, CHUNK_SAMPLES - 1, 14 * SAMPLE_RATE, true).is_none());
+        assert!(incremental_tail_start(1, CHUNK_SAMPLES - 1, 14 * SAMPLE_RATE).is_none());
 
         for (chunks, expected_secs) in [(0, 6), (2, 14), (10, 30)] {
             assert_eq!(

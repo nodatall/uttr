@@ -17,7 +17,7 @@ use crate::managers::full_system_audio::{
     FullSystemTranscriptionSource, FullSystemTranscriptionSourceSamples,
 };
 use crate::managers::history::HistoryManager;
-use crate::managers::model::{is_cloud_model_id, OPENAI_MODEL_GPT_4O_TRANSCRIBE};
+use crate::managers::model::is_cloud_model_id;
 use crate::managers::transcription::{
     is_accidental_fn_tap, DictationPass, DictationRequestContext, DictationTranscription,
     MeetingTranscription, TranscriptionManager,
@@ -1196,23 +1196,13 @@ async fn transcribe_full_pass_with_timeout(
     };
     match timeout(timeout_duration, transcribe).await {
         Ok(result) => result,
-        Err(_)
-            if dictation.is_some() && settings.selected_model == OPENAI_MODEL_GPT_4O_TRANSCRIBE =>
-        {
-            Err(
-                ProviderFailure::OpenAi(crate::groq_client::DirectTranscriptionErrorKind::Timeout)
-                    .into(),
-            )
-        }
-        Err(_) => {
-            if let Some(context) = dictation {
-                context.record_direct_timeout();
-            }
-            Err(anyhow::anyhow!(
+        Err(_) => Err(match dictation {
+            Some(context) => context.timeout_error(settings, timeout_duration),
+            None => anyhow::anyhow!(
                 "Transcription timed out after {}s",
                 timeout_duration.as_secs()
-            ))
-        }
+            ),
+        }),
     }
 }
 
@@ -4140,13 +4130,9 @@ fn handle_transcription_stop(
         let samples_clone = samples.clone();
         let has_incremental_progress = use_incremental
             && if completion_mode == TranscriptionCompletionMode::Standard {
-                tm_for_worker.has_dictation_incremental_progress(
-                    &binding_id,
-                    operation_id,
-                    samples.len(),
-                )
+                tm_for_worker.has_dictation_incremental_progress(&binding_id, operation_id)
             } else {
-                tm_for_worker.has_incremental_progress(&binding_id, samples.len())
+                tm_for_worker.has_incremental_progress(&binding_id)
             };
         if completion_mode == TranscriptionCompletionMode::FullSystemOverlay {
             emit_session_window_state(
@@ -4275,7 +4261,10 @@ fn handle_transcription_stop(
             .await
         };
         let fallback_model = GroqFallback::for_recording(settings.translate_to_english);
-        let transcription_result = if let Some(context) = dictation_context.as_ref() {
+        let transcription_result = if let Some(context) = dictation_context
+            .as_ref()
+            .filter(|context| context.allows_groq_recovery())
+        {
             retry_with_groq(
                 transcription_result,
                 fallback_model,

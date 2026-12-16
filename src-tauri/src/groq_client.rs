@@ -353,6 +353,24 @@ fn build_wav_bytes(samples: &[f32]) -> Result<Vec<u8>, String> {
     Ok(wav)
 }
 
+async fn read_groq_response(
+    response: reqwest::Response,
+) -> Result<GroqTranscriptionResponse, DirectTranscriptionError> {
+    let provider = DirectTranscriptionProvider::Groq;
+    // Receiving a 2xx status does not guarantee the body arrived. Read it
+    // separately so transport interruptions stay distinct from invalid JSON.
+    let body = response.bytes().await.map_err(|error| {
+        let kind = if error.is_timeout() {
+            DirectTranscriptionErrorKind::Timeout
+        } else {
+            DirectTranscriptionErrorKind::NetworkError
+        };
+        DirectTranscriptionError::new(provider, kind, None, "Failed to receive Groq response.")
+    })?;
+    serde_json::from_slice(&body)
+        .map_err(|_| DirectTranscriptionError::parse(provider, "Failed to parse Groq response."))
+}
+
 pub async fn transcribe_samples_direct(
     api_key: &str,
     model: &str,
@@ -410,15 +428,7 @@ pub async fn transcribe_samples_direct(
     }
 
     let parse_started = Instant::now();
-    let parsed: GroqTranscriptionResponse = response.json().await.map_err(|error| {
-        // A stalled response body is still a transport failure, even after
-        // successful headers. Malformed JSON must not trip local routing.
-        if error.is_timeout() || error.is_connect() {
-            DirectTranscriptionError::request(provider, error)
-        } else {
-            DirectTranscriptionError::parse(provider, "Failed to parse Groq response.")
-        }
-    })?;
+    let parsed = read_groq_response(response).await?;
     let parse_elapsed = parse_started.elapsed();
 
     debug!(
@@ -621,6 +631,28 @@ pub async fn transcribe_samples_with_metadata(
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    #[tokio::test]
+    async fn interrupted_groq_body_is_a_network_failure_but_invalid_json_is_not() {
+        let stream = futures_util::stream::iter([
+            Ok(&b"{\"text\":"[..]),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]);
+        let interrupted = reqwest::Body::wrap_stream(stream);
+        for (body, expected) in [
+            (interrupted, DirectTranscriptionErrorKind::NetworkError),
+            (
+                reqwest::Body::from("{\"text\":"),
+                DirectTranscriptionErrorKind::ParseFailed,
+            ),
+        ] {
+            let response = tauri::http::Response::new(body).into();
+            let failure = read_groq_response(response).await.err().unwrap();
+            assert_eq!(failure.kind(), expected);
+        }
+        let valid = tauri::http::Response::new(r#"{"text":"sample"}"#).into();
+        assert_eq!(read_groq_response(valid).await.unwrap().text, "sample");
+    }
 
     #[test]
     fn direct_status_errors_are_classified_without_provider_body() {

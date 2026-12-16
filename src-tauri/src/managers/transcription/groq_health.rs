@@ -118,6 +118,14 @@ impl GroqRoute {
         pass == DictationPass::Primary && self.local_model.is_none()
     }
 
+    pub(super) fn validate_credential(&self, key: &str) -> anyhow::Result<()> {
+        let digest: [u8; 32] = Sha256::digest(key.trim()).into();
+        if self.configuration.credential != digest {
+            anyhow::bail!("The Groq API key changed during dictation. Please try again.");
+        }
+        Ok(())
+    }
+
     pub(super) fn started(&self) {
         let mut outcome = self.outcome.lock().unwrap();
         if !matches!(*outcome, Some(Outcome::Error(_))) {
@@ -195,6 +203,10 @@ mod tests {
         let mut health = GroqHealth::default();
         let mut settings = settings();
         let first = begin(&mut health, &settings, now);
+        first.validate_credential(" a ").unwrap();
+        for other in ["changed-key", ""] {
+            assert!(first.validate_credential(other).is_err());
+        }
         for error in [Some(NetworkError), Some(Timeout), None] {
             first.started();
             first.finished(error);
@@ -232,6 +244,34 @@ mod tests {
         assert!(begin(&mut health, &settings, now + Duration::from_secs(31))
             .local_model
             .is_none());
+    }
+
+    #[test]
+    fn openai_selected_after_press_cannot_enable_recovery_for_local_or_groq_timeout() {
+        use super::super::{DictationRequestContext, ProviderFailure};
+        let now = Instant::now();
+        let mut health = GroqHealth::default();
+        let pressed = settings();
+        let mut stopped = pressed.clone();
+        stopped.select_dictation_model(OPENAI_MODEL_GPT_4O_TRANSCRIBE.into());
+        let duration = Duration::from_secs(45);
+        let mut context = DictationRequestContext::new("transcribe", 1, None);
+        assert!(context
+            .timeout_error(&stopped, duration)
+            .is::<ProviderFailure>());
+        for local in [false, true] {
+            if local {
+                complete(&mut health, &pressed, now, Some(Timeout));
+                complete(&mut health, &pressed, now, Some(NetworkError));
+            }
+            context.groq = Some(Arc::new(begin(&mut health, &pressed, now)));
+            assert_eq!(context.local_override().is_some(), local);
+            assert!(!context
+                .timeout_error(&stopped, duration)
+                .is::<ProviderFailure>());
+            assert!(!context.allows_groq_recovery());
+            assert_eq!(stopped.selected_model, OPENAI_MODEL_GPT_4O_TRANSCRIBE);
+        }
     }
 
     #[test]
