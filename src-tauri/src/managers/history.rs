@@ -121,6 +121,11 @@ pub struct HistoryManager {
     db_path: PathBuf,
 }
 
+enum RecordingAudio<'a> {
+    Samples(&'a [f32]),
+    Staged(&'a crate::actions::MeetingWav),
+}
+
 impl HistoryManager {
     pub fn new(app_handle: &AppHandle) -> Result<Self> {
         // Create recordings directory in app data dir
@@ -272,7 +277,7 @@ impl HistoryManager {
     ) -> Result<i64> {
         self.save_recording(
             None,
-            &audio_samples,
+            RecordingAudio::Samples(&audio_samples),
             transcription_text,
             post_processed_text,
             post_process_prompt,
@@ -284,14 +289,14 @@ impl HistoryManager {
     pub(crate) async fn save_meeting(
         &self,
         recording: Option<MeetingRecording>,
-        audio_samples: &[f32],
+        audio: &crate::actions::MeetingWav,
         transcription_text: String,
         summary: Option<String>,
         prompt: Option<String>,
     ) -> Result<i64> {
         self.save_recording(
             recording,
-            audio_samples,
+            RecordingAudio::Staged(audio),
             transcription_text,
             summary,
             prompt,
@@ -303,7 +308,7 @@ impl HistoryManager {
     async fn save_recording(
         &self,
         recording: Option<MeetingRecording>,
-        audio_samples: &[f32],
+        audio: RecordingAudio<'_>,
         transcription_text: String,
         post_processed_text: Option<String>,
         post_process_prompt: Option<String>,
@@ -319,7 +324,10 @@ impl HistoryManager {
             bail!("invalid recordings directory");
         }
         let file_path = self.recordings_dir.join(&file_name);
-        save_wav_file(file_path.clone(), audio_samples).await?;
+        match audio {
+            RecordingAudio::Samples(samples) => save_wav_file(file_path.clone(), samples).await?,
+            RecordingAudio::Staged(wav) => wav.publish(&file_path)?,
+        }
 
         #[cfg(target_os = "macos")]
         if recording.is_some_and(|recording| recording.has_video) {
@@ -1111,7 +1119,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let manager = HistoryManager::new_for_test(root.path()).unwrap();
         let id = manager
-            .save_meeting(None, &[0.1; 1600], String::new(), None, None)
+            .save_meeting(
+                None,
+                &crate::actions::MeetingWav::test_audio(&[0.1; 1600]),
+                String::new(),
+                None,
+                None,
+            )
             .await
             .unwrap();
         let status = MeetingStatus {
@@ -1294,7 +1308,7 @@ mod tests {
         assert!(manager
             .save_meeting(
                 Some(feed.recording()),
-                &[0.2; 1600],
+                &crate::actions::MeetingWav::test_audio(&[0.2; 1600]),
                 "meeting".into(),
                 None,
                 None
@@ -1319,13 +1333,25 @@ mod tests {
         let audio = feed.folder.with_extension("wav");
         std::os::unix::fs::symlink(&unrelated, &audio).unwrap();
         assert!(manager
-            .save_meeting(Some(feed.recording()), &[0.2], "meeting".into(), None, None)
+            .save_meeting(
+                Some(feed.recording()),
+                &crate::actions::MeetingWav::test_audio(&[0.2]),
+                "meeting".into(),
+                None,
+                None
+            )
             .await
             .is_err());
         fs::remove_file(&audio).unwrap();
 
         let id = manager
-            .save_meeting(Some(feed.recording()), &[0.2], "meeting".into(), None, None)
+            .save_meeting(
+                Some(feed.recording()),
+                &crate::actions::MeetingWav::test_audio(&[0.2]),
+                "meeting".into(),
+                None,
+                None,
+            )
             .await
             .unwrap();
         let conn = manager.get_connection().unwrap();

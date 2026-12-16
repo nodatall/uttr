@@ -1,4 +1,8 @@
+mod meeting_audio;
 mod meeting_speech;
+
+use meeting_audio::AudioStage;
+pub(crate) use meeting_audio::MeetingWav;
 
 use crate::access::{
     bootstrap_install_state, get_install_access_snapshot, install_access_allows_premium_features,
@@ -102,11 +106,10 @@ struct FullSystemLiveInFlightChunk {
     transcription_task: FullSystemLiveTranscriptionTask,
 }
 
-#[derive(Default)]
 struct FullSystemLiveAudioState {
     microphone: SpeechTrack,
     system: SpeechTrack,
-    ready: VecDeque<FullSystemLiveChunk>,
+    stage: AudioStage,
     in_flight: Vec<FullSystemLiveInFlightChunk>,
     request_count: u64,
 }
@@ -173,13 +176,20 @@ struct FullSystemLiveRuntime {
     summary_provider: Mutex<Option<String>>,
     summary_error: Mutex<Option<String>>,
     summary_disabled: AtomicBool,
-    recorded_samples: Mutex<Vec<f32>>,
+    pending: Mutex<VecDeque<FullSystemSessionTranscriptionSamples>>,
+    audio_failed: AtomicBool,
+    audio_pending: tokio::sync::Notify,
     audio_state: Mutex<FullSystemLiveAudioState>,
     last_transcript_source: Mutex<Option<FullSystemTranscriptionSource>>,
 }
 
 impl FullSystemLiveRuntime {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_stage(AudioStage::temporary(), None)
+    }
+
+    fn with_stage(stage: AudioStage, app: Option<&AppHandle>) -> Self {
         Self {
             origin_ns: 0,
             capture_end_ns: OnceLock::new(),
@@ -194,8 +204,16 @@ impl FullSystemLiveRuntime {
             summary_provider: Mutex::new(None),
             summary_error: Mutex::new(None),
             summary_disabled: AtomicBool::new(false),
-            recorded_samples: Mutex::new(Vec::new()),
-            audio_state: Mutex::new(FullSystemLiveAudioState::default()),
+            pending: Mutex::new(VecDeque::new()),
+            audio_failed: AtomicBool::new(false),
+            audio_pending: tokio::sync::Notify::new(),
+            audio_state: Mutex::new(FullSystemLiveAudioState {
+                microphone: app.map(SpeechTrack::new).unwrap_or_default(),
+                system: app.map(SpeechTrack::new).unwrap_or_default(),
+                stage,
+                in_flight: Vec::new(),
+                request_count: 0,
+            }),
             last_transcript_source: Mutex::new(None),
         }
     }
@@ -215,6 +233,7 @@ struct FullSystemLiveSession {
     binding_id: String,
     operation_id: Option<OperationId>,
     runtime: Arc<FullSystemLiveRuntime>,
+    capture_handle: JoinHandle<()>,
     worker_handle: JoinHandle<()>,
 }
 
@@ -223,7 +242,7 @@ struct FullSystemLiveFinal {
     transcript_text: String,
     summary_text: Option<String>,
     summary_provider: Option<String>,
-    recorded_samples: Vec<f32>,
+    audio: MeetingWav,
     chunk_count: u64,
     final_transcription_timed_out: bool,
     final_transcription_failed: bool,
@@ -2034,23 +2053,41 @@ fn commit_full_system_live_transcription_segments(
     Some(completed)
 }
 
+// The screen must be fenced first. Closing the audio does not consume the
+// independent speech queues or finish the feed.
+fn close_meeting_audio(runtime: &FullSystemLiveRuntime) -> anyhow::Result<MeetingWav> {
+    let minimum = runtime
+        .feed
+        .as_ref()
+        .map(MeetingFeed::recording)
+        .filter(|r| r.has_video)
+        .map_or(0, |video| {
+            video.duration_ns.div_ceil(meeting_speech::SAMPLE_NS).max(1)
+        });
+    let cutoff = runtime.capture_end_ns.get().map(|end| {
+        end.saturating_sub(runtime.origin_ns)
+            .div_ceil(meeting_speech::SAMPLE_NS)
+    });
+    runtime
+        .audio_state
+        .lock()
+        .unwrap()
+        .stage
+        .close(minimum, cutoff)
+}
+
 fn snapshot_full_system_live_runtime(
     runtime: &FullSystemLiveRuntime,
+    audio: MeetingWav,
 ) -> Option<FullSystemLiveFinal> {
     let transcript_text = runtime.transcript_text.lock().unwrap().clone();
     let summary_text = runtime.summary_text.lock().unwrap().clone();
     let summary_provider = runtime.summary_provider.lock().unwrap().clone();
-    let mut recorded_samples = std::mem::take(&mut *runtime.recorded_samples.lock().unwrap());
     let recording = runtime.feed.as_ref().map(MeetingFeed::recording);
-    if let Some(video) = recording.filter(|recording| recording.has_video) {
-        // No source callbacks after a disconnect (or throughout silence) must
-        // still yield a full-length clock for both WAV and video playback.
-        let samples = video.duration_ns.div_ceil(meeting_speech::SAMPLE_NS) as usize;
-        recorded_samples.resize(recorded_samples.len().max(samples).max(1), 0.0);
-    }
     let chunk_count = runtime.chunk_count.load(Ordering::Relaxed);
 
-    if transcript_text.trim().is_empty() && recorded_samples.is_empty() {
+    if transcript_text.trim().is_empty() && audio.is_empty() {
+        audio.discard();
         return None;
     }
 
@@ -2059,7 +2096,7 @@ fn snapshot_full_system_live_runtime(
         transcript_text,
         summary_text,
         summary_provider,
-        recorded_samples,
+        audio,
         chunk_count,
         final_transcription_timed_out: runtime
             .final_transcription_timed_out
@@ -2074,7 +2111,7 @@ fn should_persist_full_system_live_final(live_final: &FullSystemLiveFinal) -> bo
         .is_some_and(|recording| recording.has_video)
         || !live_final.transcript_text.trim().is_empty()
         || ((live_final.final_transcription_timed_out || live_final.final_transcription_failed)
-            && !live_final.recorded_samples.is_empty())
+            && !live_final.audio.is_empty())
 }
 
 async fn persist_full_system_live_final(
@@ -2084,7 +2121,7 @@ async fn persist_full_system_live_final(
     history_manager
         .save_meeting(
             live_final.recording,
-            &live_final.recorded_samples,
+            &live_final.audio,
             live_final.transcript_text.clone(),
             live_final.summary_text.clone(),
             Some(format!(
@@ -2099,98 +2136,156 @@ async fn persist_full_system_live_final(
         .await
 }
 
+fn trim_after_stop(
+    runtime: &FullSystemLiveRuntime,
+    block: &mut FullSystemTranscriptionSourceSamples,
+) {
+    if let Some(stop_ns) = runtime.capture_end_ns.get() {
+        let keep = stop_ns
+            .saturating_sub(block.capture_ns)
+            .div_ceil(meeting_speech::SAMPLE_NS);
+        block.samples.truncate(keep as usize);
+    }
+}
+
 fn append_full_system_live_audio_delta(
     runtime: &FullSystemLiveRuntime,
     delta: FullSystemSessionTranscriptionSamples,
-) {
+) -> std::io::Result<()> {
     let mut state = runtime.audio_state.lock().unwrap();
     let FullSystemLiveAudioState {
         microphone,
         system,
-        ready,
+        stage,
         ..
     } = &mut *state;
     for mut block in delta.sources {
-        if let Some(stop_ns) = runtime.capture_end_ns.get() {
-            let keep = stop_ns
-                .saturating_sub(block.capture_ns)
-                .div_ceil(meeting_speech::SAMPLE_NS);
-            block.samples.truncate(keep as usize);
-            if block.samples.is_empty() {
-                continue;
+        trim_after_stop(runtime, &mut block);
+        // Commit continuous playback before VAD or provider work. Bound VAD's
+        // pending buffer even for an unusually large final native drain.
+        stage.mix(runtime.origin_ns, &block)?;
+        let track = match block.source {
+            FullSystemTranscriptionSource::Microphone => &mut *microphone,
+            FullSystemTranscriptionSource::SystemAudio => &mut *system,
+        };
+        for (i, samples) in block.samples.chunks(meeting_audio::BLOCK).enumerate() {
+            let mut ready = VecDeque::new();
+            track.push(
+                FullSystemTranscriptionSourceSamples {
+                    source: block.source,
+                    capture_ns: block.capture_ns
+                        + (i * meeting_audio::BLOCK) as u64 * meeting_speech::SAMPLE_NS,
+                    samples: samples.to_vec(),
+                },
+                &mut ready,
+            );
+            for phrase in ready {
+                stage.enqueue(phrase)?;
             }
         }
-        // Commit the continuous WAV before any speech checks or provider work.
-        meeting_speech::mix(
-            &mut runtime.recorded_samples.lock().unwrap(),
-            runtime.origin_ns,
-            &block,
-        );
-        match block.source {
-            FullSystemTranscriptionSource::Microphone => microphone.push(block, ready),
-            FullSystemTranscriptionSource::SystemAudio => system.push(block, ready),
+    }
+    Ok(())
+}
+
+fn drain_pending_audio(runtime: &FullSystemLiveRuntime) -> std::io::Result<()> {
+    loop {
+        let next = runtime.pending.lock().unwrap().pop_front();
+        let Some(delta) = next else { return Ok(()) };
+        append_full_system_live_audio_delta(runtime, delta)?;
+    }
+}
+
+fn flush_full_system_live_audio(
+    runtime: &FullSystemLiveRuntime,
+    tail: Option<FullSystemSessionTranscriptionSamples>,
+) -> std::io::Result<()> {
+    drain_pending_audio(runtime)?;
+    if let Some(tail) = tail {
+        append_full_system_live_audio_delta(runtime, tail)?;
+    }
+    let mut state = runtime.audio_state.lock().unwrap();
+    let mut ready = VecDeque::new();
+    state
+        .microphone
+        .flush(FullSystemTranscriptionSource::Microphone, &mut ready);
+    state
+        .system
+        .flush(FullSystemTranscriptionSource::SystemAudio, &mut ready);
+    for phrase in ready {
+        state.stage.enqueue(phrase)?;
+    }
+    Ok(())
+}
+
+fn take_pending_phrase(
+    runtime: &FullSystemLiveRuntime,
+    stage: &mut AudioStage,
+    source: Option<FullSystemTranscriptionSource>,
+) -> std::io::Result<Option<FullSystemLiveChunk>> {
+    // A deferred Stop can be set after the block entered the VAD or queue.
+    while let Some(mut chunk) = stage.pop_ready(source)? {
+        let block = &mut chunk.source_samples[0];
+        trim_after_stop(runtime, block);
+        if !block.samples.is_empty() {
+            return Ok(Some(chunk));
         }
     }
+    Ok(None)
 }
 
 fn take_next_full_system_live_chunk<F>(
     runtime: &FullSystemLiveRuntime,
     start_transcription: F,
-) -> Option<FullSystemLiveInFlightChunk>
+) -> std::io::Result<Option<FullSystemLiveInFlightChunk>>
 where
     F: FnOnce(FullSystemLiveChunk, u64) -> FullSystemLiveTranscriptionTask,
 {
+    use FullSystemTranscriptionSource::{Microphone, SystemAudio};
     let mut state = runtime.audio_state.lock().unwrap();
-    // At most one active request per source. A slow provider on one track
-    // cannot delay the other, or cause out-of-order text within a track.
-    let index = state.ready.iter().position(|next| {
-        !state
-            .in_flight
-            .iter()
-            .any(|active| active.chunk.source_samples[0].source == next.source_samples[0].source)
-    })?;
-    let chunk = state.ready.remove(index)?;
+    let source = match state.in_flight.as_slice() {
+        [] => None,
+        [active] => Some(match active.chunk.source_samples[0].source {
+            Microphone => SystemAudio,
+            SystemAudio => Microphone,
+        }),
+        _ => return Ok(None),
+    };
+    let Some(chunk) = take_pending_phrase(runtime, &mut state.stage, source)? else {
+        return Ok(None);
+    };
     state.request_count += 1;
     let in_flight = FullSystemLiveInFlightChunk {
         transcription_task: start_transcription(chunk.clone(), state.request_count),
         chunk,
     };
     state.in_flight.push(in_flight.clone());
-    Some(in_flight)
+    Ok(Some(in_flight))
 }
 
-fn take_full_system_live_finalization_chunks(
+fn take_final_chunk(
     runtime: &FullSystemLiveRuntime,
-    tail_samples: Option<FullSystemSessionTranscriptionSamples>,
-) -> Vec<FullSystemLiveFinalizationChunk> {
-    if let Some(tail) = tail_samples {
-        append_full_system_live_audio_delta(runtime, tail);
-    }
+    source: FullSystemTranscriptionSource,
+) -> std::io::Result<Option<FullSystemLiveFinalizationChunk>> {
     let mut state = runtime.audio_state.lock().unwrap();
-    let FullSystemLiveAudioState {
-        microphone,
-        system,
-        ready,
-        in_flight,
-        ..
-    } = &mut *state;
-    microphone.flush(FullSystemTranscriptionSource::Microphone, ready);
-    system.flush(FullSystemTranscriptionSource::SystemAudio, ready);
-    in_flight
-        .drain(..)
-        .map(|active| FullSystemLiveFinalizationChunk {
+    if let Some(index) = state
+        .in_flight
+        .iter()
+        .position(|active| active.chunk.source_samples[0].source == source)
+    {
+        let active = state.in_flight.remove(index);
+        return Ok(Some(FullSystemLiveFinalizationChunk {
             chunk: active.chunk,
             transcription_task: Some(active.transcription_task),
-        })
-        .chain(
-            ready
-                .drain(..)
-                .map(|chunk| FullSystemLiveFinalizationChunk {
-                    chunk,
-                    transcription_task: None,
-                }),
-        )
-        .collect()
+        }));
+    }
+    Ok(
+        take_pending_phrase(runtime, &mut state.stage, Some(source))?.map(|chunk| {
+            FullSystemLiveFinalizationChunk {
+                chunk,
+                transcription_task: None,
+            }
+        }),
+    )
 }
 
 fn emit_live_session_summary_state(
@@ -3633,12 +3728,43 @@ pub fn get_meeting_feed_status() -> Option<MeetingFeedStatus> {
     })
 }
 
+const MEETING_STORAGE_ERROR: &str =
+    "Recording stopped because Uttr could not keep up with audio storage. Any captured files were kept in app data. Check available disk space.";
+
+fn stop_for_audio_error(runtime: &FullSystemLiveRuntime, app: &AppHandle, error: std::io::Error) {
+    if !runtime.audio_failed.swap(true, Ordering::AcqRel) {
+        warn!("Meeting audio storage failed ({:?})", error.kind());
+        runtime.end_capture(host_time_ns());
+        let _ = app.emit("transcription-error", MEETING_STORAGE_ERROR);
+        if !runtime.stop_requested.load(Ordering::Relaxed) {
+            app.state::<TranscriptionCoordinator>()
+                .request_meeting_stop();
+        }
+    }
+}
+
+fn queue_capture_delta(
+    runtime: &FullSystemLiveRuntime,
+    delta: FullSystemSessionTranscriptionSamples,
+) -> std::io::Result<()> {
+    // Keep native drains independent of the disk worker. Retain the batch that
+    // crossed the limit as well, then stop via the normal coordinator path.
+    const MAX_PENDING: usize = 16;
+    let mut pending = runtime.pending.lock().unwrap();
+    pending.push_back(delta);
+    runtime.audio_pending.notify_one();
+    if pending.len() > MAX_PENDING {
+        return Err(std::io::Error::other("Meeting audio storage backlog"));
+    }
+    Ok(())
+}
+
 fn start_full_system_live_session(
     app: &AppHandle,
     binding_id: &str,
     origin_ns: u64,
     display_id: Option<u32>,
-) -> bool {
+) -> anyhow::Result<()> {
     let mut guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
     if guard
         .as_ref()
@@ -3648,54 +3774,81 @@ fn start_full_system_live_session(
             "Preserving existing full-system live runtime for repeated start '{}'",
             binding_id
         );
-        return false;
+        return Ok(());
     }
 
-    let feed =
-        app.path().app_data_dir().ok().and_then(|dir| {
-            MeetingFeed::start(&dir.join("recordings"), origin_ns, display_id).ok()
-        });
+    let dir = app.path().app_data_dir()?;
+    let feed = MeetingFeed::start(&dir.join("recordings"), origin_ns, display_id).ok();
     if feed.is_none() {
         warn!("Could not start meeting feed. Continuing with audio.");
     }
+    let id = feed
+        .as_ref()
+        .map_or_else(uuid::Uuid::new_v4, |f| f.recording().id);
+    let stage = AudioStage::create(&dir, id).inspect_err(|_| {
+        if let Some(feed) = &feed {
+            feed.finish(true);
+        }
+    })?;
     let runtime = Arc::new(FullSystemLiveRuntime {
         feed,
         origin_ns,
-        audio_state: Mutex::new(FullSystemLiveAudioState {
-            microphone: SpeechTrack::new(app),
-            system: SpeechTrack::new(app),
-            ..Default::default()
-        }),
         screen_requested: display_id.is_some(),
-        ..FullSystemLiveRuntime::new()
+        ..FullSystemLiveRuntime::with_stage(stage, Some(app))
     });
     let worker_runtime = Arc::clone(&runtime);
     let worker_app = app.clone();
-    let worker_binding = binding_id.to_string();
+    let capture_binding = binding_id.to_string();
     let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
     let full_system_audio = Arc::clone(&app.state::<Arc<FullSystemAudioSessionManager>>());
 
+    let capture_runtime = runtime.clone();
+    let capture_app = app.clone();
+    let capture_handle = tauri::async_runtime::spawn(async move {
+        while !capture_runtime.stop_requested.load(Ordering::Relaxed) {
+            if let Some(delta) = full_system_audio.drain_session_delta_sources(&capture_binding) {
+                // Keep draining after an error while Stop waits for nested dictation.
+                if !capture_runtime.audio_failed.load(Ordering::Acquire) {
+                    if let Err(err) = queue_capture_delta(&capture_runtime, delta) {
+                        stop_for_audio_error(&capture_runtime, &capture_app, err);
+                    }
+                }
+            }
+            sleep(FULL_SYSTEM_LIVE_CHUNK_POLL_INTERVAL).await;
+        }
+    });
     let worker_handle = tauri::async_runtime::spawn(async move {
         let mut summary: Option<JoinHandle<()>> = None;
         let mut last_summary = Instant::now();
         let mut summarized = 0;
         while !worker_runtime.stop_requested.load(Ordering::Relaxed) {
-            if let Some(delta) = full_system_audio.drain_session_delta_sources(&worker_binding) {
-                append_full_system_live_audio_delta(&worker_runtime, delta);
+            if let Err(err) = drain_pending_audio(&worker_runtime) {
+                stop_for_audio_error(&worker_runtime, &worker_app, err);
+                break;
+            }
+            if worker_runtime.audio_failed.load(Ordering::Acquire) {
+                break;
             }
             let finished: Vec<_> = {
                 let mut audio = worker_runtime.audio_state.lock().unwrap();
-                let FullSystemLiveAudioState {
-                    microphone,
-                    system,
-                    ready,
-                    in_flight,
-                    ..
-                } = &mut *audio;
+                let mut ready = VecDeque::new();
                 let now = host_time_ns();
-                microphone.expire(FullSystemTranscriptionSource::Microphone, now, ready);
-                system.expire(FullSystemTranscriptionSource::SystemAudio, now, ready);
-                in_flight
+                audio
+                    .microphone
+                    .expire(FullSystemTranscriptionSource::Microphone, now, &mut ready);
+                audio
+                    .system
+                    .expire(FullSystemTranscriptionSource::SystemAudio, now, &mut ready);
+                if let Err(err) = ready
+                    .into_iter()
+                    .try_for_each(|chunk| audio.stage.enqueue(chunk))
+                {
+                    drop(audio);
+                    stop_for_audio_error(&worker_runtime, &worker_app, err);
+                    break;
+                }
+                audio
+                    .in_flight
                     .iter()
                     .filter(|active| {
                         active
@@ -3727,12 +3880,18 @@ fn start_full_system_live_session(
                     .in_flight
                     .retain(|current| !Arc::ptr_eq(&current.transcription_task, &task));
             }
-            while !worker_runtime.stop_requested.load(Ordering::Relaxed)
-                && take_next_full_system_live_chunk(&worker_runtime, |chunk, index| {
+            while !worker_runtime.stop_requested.load(Ordering::Relaxed) {
+                match take_next_full_system_live_chunk(&worker_runtime, |chunk, index| {
                     spawn_full_system_live_transcription_task(tm.clone(), chunk, index)
-                })
-                .is_some()
-            {}
+                }) {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(err) => {
+                        stop_for_audio_error(&worker_runtime, &worker_app, err);
+                        break;
+                    }
+                }
+            }
 
             let completed = worker_runtime.chunk_count.load(Ordering::Relaxed);
             if completed > summarized
@@ -3749,7 +3908,11 @@ fn start_full_system_live_session(
                     update_meeting_summary(&app, &runtime, false).await;
                 }));
             }
-            sleep(FULL_SYSTEM_LIVE_CHUNK_POLL_INTERVAL).await;
+            let _ = timeout(
+                FULL_SYSTEM_LIVE_CHUNK_POLL_INTERVAL,
+                worker_runtime.audio_pending.notified(),
+            )
+            .await;
         }
         if let Some(summary) = summary {
             summary.abort();
@@ -3765,15 +3928,17 @@ fn start_full_system_live_session(
         if let Some(feed) = &previous.runtime.feed {
             feed.stop_screen();
         }
+        previous.capture_handle.abort();
         previous.worker_handle.abort();
     }
     *guard = Some(FullSystemLiveSession {
         binding_id: binding_id.to_string(),
         operation_id: None,
         runtime,
+        capture_handle,
         worker_handle,
     });
-    true
+    Ok(())
 }
 
 // Both Home and shortcut starts can adopt an already active session after
@@ -3833,15 +3998,15 @@ async fn finish_full_system_live_session(
     binding_id: &str,
     tail_samples: Option<FullSystemSessionTranscriptionSamples>,
     tm: Arc<TranscriptionManager>,
-) -> Option<FullSystemLiveFinal> {
+) -> anyhow::Result<Option<FullSystemLiveFinal>> {
     let session = {
         let mut guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
         let Some(session) = guard.take() else {
-            return None;
+            return Ok(None);
         };
         if session.binding_id != binding_id {
             *guard = Some(session);
-            return None;
+            return Ok(None);
         }
         session
     };
@@ -3850,36 +4015,57 @@ async fn finish_full_system_live_session(
         .runtime
         .stop_requested
         .store(true, Ordering::Relaxed);
+    // Native Stop serialized with the last destructive drain. Fence its
+    // enqueue before flushing the pending batches and finally the Stop tail.
+    session.capture_handle.await?;
     await_full_system_live_worker_stop(session.worker_handle, FULL_SYSTEM_LIVE_WORKER_STOP_TIMEOUT)
         .await;
+    let runtime = session.runtime.clone();
+    let audio = tauri::async_runtime::spawn_blocking(move || {
+        if let Some(feed) = &runtime.feed {
+            feed.close_screen();
+        }
+        flush_full_system_live_audio(&runtime, tail_samples)?;
+        anyhow::ensure!(
+            !runtime.audio_failed.load(Ordering::Acquire),
+            MEETING_STORAGE_ERROR
+        );
+        close_meeting_audio(&runtime)
+    })
+    .await??;
 
-    let (microphone, system): (Vec<_>, Vec<_>) =
-        take_full_system_live_finalization_chunks(&session.runtime, tail_samples)
-            .into_iter()
-            .partition(|item| {
-                item.chunk.source_samples[0].source == FullSystemTranscriptionSource::Microphone
-            });
-    // Each source settles its original in-flight request before its own tail.
-    // A stalled provider must not hide the other track's already finished turn.
-    let settle_track = |chunks: Vec<FullSystemLiveFinalizationChunk>| async {
-        for item in chunks {
-            let timeout = full_system_live_final_chunk_timeout(&item.chunk);
-            if !settle_live_transcription(
-                app,
-                &session.runtime,
-                &tm,
-                item.chunk,
-                true,
-                item.transcription_task,
-                Some(timeout),
-            )
-            .await
-            {
+    // Each source settles its original in-flight request before reading its
+    // own tail, one bounded phrase at a time.
+    let settle_track = async |source| loop {
+        let item = match take_final_chunk(&session.runtime, source) {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(err) => {
+                warn!("Could not read queued meeting phrase ({:?})", err.kind());
+                mark_full_system_live_transcription_failure(&session.runtime, false);
                 break;
             }
+        };
+        let timeout = full_system_live_final_chunk_timeout(&item.chunk);
+        if !settle_live_transcription(
+            app,
+            &session.runtime,
+            &tm,
+            item.chunk,
+            true,
+            item.transcription_task,
+            Some(timeout),
+        )
+        .await
+        {
+            break;
         }
     };
-    futures_util::future::join(settle_track(microphone), settle_track(system)).await;
+    futures_util::future::join(
+        settle_track(FullSystemTranscriptionSource::Microphone),
+        settle_track(FullSystemTranscriptionSource::SystemAudio),
+    )
+    .await;
     update_meeting_summary(app, &session.runtime, true).await;
     if session
         .runtime
@@ -3895,27 +4081,22 @@ async fn finish_full_system_live_session(
         mark_full_system_live_transcription_failure(&session.runtime, false);
     }
     let runtime = session.runtime;
-    tauri::async_runtime::spawn_blocking(move || {
-        // Fence the last frame before deciding whether this silent meeting is
-        // empty. The encoder and feed may still be draining after Stop.
-        if let Some(feed) = &runtime.feed {
-            feed.close_screen();
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        let snapshot = snapshot_full_system_live_runtime(&runtime, audio);
+        let discard = !snapshot
+            .as_ref()
+            .is_some_and(should_persist_full_system_live_final);
+        if discard {
+            if let Some(live_final) = &snapshot {
+                live_final.audio.discard();
+            }
         }
-        let snapshot = snapshot_full_system_live_runtime(&runtime);
         if let Some(feed) = &runtime.feed {
-            feed.finish(
-                !snapshot
-                    .as_ref()
-                    .is_some_and(should_persist_full_system_live_final),
-            );
+            feed.finish(discard);
         }
         snapshot
     })
-    .await
-    .unwrap_or_else(|error| {
-        warn!("Could not close meeting recording: {error}");
-        None
-    })
+    .await?)
 }
 
 fn cancel_incremental_for_completion(
@@ -5470,7 +5651,15 @@ impl FullSystemTranscribeAction {
 
         if start_decision.initialize_live_runtime {
             let requested_screen = display_id.filter(|_| start_result.new_session_started);
-            start_full_system_live_session(app, &binding_id, origin_ns, requested_screen);
+            if start_full_system_live_session(app, &binding_id, origin_ns, requested_screen)
+                .is_err()
+            {
+                full_system_audio.cancel_session();
+                return Err(
+                    "Could not create private meeting audio files. Check available disk space."
+                        .into(),
+                );
+            }
         }
 
         if start_decision.perform_start_side_effects {
@@ -5620,14 +5809,33 @@ impl ShortcutAction for FullSystemTranscribeAction {
             let mut completion_owner = CompletionOwner::new(finish_guard);
             let mut ui_guard =
                 UiResetGuard::new(live_app.clone(), TranscriptionCompletionContext::Standalone);
-            if let Some(live_final) = finish_full_system_live_session(
+            let result = finish_full_system_live_session(
                 &live_app,
                 &live_binding_id,
                 live_tail_samples,
                 Arc::clone(&live_tm),
             )
-            .await
-            {
+            .await;
+            let Ok(result) = result else {
+                let _ = live_app.emit("transcription-error", MEETING_STORAGE_ERROR);
+                emit_session_window_state(
+                    &live_app,
+                    SessionWindowStatePayload {
+                        stage: "complete".into(),
+                        title: "Recording interrupted".into(),
+                        subtitle: MEETING_STORAGE_ERROR.into(),
+                        progress_label: "Recording interrupted".into(),
+                        progress_value: 1.0,
+                        summary_text: Some(MEETING_STORAGE_ERROR.into()),
+                        raw_transcript_text: None,
+                        history_entry_id: None,
+                    },
+                );
+                change_tray_icon(&live_app, TrayIconState::Idle);
+                ui_guard.suppress();
+                return;
+            };
+            if let Some(live_final) = result {
                 if !should_persist_full_system_live_final(&live_final) {
                     debug!("Live full-system session stopped without transcript text");
                     emit_session_window_state(
@@ -5892,13 +6100,13 @@ mod tests {
         select_preferred_groq_model, should_pause_live_summaries,
         should_persist_full_system_live_final,
         should_refresh_microphone_stream_after_suspected_no_input, should_restore_meeting_ui,
-        snapshot_full_system_live_runtime, take_full_system_live_finalization_chunks,
-        take_next_full_system_live_chunk, transcribe_full_system_live_chunk_sources_with,
-        transcription_timeout_for_samples, update_ask_selection_session, CompletionOwner,
-        FullSystemFinalizationBarrier, FullSystemLiveChunk, FullSystemLiveInFlightChunk,
-        FullSystemLiveRuntime, FullSystemLiveSessionStatus, FullSystemLiveTranscriptionTask,
-        LabeledTranscriptSegment, TranscriptionCompletionContext, TranscriptionCompletionMode,
-        ACTION_MAP, ACTIVE_QUICK_DICTATION_UI_OPERATION,
+        snapshot_full_system_live_runtime, take_next_full_system_live_chunk,
+        transcribe_full_system_live_chunk_sources_with, transcription_timeout_for_samples,
+        update_ask_selection_session, CompletionOwner, FullSystemFinalizationBarrier,
+        FullSystemLiveChunk, FullSystemLiveInFlightChunk, FullSystemLiveRuntime,
+        FullSystemLiveSessionStatus, FullSystemLiveTranscriptionTask, LabeledTranscriptSegment,
+        TranscriptionCompletionContext, TranscriptionCompletionMode, ACTION_MAP,
+        ACTIVE_QUICK_DICTATION_UI_OPERATION,
     };
     use crate::app_context::AppContextSnapshot;
     use crate::managers::full_system_audio::{
@@ -5916,6 +6124,40 @@ mod tests {
     };
 
     static ASK_SELECTION_TEST_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    fn take_full_system_live_finalization_chunks(
+        runtime: &FullSystemLiveRuntime,
+        tail: Option<FullSystemSessionTranscriptionSamples>,
+    ) -> Vec<super::FullSystemLiveFinalizationChunk> {
+        super::flush_full_system_live_audio(runtime, tail).unwrap();
+        let mut result = Vec::new();
+        for source in [
+            FullSystemTranscriptionSource::Microphone,
+            FullSystemTranscriptionSource::SystemAudio,
+        ] {
+            while let Some(chunk) = super::take_final_chunk(runtime, source).unwrap() {
+                result.push(chunk);
+            }
+        }
+        result
+    }
+
+    fn seed_mix(runtime: &FullSystemLiveRuntime, samples: Vec<f32>) {
+        runtime
+            .audio_state
+            .lock()
+            .unwrap()
+            .stage
+            .mix(
+                0,
+                &FullSystemTranscriptionSourceSamples {
+                    source: FullSystemTranscriptionSource::Microphone,
+                    capture_ns: 0,
+                    samples,
+                },
+            )
+            .unwrap();
+    }
 
     fn completed_live_transcription_task(
         segments: Vec<LabeledTranscriptSegment>,
@@ -6190,11 +6432,7 @@ mod tests {
                 text: "meeting before quick dictation".to_string(),
             }],
         );
-        runtime
-            .recorded_samples
-            .lock()
-            .unwrap()
-            .extend(vec![0.05; 1_600]);
+        seed_mix(&runtime, vec![0.05; 1_600]);
 
         let meeting_id = u64::MAX - 18;
         let quick_id = u64::MAX - 17;
@@ -6258,7 +6496,11 @@ mod tests {
         let stopped_meeting_id = coordinator.request_meeting_stop();
         assert_eq!(stopped_meeting_id, meeting_id);
         coordinator.assert_duplicate_stop_is_ignored();
-        let live_final = snapshot_full_system_live_runtime(&runtime).expect("snapshot meeting");
+        let live_final = snapshot_full_system_live_runtime(
+            &runtime,
+            super::close_meeting_audio(&runtime).unwrap(),
+        )
+        .expect("snapshot meeting");
         let meeting_history_id = persist_full_system_live_final(&history_manager, &live_final)
             .await
             .expect("persist stopped meeting");
@@ -6337,7 +6579,7 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].chunk.source_samples[0].samples, vec![0.1, 0.2]);
         assert_eq!(chunks[1].chunk.source_samples[0].samples, vec![0.9, 0.8]);
-        assert_eq!(runtime.recorded_samples.lock().unwrap()[2], 0.2);
+        assert_eq!(runtime.audio_state.lock().unwrap().stage.read_mix()[2], 0.2);
     }
 
     #[test]
@@ -6934,6 +7176,56 @@ mod tests {
     }
 
     #[test]
+    fn meeting_capture_backlog_stops_with_the_overflow_batch_and_preserves_the_ordered_tail() {
+        use super::meeting_speech::SAMPLE_NS;
+        let runtime = FullSystemLiveRuntime::new();
+        let delta = |i: u64| FullSystemSessionTranscriptionSamples {
+            mixed: None,
+            sources: vec![FullSystemTranscriptionSourceSamples {
+                capture_ns: i * SAMPLE_NS,
+                source: FullSystemTranscriptionSource::Microphone,
+                samples: vec![(i + 1) as f32 / 32.],
+            }],
+        };
+        for i in 0..16 {
+            super::queue_capture_delta(&runtime, delta(i)).unwrap();
+        }
+        assert!(super::queue_capture_delta(&runtime, delta(16)).is_err());
+        runtime.end_capture(18 * SAMPLE_NS);
+        let chunks = take_full_system_live_finalization_chunks(&runtime, Some(delta(17)));
+        let expected: Vec<_> = (1..=18).map(|i| i as f32 / 32.).collect();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].chunk.source_samples[0].samples, expected);
+        assert_eq!(
+            runtime.audio_state.lock().unwrap().stage.read_mix(),
+            expected
+        );
+    }
+
+    #[test]
+    fn meeting_stop_trims_already_buffered_speech_and_wav() {
+        let runtime = FullSystemLiveRuntime::new();
+        append_full_system_live_audio_delta(
+            &runtime,
+            FullSystemSessionTranscriptionSamples {
+                mixed: None,
+                sources: vec![FullSystemTranscriptionSourceSamples {
+                    capture_ns: 0,
+                    source: FullSystemTranscriptionSource::SystemAudio,
+                    samples: vec![0.25; FULL_SYSTEM_LIVE_CHUNK_SAMPLES + 480],
+                }],
+            },
+        )
+        .unwrap();
+        runtime.end_capture(480 * super::meeting_speech::SAMPLE_NS);
+        let chunks = take_full_system_live_finalization_chunks(&runtime, None);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].chunk.source_samples[0].samples.len(), 480);
+        let wav = super::close_meeting_audio(&runtime).unwrap();
+        assert_eq!(hound::WavReader::open(wav.path()).unwrap().duration(), 480);
+    }
+
+    #[test]
     fn deferred_meeting_stop_keeps_only_pre_stop_speech_and_audio_from_late_packets() {
         use super::meeting_speech::SAMPLE_NS;
         use FullSystemTranscriptionSource::{Microphone, SystemAudio};
@@ -6967,13 +7259,16 @@ mod tests {
                 },
             ],
         };
-        append_full_system_live_audio_delta(&runtime, late(Microphone, 0.25));
+        append_full_system_live_audio_delta(&runtime, late(Microphone, 0.25)).unwrap();
         let chunks =
             take_full_system_live_finalization_chunks(&runtime, Some(late(SystemAudio, 0.5)));
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].chunk.source_samples[0].samples, vec![0.25; 480]);
         assert_eq!(chunks[1].chunk.source_samples[0].samples, vec![0.5; 480]);
-        assert_eq!(*runtime.recorded_samples.lock().unwrap(), vec![0.75; 480]);
+        assert_eq!(
+            runtime.audio_state.lock().unwrap().stage.read_mix(),
+            vec![0.75; 480]
+        );
     }
 
     #[tokio::test]
@@ -6993,11 +7288,13 @@ mod tests {
                     samples: microphone,
                 }],
             },
-        );
+        )
+        .unwrap();
 
         let drained = take_next_full_system_live_chunk(&runtime, |_, _| {
             completed_live_transcription_task(Vec::new())
         })
+        .unwrap()
         .expect("first live chunk");
         assert_eq!(
             drained.chunk.source_samples[0].samples.len(),
@@ -7039,7 +7336,8 @@ mod tests {
                     },
                 ],
             },
-        );
+        )
+        .unwrap();
 
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -7079,8 +7377,12 @@ mod tests {
                 },
             )))
         };
-        let in_flight = take_next_full_system_live_chunk(&runtime, start.clone()).unwrap();
-        let other = take_next_full_system_live_chunk(&runtime, start).unwrap();
+        let in_flight = take_next_full_system_live_chunk(&runtime, start.clone())
+            .unwrap()
+            .unwrap();
+        let other = take_next_full_system_live_chunk(&runtime, start)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             other.chunk.source_samples[0].source,
             FullSystemTranscriptionSource::SystemAudio
@@ -7121,7 +7423,7 @@ mod tests {
             "Me: local speaker\n\nThem: remote speaker"
         );
         assert_eq!(
-            runtime.recorded_samples.lock().unwrap().len(),
+            runtime.audio_state.lock().unwrap().stage.read_mix().len(),
             FULL_SYSTEM_LIVE_CHUNK_SAMPLES
         );
         assert_eq!(runtime.chunk_count.load(Ordering::Relaxed), 2);
@@ -7136,11 +7438,7 @@ mod tests {
     #[tokio::test]
     async fn live_hard_timeout_saves_complete_wav_and_reaps_without_tail_replay() {
         let runtime = FullSystemLiveRuntime::new();
-        runtime
-            .recorded_samples
-            .lock()
-            .unwrap()
-            .extend_from_slice(&[0.1, 0.2]);
+        seed_mix(&runtime, vec![0.1, 0.2]);
 
         let release = Arc::new(tokio::sync::Notify::new());
         let late_task_completed = Arc::new(AtomicBool::new(false));
@@ -7182,7 +7480,8 @@ mod tests {
                     samples: vec![0.3],
                 }],
             },
-        );
+        )
+        .unwrap();
 
         let finalization_chunks = take_full_system_live_finalization_chunks(
             &runtime,
@@ -7198,7 +7497,13 @@ mod tests {
 
         assert_eq!(finalization_chunks.len(), 2);
         assert_eq!(
-            runtime.recorded_samples.lock().unwrap().as_slice(),
+            runtime
+                .audio_state
+                .lock()
+                .unwrap()
+                .stage
+                .read_mix()
+                .as_slice(),
             &[0.1, 0.2, 0.3, 0.4]
         );
         assert!(finalization_chunks[1].transcription_task.is_none());
@@ -7235,7 +7540,11 @@ mod tests {
             ..FullSystemLiveRuntime::new()
         };
 
-        let snapshot = snapshot_full_system_live_runtime(&runtime).expect("video alone is enough");
+        let snapshot = snapshot_full_system_live_runtime(
+            &runtime,
+            super::close_meeting_audio(&runtime).unwrap(),
+        )
+        .expect("video alone is enough");
         assert!(should_persist_full_system_live_final(&snapshot));
         runtime.feed.as_ref().unwrap().finish(false);
         let id = persist_full_system_live_final(&history, &snapshot)
@@ -7258,15 +7567,14 @@ mod tests {
         let history_manager =
             HistoryManager::new_for_test(root.path()).expect("create test history manager");
         let runtime = FullSystemLiveRuntime::new();
-        runtime
-            .recorded_samples
-            .lock()
-            .unwrap()
-            .extend_from_slice(&[0.1, 0.2, 0.3, 0.4]);
+        seed_mix(&runtime, vec![0.1, 0.2, 0.3, 0.4]);
         mark_full_system_live_transcription_failure(&runtime, false);
 
-        let live_final = snapshot_full_system_live_runtime(&runtime)
-            .expect("audio-only failed-transcription snapshot");
+        let live_final = snapshot_full_system_live_runtime(
+            &runtime,
+            super::close_meeting_audio(&runtime).unwrap(),
+        )
+        .expect("audio-only failed-transcription snapshot");
         assert!(live_final.transcript_text.is_empty());
         assert!(live_final.final_transcription_failed);
         assert!(!live_final.final_transcription_timed_out);

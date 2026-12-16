@@ -120,21 +120,6 @@ impl SpeechTrack {
     }
 }
 
-pub(super) fn mix(recording: &mut Vec<f32>, origin_ns: u64, block: &Block) {
-    let skip = origin_ns
-        .saturating_sub(block.capture_ns)
-        .div_ceil(SAMPLE_NS) as usize;
-    if skip >= block.samples.len() {
-        return;
-    }
-    let start = (block.capture_ns.saturating_sub(origin_ns) / SAMPLE_NS) as usize;
-    let samples = &block.samples[skip..];
-    recording.resize(recording.len().max(start + samples.len()), 0.0);
-    for (output, sample) in recording[start..].iter_mut().zip(samples) {
-        *output = (*output + *sample).clamp(-1.0, 1.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,7 +163,7 @@ mod tests {
 
     #[test]
     fn meeting_borrow_gap_expires_speech_and_late_system_blocks_mix_in_place() {
-        let mut recording = vec![];
+        let mut stage = super::super::meeting_audio::AudioStage::temporary();
         let mut mic = SpeechTrack::default();
         let mut ready = VecDeque::new();
         let mut push = |start, count, value, source| {
@@ -187,7 +172,7 @@ mod tests {
                 samples: vec![value; count],
                 source,
             };
-            mix(&mut recording, 0, &block);
+            stage.mix(0, &block).unwrap();
             block
         };
         mic.push(push(0, 480, 0.25, Source::Microphone), &mut ready);
@@ -195,6 +180,7 @@ mod tests {
         assert_eq!(ready.len(), 1);
         mic.push(push(16_000, 480, 0.5, Source::Microphone), &mut ready);
         push(16_100, 200, 0.25, Source::SystemAudio);
+        let recording = stage.read_mix();
         assert!(recording[480..16_000].iter().all(|s| *s == 0.0));
         assert_eq!(recording[16_000], 0.5);
         assert_eq!(recording[16_100], 0.75);

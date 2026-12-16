@@ -29,7 +29,7 @@ Visual mockup: [ui-mockup-uttr-performance.html](ui-mockup-uttr-performance.html
 
 ## 4. Keep long recordings manageable
 
-- [ ] Write private, recoverable audio as it arrives. Bound memory during a two-hour meeting with stalled transcription. Keep both audio sources in sync with video through silence and the first Stop. Exclude private quick dictation. Test interruptions and disk failure.
+- [x] Write private, recoverable audio as it arrives. Bound memory during a two-hour meeting with stalled transcription. Keep both audio sources in sync with video through silence and the first Stop. Exclude private quick dictation. Test interruptions and disk failure.
 - [ ] Offer playback as soon as saved audio qualifies for History under existing rules. Finish speech, summaries and video in the background without interrupting playback.
 - [ ] Keep one entry through restart and prevent deleted recordings from returning. Never automatically repeat paid requests after restart.
 - [ ] Allow a new meeting once capture and speech processing are free. Check that finishing the previous export leaves it undisturbed.

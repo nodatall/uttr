@@ -1,0 +1,451 @@
+//! Private 16 kHz mono staging. Only the meeting worker and Stop touch disk.
+//! A crash leaves a headerless little-endian float timeline next to the
+//! independent phrase queues. Only a finalized, synced WAV enters recordings.
+use super::{
+    meeting_speech::{LIMIT, SAMPLE_NS},
+    FullSystemLiveChunk, FullSystemTranscriptionSource as Source,
+    FullSystemTranscriptionSourceSamples as Block,
+};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use uuid::Uuid;
+
+pub(super) const BLOCK: usize = 8192;
+const MAX_SAMPLES: u64 = (u32::MAX as u64 - 44) / 2;
+
+struct Storage {
+    folder: PathBuf,
+    cleanup: AtomicBool,
+    #[cfg(test)]
+    temporary: Option<tempfile::TempDir>,
+}
+
+impl Storage {
+    fn file(&self, name: &str) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        options
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(self.folder.join(name))
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if self.cleanup.load(Ordering::Relaxed) {
+            for name in [
+                "mixed.f32le",
+                "microphone.queue",
+                "system.queue",
+                "audio.wav",
+            ] {
+                let _ = fs::remove_file(self.folder.join(name));
+            }
+            if fs::remove_dir(&self.folder).is_err() {
+                log::warn!("Could not remove private meeting staging directory");
+            }
+        }
+    }
+}
+
+pub(crate) struct MeetingWav {
+    storage: Arc<Storage>,
+    samples: u64,
+}
+
+impl MeetingWav {
+    #[cfg(test)]
+    pub(crate) fn test_audio(samples: &[f32]) -> Self {
+        let mut stage = AudioStage::temporary();
+        stage
+            .mix(
+                0,
+                &Block {
+                    source: Source::Microphone,
+                    capture_ns: 0,
+                    samples: samples.to_vec(),
+                },
+            )
+            .unwrap();
+        stage.close(0, None).unwrap()
+    }
+
+    pub(super) fn path(&self) -> PathBuf {
+        self.storage.folder.join("audio.wav")
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.samples == 0
+    }
+
+    pub(super) fn discard(&self) {
+        self.storage.cleanup.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn publish(&self, destination: &Path) -> io::Result<()> {
+        // Both paths live in app data. A hard link atomically exposes the
+        // complete file and fails if any file or symlink already has the name.
+        fs::hard_link(self.path(), destination)?;
+        #[cfg(unix)]
+        File::open(destination.parent().unwrap())?.sync_all()?;
+        self.discard();
+        Ok(())
+    }
+}
+
+pub(super) struct AudioStage {
+    mix: File,
+    samples: u64,
+    microphone: PhraseQueue,
+    system: PhraseQueue,
+    storage: Arc<Storage>,
+}
+
+impl AudioStage {
+    pub(super) fn create(root: &Path, id: Uuid) -> io::Result<Self> {
+        let folder = root.join(format!("meeting-stage-{id}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(&folder)?;
+        let storage = Arc::new(Storage {
+            folder,
+            cleanup: AtomicBool::new(true),
+            #[cfg(test)]
+            temporary: None,
+        });
+        let stage = Self {
+            mix: storage.file("mixed.f32le")?,
+            samples: 0,
+            microphone: PhraseQueue::new(storage.file("microphone.queue")?),
+            system: PhraseQueue::new(storage.file("system.queue")?),
+            storage,
+        };
+        // Once capture starts, only deliberate discard or successful
+        // publication allows us to remove the original audio.
+        stage.storage.cleanup.store(false, Ordering::Relaxed);
+        Ok(stage)
+    }
+
+    #[cfg(test)]
+    pub(super) fn temporary() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stage = Self::create(dir.path(), Uuid::new_v4()).unwrap();
+        Arc::get_mut(&mut stage.storage).unwrap().temporary = Some(dir);
+        stage
+    }
+
+    pub(super) fn mix(&mut self, origin_ns: u64, block: &Block) -> io::Result<()> {
+        let skip = origin_ns
+            .saturating_sub(block.capture_ns)
+            .div_ceil(SAMPLE_NS) as usize;
+        let mut start = block.capture_ns.saturating_sub(origin_ns) / SAMPLE_NS;
+        for samples in block.samples.get(skip..).unwrap_or_default().chunks(BLOCK) {
+            let end = start + samples.len() as u64;
+            if end > MAX_SAMPLES {
+                return Err(io::Error::other("Meeting exceeds the WAV size limit"));
+            }
+            let offset = SeekFrom::Start(start * 4);
+            self.mix.seek(offset)?;
+            let overlap = self.samples.saturating_sub(start).min(samples.len() as u64) as usize;
+            let mut bytes = vec![0; samples.len() * 4];
+            if overlap != 0 {
+                self.mix.read_exact(&mut bytes[..overlap * 4])?;
+                self.mix.seek(offset)?;
+            }
+            for (out, sample) in bytes.chunks_exact_mut(4).zip(samples) {
+                let previous = f32::from_le_bytes(out[..].try_into().unwrap());
+                out.copy_from_slice(&(previous + sample).clamp(-1., 1.).to_le_bytes());
+            }
+            // Seeking beyond EOF leaves silence without allocating the gap.
+            self.mix.write_all(&bytes)?;
+            self.samples = self.samples.max(end);
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn queue(&mut self, source: Source) -> &mut PhraseQueue {
+        match source {
+            Source::Microphone => &mut self.microphone,
+            Source::SystemAudio => &mut self.system,
+        }
+    }
+
+    pub(super) fn enqueue(&mut self, chunk: FullSystemLiveChunk) -> io::Result<()> {
+        let block = &chunk.source_samples[0];
+        self.queue(block.source).push(block)
+    }
+
+    pub(super) fn pop_ready(
+        &mut self,
+        source: Option<Source>,
+    ) -> io::Result<Option<FullSystemLiveChunk>> {
+        let source = source.unwrap_or_else(|| {
+            if self.microphone.head < self.microphone.end {
+                Source::Microphone
+            } else {
+                Source::SystemAudio
+            }
+        });
+        self.queue(source).pop(source)
+    }
+
+    pub(super) fn close(
+        &mut self,
+        minimum: u64,
+        cutoff: Option<u64>,
+    ) -> anyhow::Result<MeetingWav> {
+        let samples = self.samples.min(cutoff.unwrap_or(u64::MAX)).max(minimum);
+        anyhow::ensure!(samples <= MAX_SAMPLES, "Meeting exceeds the WAV size limit");
+        self.mix.set_len(samples * 4)?;
+        self.mix.sync_all()?;
+        self.mix.rewind()?;
+        let wav = self.storage.file("audio.wav")?;
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(BufWriter::new(&wav), spec)?;
+        let mut bytes = vec![0; BLOCK * 4];
+        let mut remaining = samples;
+        while remaining > 0 {
+            let count = remaining.min(BLOCK as u64);
+            let block = &mut bytes[..count as usize * 4];
+            self.mix.read_exact(block)?;
+            for raw in block.chunks_exact(4) {
+                let sample = f32::from_le_bytes(raw.try_into().unwrap());
+                writer.write_sample((sample * i16::MAX as f32) as i16)?;
+            }
+            remaining -= count;
+        }
+        writer.finalize()?;
+        wav.sync_all()?;
+        #[cfg(unix)]
+        File::open(&self.storage.folder)?.sync_all()?;
+        Ok(MeetingWav {
+            storage: self.storage.clone(),
+            samples,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_mix(&mut self) -> Vec<f32> {
+        self.mix.rewind().unwrap();
+        let mut bytes = Vec::new();
+        self.mix.read_to_end(&mut bytes).unwrap();
+        bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
+    }
+}
+
+// Each record is a host timestamp, sample count and unmixed float samples.
+// Only the two cursors are retained, even if transcription stalls for hours.
+struct PhraseQueue {
+    file: File,
+    head: u64,
+    end: u64,
+}
+
+impl PhraseQueue {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            head: 0,
+            end: 0,
+        }
+    }
+
+    fn push(&mut self, block: &Block) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(12 + block.samples.len() * 4);
+        bytes.extend(block.capture_ns.to_le_bytes());
+        bytes.extend((block.samples.len() as u32).to_le_bytes());
+        for sample in &block.samples {
+            bytes.extend(sample.to_le_bytes());
+        }
+        self.file.seek(SeekFrom::Start(self.end))?;
+        self.file.write_all(&bytes)?;
+        self.end += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn pop(&mut self, source: Source) -> io::Result<Option<FullSystemLiveChunk>> {
+        if self.head == self.end {
+            return Ok(None);
+        }
+        self.file.seek(SeekFrom::Start(self.head))?;
+        let mut header = [0; 12];
+        self.file.read_exact(&mut header)?;
+        let capture_ns = u64::from_le_bytes(header[..8].try_into().unwrap());
+        let count = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
+        if !(1..=LIMIT).contains(&count) {
+            return Err(io::Error::other("Invalid meeting phrase length"));
+        }
+        let mut bytes = vec![0; count * 4];
+        self.file.read_exact(&mut bytes)?;
+        let samples = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        self.head += 12 + bytes.len() as u64;
+        if self.head == self.end {
+            self.file.set_len(0)?;
+            self.head = 0;
+            self.end = 0;
+        }
+        Ok(Some(FullSystemLiveChunk {
+            source_samples: vec![Block {
+                source,
+                capture_ns,
+                samples,
+            }],
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(index: usize, samples: Vec<f32>) -> Block {
+        Block {
+            capture_ns: index as u64 * SAMPLE_NS,
+            samples,
+            source: Source::Microphone,
+        }
+    }
+
+    #[test]
+    fn private_audio_preserves_overlap_clamping_gaps_cutoff_and_pcm_on_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let mut stage = AudioStage::create(root.path(), Uuid::new_v4()).unwrap();
+        let folder = stage.storage.folder.clone();
+        let origin = 2 * SAMPLE_NS;
+        stage.mix(origin, &block(0, vec![0.5, 0.5, -0.25])).unwrap();
+        stage
+            .mix(origin, &block(BLOCK + 2, vec![0.9, -0.9, 0.1, 0.7]))
+            .unwrap();
+        stage.mix(origin, &block(2, vec![0.25; BLOCK + 1])).unwrap();
+        stage.mix(origin, &block(BLOCK + 3, vec![-0.25])).unwrap();
+        let wav = stage.close(0, Some((BLOCK + 3) as u64)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(folder.metadata().unwrap().permissions().mode() & 0o077, 0);
+            for entry in fs::read_dir(&folder).unwrap() {
+                assert_eq!(
+                    entry.unwrap().metadata().unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+        }
+        let destination = root.path().join("recordings/meeting.wav");
+        fs::create_dir(destination.parent().unwrap()).unwrap();
+        assert!(!wav.path().starts_with(destination.parent().unwrap()));
+        wav.publish(&destination).unwrap();
+        drop(stage);
+        drop(wav);
+        assert!(!folder.exists());
+        let mut reader = hound::WavReader::open(destination).unwrap();
+        assert_eq!(reader.spec().sample_rate, 16_000);
+        assert_eq!(reader.spec().channels, 1);
+        assert_eq!(reader.spec().bits_per_sample, 16);
+        let samples = reader
+            .samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(samples[0], 0);
+        assert!(samples[1..BLOCK].iter().all(|s| *s == 8191));
+        assert_eq!(&samples[BLOCK..], &[32767, -32767, 3276]);
+    }
+
+    #[test]
+    fn disk_errors_and_interruption_preserve_private_audio_but_discard_cleans_up() {
+        let root = tempfile::tempdir().unwrap();
+        for fault in ["interrupt", "write", "close", "publish", "discard"] {
+            let mut stage = AudioStage::create(root.path(), Uuid::new_v4()).unwrap();
+            let folder = stage.storage.folder.clone();
+            let raw = folder.join("mixed.f32le");
+            stage.mix(0, &block(1, vec![0.25])).unwrap();
+            match fault {
+                "write" => {
+                    // Deterministic write failure without exhausting the host disk.
+                    stage.mix = File::open(&raw).unwrap();
+                    assert!(stage.mix(0, &block(2, vec![0.7])).is_err());
+                }
+                "close" => {
+                    fs::write(folder.join("audio.wav"), b"existing").unwrap();
+                    assert!(stage.close(0, None).is_err());
+                    assert_eq!(fs::read(folder.join("audio.wav")).unwrap(), b"existing");
+                }
+                "publish" => {
+                    let wav = stage.close(0, None).unwrap();
+                    let destination = root.path().join("existing.wav");
+                    fs::write(&destination, b"existing").unwrap();
+                    assert!(wav.publish(&destination).is_err());
+                    assert_eq!(fs::read(&destination).unwrap(), b"existing");
+                    assert_eq!(hound::WavReader::open(wav.path()).unwrap().duration(), 2);
+                }
+                "discard" => stage.close(0, None).unwrap().discard(),
+                "interrupt" => {}
+                _ => unreachable!(),
+            }
+            drop(stage);
+            if fault == "discard" {
+                assert!(!folder.exists());
+            } else {
+                assert_eq!(
+                    fs::read(raw).unwrap(),
+                    [0f32.to_le_bytes(), 0.25f32.to_le_bytes()].concat()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stalled_speech_drains_independently_after_close_and_detects_short_reads() {
+        let mut stage = AudioStage::temporary();
+        for index in 0..3 {
+            for source in [Source::Microphone, Source::SystemAudio] {
+                let mut phrase = block(index * LIMIT, vec![index as f32 / 10.; LIMIT]);
+                phrase.source = source;
+                stage
+                    .enqueue(FullSystemLiveChunk {
+                        source_samples: vec![phrase],
+                    })
+                    .unwrap();
+            }
+        }
+        let _wav = stage.close(0, None).unwrap();
+        stage.microphone.file.set_len(16).unwrap();
+        assert!(stage.pop_ready(Some(Source::Microphone)).is_err());
+        for index in 0..3 {
+            let chunk = stage.pop_ready(Some(Source::SystemAudio)).unwrap().unwrap();
+            let phrase = &chunk.source_samples[0];
+            assert_eq!(phrase.source, Source::SystemAudio);
+            assert_eq!(phrase.capture_ns, (index * LIMIT) as u64 * SAMPLE_NS);
+            assert_eq!(phrase.samples, vec![index as f32 / 10.; LIMIT]);
+        }
+        assert!(stage
+            .pop_ready(Some(Source::SystemAudio))
+            .unwrap()
+            .is_none());
+        assert_eq!(stage.system.file.metadata().unwrap().len(), 0);
+    }
+}
