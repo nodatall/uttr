@@ -23,6 +23,7 @@ pub(super) const BLOCK: usize = 8192;
 const MAX_SAMPLES: u64 = (u32::MAX as u64 - 44) / 2;
 
 struct Storage {
+    id: Uuid,
     folder: PathBuf,
     cleanup: AtomicBool,
     #[cfg(test)]
@@ -45,19 +46,42 @@ impl Storage {
 impl Drop for Storage {
     fn drop(&mut self) {
         if self.cleanup.load(Ordering::Relaxed) {
-            for name in [
-                "mixed.f32le",
-                "microphone.queue",
-                "system.queue",
-                "audio.wav",
-            ] {
-                let _ = fs::remove_file(self.folder.join(name));
-            }
-            if fs::remove_dir(&self.folder).is_err() {
-                log::warn!("Could not remove private meeting staging directory");
+            cleanup_stage(&self.folder);
+        }
+    }
+}
+
+fn cleanup_stage(folder: &Path) {
+    if !folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    for name in [
+        "mixed.f32le",
+        "microphone.queue",
+        "system.queue",
+        "audio.wav",
+    ] {
+        let _ = fs::remove_file(folder.join(name));
+    }
+    if fs::remove_dir(&folder).is_err() {
+        log::warn!("Could not remove private meeting staging directory");
+    }
+}
+
+fn same_wav(folder: &Path, destination: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            if let (Ok(a), Ok(b)) = (
+                folder.join("audio.wav").symlink_metadata(),
+                destination.symlink_metadata(),
+            ) {
+                return a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino();
             }
         }
     }
+    false
 }
 
 pub(crate) struct MeetingWav {
@@ -67,8 +91,8 @@ pub(crate) struct MeetingWav {
 
 impl MeetingWav {
     #[cfg(test)]
-    pub(crate) fn test_audio(samples: &[f32]) -> Self {
-        let mut stage = AudioStage::temporary();
+    pub(crate) fn test_audio(root: &Path, id: Uuid, samples: &[f32]) -> Self {
+        let mut stage = AudioStage::create(root, id).unwrap();
         stage
             .mix(
                 0,
@@ -82,7 +106,55 @@ impl MeetingWav {
         stage.close(0, None).unwrap()
     }
 
-    pub(super) fn path(&self) -> PathBuf {
+    pub(crate) fn id(&self) -> Uuid {
+        self.storage.id
+    }
+
+    // After the last speech reader settles, release the private files even
+    // when a slow live summary still owns the runtime.
+    pub(crate) fn cleanup(&self) {
+        if self.storage.cleanup.swap(false, Ordering::AcqRel) {
+            cleanup_stage(&self.storage.folder);
+        }
+    }
+
+    pub(crate) fn recover(root: &Path, id: Uuid, destination: &Path) -> anyhow::Result<()> {
+        let folder = root.join(format!("meeting-stage-{id}"));
+        anyhow::ensure!(folder.symlink_metadata()?.is_dir());
+        let source = folder.join("audio.wav");
+        let meta = source.symlink_metadata()?;
+        anyhow::ensure!(meta.is_file());
+        let reader = hound::WavReader::open(&source)?;
+        let spec = reader.spec();
+        anyhow::ensure!(
+            spec.channels == 1
+                && spec.sample_rate == 16_000
+                && spec.bits_per_sample == 16
+                && meta.len() == 44 + 2 * u64::from(reader.duration())
+        );
+        match fs::hard_link(&source, destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                anyhow::ensure!(
+                    same_wav(&folder, destination),
+                    "meeting destination changed"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        #[cfg(unix)]
+        File::open(destination.parent().unwrap())?.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn cleanup_recovered(root: &Path, id: Uuid, destination: &Path) {
+        let folder = root.join(format!("meeting-stage-{id}"));
+        if same_wav(&folder, destination) {
+            cleanup_stage(&folder);
+        }
+    }
+
+    pub(crate) fn path(&self) -> PathBuf {
         self.storage.folder.join("audio.wav")
     }
 
@@ -90,7 +162,7 @@ impl MeetingWav {
         self.samples == 0
     }
 
-    pub(super) fn discard(&self) {
+    pub(crate) fn discard(&self) {
         self.storage.cleanup.store(true, Ordering::Relaxed);
     }
 
@@ -100,7 +172,6 @@ impl MeetingWav {
         fs::hard_link(self.path(), destination)?;
         #[cfg(unix)]
         File::open(destination.parent().unwrap())?.sync_all()?;
-        self.discard();
         Ok(())
     }
 }
@@ -121,6 +192,7 @@ impl AudioStage {
         builder.mode(0o700);
         builder.create(&folder)?;
         let storage = Arc::new(Storage {
+            id,
             folder,
             cleanup: AtomicBool::new(true),
             #[cfg(test)]
@@ -359,6 +431,7 @@ mod tests {
         fs::create_dir(destination.parent().unwrap()).unwrap();
         assert!(!wav.path().starts_with(destination.parent().unwrap()));
         wav.publish(&destination).unwrap();
+        wav.discard();
         drop(stage);
         drop(wav);
         assert!(!folder.exists());

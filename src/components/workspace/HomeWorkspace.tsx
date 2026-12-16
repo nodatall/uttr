@@ -1436,7 +1436,6 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const { recordingStartedAt, recordingStoppedAt, clockNow } = sessionClock;
   const live = isLiveSession(sessionState.stage);
   const recording = sessionState.stage === "active";
-  const processing = isSessionProcessing(sessionState.stage);
   const meetingView = live ? "record" : selectedMeetingView;
   const showingHistory = meetingView !== "record";
   const preview = typeof meetingView === "object" ? meetingView : null;
@@ -1447,6 +1446,12 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     preview?.file_name,
   );
   const entry = saved?.entry;
+  // A committed WAV is playable while Stop still owns the speech workers.
+  const processing =
+    isSessionProcessing(sessionState.stage) ||
+    (sessionState.stage === "complete" &&
+      historyEntryId != null &&
+      (!saved || entry?.meeting?.transcript === "pending"));
 
   useEffect(() => {
     if (preview && saved && !entry && !saved.failed) showHistory();
@@ -1519,7 +1524,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   }, [live, selectView]);
 
   const handleStartSession = useCallback(async () => {
-    if (live || isStarting) {
+    if (live || processing || isStarting) {
       return;
     }
 
@@ -1554,7 +1559,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         },
       );
     }
-  }, [isStarting, live, screen, sessionState, t]);
+  }, [isStarting, live, processing, screen, sessionState, t]);
 
   const handleStopSession = useCallback(async () => {
     if (!live || isStopping) {

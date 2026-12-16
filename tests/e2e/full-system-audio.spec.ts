@@ -1510,7 +1510,7 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
   });
 
-  test("starts each new meeting timer at zero", async ({ page }) => {
+  test("starts each new meeting timer at zero", async ({ page }, testInfo) => {
     const state = createTestState(false, true);
     state.sessionWindowState = {
       stage: "active",
@@ -1542,6 +1542,28 @@ test.describe("full-system audio settings", () => {
       rawTranscriptText: null,
       historyEntryId: null,
     };
+    state.historyEntries = [
+      {
+        id: 42,
+        file_name: "session.wav",
+        timestamp: 1717200000,
+        saved: false,
+        title: "Session",
+        transcription_text: "",
+        post_processed_text: null,
+        post_process_prompt: null,
+        recording_source: "full_system_audio",
+        meeting: {
+          audio: "ready",
+          transcript: "pending",
+          summary: "pending",
+          video: "pending",
+        },
+      },
+    ];
+    state.meetingPlayback = {
+      42: { audio_path: "session.wav", video_path: null, turns: [] },
+    };
     await installBrowserMocks(page, state);
 
     await page.goto("/");
@@ -1551,6 +1573,17 @@ test.describe("full-system audio settings", () => {
       timeout: 10000,
     });
     await workspace.getByRole("button", { name: /^Stop$/i }).click();
+    await expect(
+      workspace.getByRole("button", { name: "Play recording" }),
+    ).toBeEnabled();
+    await expect(
+      workspace.getByRole("button", { name: /^Processing$/i }),
+    ).toBeDisabled();
+    await page.screenshot({ path: testInfo.outputPath("speech-pending.png") });
+    await page.evaluate(() => {
+      window.__testState.historyEntries[0].meeting!.transcript = "ready";
+      window.__historyUpdated(42);
+    });
     await expect(
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toBeVisible();
@@ -1605,6 +1638,16 @@ test.describe("full-system audio settings", () => {
         ),
       )
       .toBe("0:00");
+    await page.evaluate(() => {
+      const row = window.__testState.historyEntries[0];
+      row.meeting!.video = "ready";
+      row.meeting!.summary = "ready";
+      window.__historyUpdated(42);
+    });
+    await expect(
+      workspace.getByRole("button", { name: /^Stop$/i }),
+    ).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("next-meeting.png") });
   });
 
   test("shows saved session summary separately from the raw transcript", async ({

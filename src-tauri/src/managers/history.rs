@@ -12,7 +12,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
 use crate::audio_toolkit::save_wav_file;
-use crate::meeting_feed::MeetingRecording;
+
+mod meetings;
+pub(crate) use meetings::{MeetingJob, MeetingText};
 
 /// Database migrations for transcription history.
 /// Each migration is applied in order. The library tracks which migrations
@@ -50,6 +52,15 @@ static MIGRATIONS: &[M] = &[
         "CREATE INDEX IF NOT EXISTS transcription_history_dictation_timestamp_idx
             ON transcription_history (timestamp DESC, id ASC)
             WHERE recording_source != 'full_system_audio';",
+    ),
+    M::up(
+        "ALTER TABLE transcription_history ADD COLUMN meeting_status TEXT;
+         CREATE TABLE meeting_drafts (
+             file_name TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, title TEXT NOT NULL,
+             transcript TEXT NOT NULL, summary TEXT, prompt TEXT, status TEXT NOT NULL
+         );
+         CREATE INDEX unfinished_meetings ON transcription_history(id)
+            WHERE instr(meeting_status, 'pending') > 0;",
     ),
 ];
 
@@ -119,11 +130,7 @@ pub struct HistoryManager {
     app_handle: Option<AppHandle>,
     recordings_dir: PathBuf,
     db_path: PathBuf,
-}
-
-enum RecordingAudio<'a> {
-    Samples(&'a [f32]),
-    Staged(&'a crate::actions::MeetingWav),
+    meetings: std::sync::Mutex<std::collections::HashMap<i64, tokio::sync::watch::Sender<bool>>>,
 }
 
 impl HistoryManager {
@@ -143,10 +150,32 @@ impl HistoryManager {
             app_handle: Some(app_handle.clone()),
             recordings_dir,
             db_path,
+            meetings: Default::default(),
         };
 
         // Initialize database and run migrations synchronously
         manager.init_database()?;
+        match manager.interrupted_stages() {
+            Ok(paths) if !paths.is_empty() => {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                let paths = paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let message = format!(
+                    "Uttr found unfinished meeting audio. Check these folders for audio.wav or the raw 16 kHz mono recording in mixed.f32le.\n\n{paths}"
+                );
+                app_handle
+                    .dialog()
+                    .message(message)
+                    .title("Meeting interrupted")
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
+            Err(error) => log::warn!("Could not check for interrupted meeting audio: {error}"),
+            _ => {}
+        }
 
         Ok(manager)
     }
@@ -161,6 +190,7 @@ impl HistoryManager {
             app_handle: None,
             recordings_dir,
             db_path,
+            meetings: Default::default(),
         };
         manager.init_database()?;
         Ok(manager)
@@ -202,6 +232,9 @@ impl HistoryManager {
             debug!("Database already at latest version {}", version_after);
         }
 
+        if let Err(err) = self.recover_meetings(&mut conn) {
+            log::warn!("Could not finish interrupted meetings: {err}");
+        }
         Ok(())
     }
 
@@ -275,78 +308,14 @@ impl HistoryManager {
         post_process_prompt: Option<String>,
         recording_source: &str,
     ) -> Result<i64> {
-        self.save_recording(
-            None,
-            RecordingAudio::Samples(&audio_samples),
-            transcription_text,
-            post_processed_text,
-            post_process_prompt,
-            recording_source,
-        )
-        .await
-    }
-
-    pub(crate) async fn save_meeting(
-        &self,
-        recording: Option<MeetingRecording>,
-        audio: &crate::actions::MeetingWav,
-        transcription_text: String,
-        summary: Option<String>,
-        prompt: Option<String>,
-    ) -> Result<i64> {
-        self.save_recording(
-            recording,
-            RecordingAudio::Staged(audio),
-            transcription_text,
-            summary,
-            prompt,
-            "full_system_audio",
-        )
-        .await
-    }
-
-    async fn save_recording(
-        &self,
-        recording: Option<MeetingRecording>,
-        audio: RecordingAudio<'_>,
-        transcription_text: String,
-        post_processed_text: Option<String>,
-        post_process_prompt: Option<String>,
-        recording_source: &str,
-    ) -> Result<i64> {
         let timestamp = Utc::now().timestamp();
-        let file_name = match recording {
-            Some(recording) => format!("meeting-{}.wav", recording.id),
-            None => recording_file_name(timestamp),
-        };
+        let file_name = recording_file_name(timestamp);
         let title = self.format_timestamp_title(timestamp);
         if !self.recordings_dir.symlink_metadata()?.is_dir() {
             bail!("invalid recordings directory");
         }
         let file_path = self.recordings_dir.join(&file_name);
-        match audio {
-            RecordingAudio::Samples(samples) => save_wav_file(file_path.clone(), samples).await?,
-            RecordingAudio::Staged(wav) => wav.publish(&file_path)?,
-        }
-
-        #[cfg(target_os = "macos")]
-        if recording.is_some_and(|recording| recording.has_video) {
-            let folder = file_path.with_extension("");
-            let audio = file_path.clone();
-            let muxed = tokio::task::spawn_blocking(move || {
-                folder.symlink_metadata().is_ok_and(|m| m.is_dir())
-                    && folder
-                        .join("screen.mov")
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.is_file())
-                    && audio.symlink_metadata().is_ok_and(|m| m.is_file())
-                    && crate::meeting_feed::mux(&folder, &audio)
-            })
-            .await;
-            if !matches!(muxed, Ok(true)) {
-                log::warn!("Could not combine meeting tracks. Keeping original media.");
-            }
-        }
+        save_wav_file(file_path.clone(), &audio_samples).await?;
 
         // Save to database
         let entry_id = match self.save_to_database(
@@ -569,7 +538,7 @@ impl HistoryManager {
             "SELECT id, file_name, timestamp, saved,
                     substr(coalesce(nullif(post_processed_text, ''), transcription_text), 1, 400) AS display_text,
                     transcription_text != '' AS has_transcript,
-                    coalesce(post_processed_text, '') != '' AS has_summary
+                    coalesce(post_processed_text, '') != '' AS has_summary, meeting_status
              FROM transcription_history
              WHERE recording_source = 'full_system_audio' AND timestamp <= ?1
                AND (timestamp < ?1 OR id > ?2)
@@ -595,6 +564,7 @@ impl HistoryManager {
                 &row.get::<_, String>("file_name")?,
                 row.get("has_transcript")?,
                 row.get("has_summary")?,
+                row.get("meeting_status")?,
             );
             entries.push(history_preview(row, Some(status))?);
         }
@@ -605,7 +575,7 @@ impl HistoryManager {
     pub async fn get_history_entries(&self) -> Result<Vec<HistoryEntry>> {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source FROM transcription_history ORDER BY timestamp DESC"
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source, meeting_status FROM transcription_history ORDER BY timestamp DESC"
         )?;
 
         let rows = stmt.query_map([], |row| history_entry(row, &self.recordings_dir))?;
@@ -625,7 +595,7 @@ impl HistoryManager {
 
     fn get_latest_entry_with_conn(&self, conn: &Connection) -> Result<Option<HistoryEntry>> {
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source, meeting_status
              FROM transcription_history
              ORDER BY timestamp DESC
              LIMIT 1",
@@ -674,7 +644,7 @@ impl HistoryManager {
     pub async fn get_entry_by_id(&self, id: i64) -> Result<Option<HistoryEntry>> {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source
+            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source, meeting_status
              FROM transcription_history WHERE id = ?1",
         )?;
 
@@ -697,6 +667,12 @@ impl HistoryManager {
     }
 
     pub async fn delete_entry(&self, id: i64) -> Result<()> {
+        let writer = self.meetings.lock().unwrap().get(&id).cloned();
+        if let Some(cancel) = writer {
+            cancel.send_replace(true);
+            // Includes the feed fence, live summary and blocking native export.
+            cancel.closed().await;
+        }
         self.delete_entry_and_audio(id, false)
     }
 
@@ -824,6 +800,7 @@ fn history_entry(row: &rusqlite::Row<'_>, root: &Path) -> rusqlite::Result<Histo
     let recording_source: String = row.get("recording_source")?;
     let transcription_text: String = row.get("transcription_text")?;
     let post_processed_text: Option<String> = row.get("post_processed_text")?;
+    let status = row.get("meeting_status")?;
     let meeting = (recording_source == "full_system_audio").then(|| {
         meeting_status(
             root,
@@ -832,6 +809,7 @@ fn history_entry(row: &rusqlite::Row<'_>, root: &Path) -> rusqlite::Result<Histo
             post_processed_text
                 .as_ref()
                 .is_some_and(|text| !text.is_empty()),
+            status,
         )
     });
     Ok(HistoryEntry {
@@ -891,6 +869,7 @@ fn meeting_status(
     file_name: &str,
     has_transcript: bool,
     has_summary: bool,
+    persisted: Option<String>,
 ) -> MeetingStatus {
     let (audio, video) = meeting_media(root, file_name);
     let part = |ready: bool| {
@@ -900,6 +879,15 @@ fn meeting_status(
             MeetingPart::Unavailable
         }
     };
+    if let Some(mut status) =
+        persisted.and_then(|json| serde_json::from_str::<MeetingStatus>(&json).ok())
+    {
+        status.audio = part(audio.is_some());
+        if video.is_some() || status.video == MeetingPart::Ready {
+            status.video = part(video.is_some());
+        }
+        return status;
+    }
     MeetingStatus {
         audio: part(audio.is_some()),
         video: part(video.is_some()),
@@ -965,9 +953,15 @@ fn read_meeting_turns(file: File) -> Vec<MeetingTurn> {
 }
 
 pub(crate) fn meeting_folder(recordings_dir: &Path, file_name: &str) -> Option<PathBuf> {
+    meeting_uuid(file_name)?;
+    Some(recordings_dir.join(file_name.strip_suffix(".wav")?))
+}
+
+fn meeting_uuid(file_name: &str) -> Option<Uuid> {
     let stem = file_name.strip_suffix(".wav")?;
     let id = stem.strip_prefix("meeting-")?;
-    (Uuid::parse_str(id).ok()?.to_string() == id).then(|| recordings_dir.join(stem))
+    let uuid = Uuid::parse_str(id).ok()?;
+    (uuid.to_string() == id).then_some(uuid)
 }
 
 fn recording_file_name(timestamp: i64) -> String {
@@ -978,6 +972,28 @@ fn recording_file_name(timestamp: i64) -> String {
 mod tests {
     use super::*;
     use rusqlite::{params, Connection};
+
+    fn save_meeting(
+        manager: &std::sync::Arc<HistoryManager>,
+        audio: &crate::actions::MeetingWav,
+        transcript: &str,
+    ) -> Result<i64> {
+        let text = MeetingText {
+            transcript: transcript.into(),
+            summary: None,
+            prompt: None,
+        };
+        let status = MeetingStatus {
+            audio: MeetingPart::Ready,
+            transcript: MeetingPart::Pending,
+            summary: MeetingPart::Unavailable,
+            video: MeetingPart::Unavailable,
+        };
+        let job =
+            manager.publish_meeting(audio, &text, status, &tokio::sync::watch::channel(false).0)?;
+        job.finish_speech(&text, MeetingPart::Unavailable, MeetingPart::Unavailable)?;
+        Ok(job.id)
+    }
 
     fn setup_conn() -> Connection {
         let conn = Connection::open_in_memory().expect("open in-memory db");
@@ -991,7 +1007,8 @@ mod tests {
                 transcription_text TEXT NOT NULL,
                 post_processed_text TEXT,
                 post_process_prompt TEXT,
-                recording_source TEXT NOT NULL DEFAULT 'dictation'
+                recording_source TEXT NOT NULL DEFAULT 'dictation',
+                meeting_status TEXT
             );",
         )
         .expect("create transcription_history table");
@@ -1117,17 +1134,9 @@ mod tests {
     #[tokio::test]
     async fn meeting_without_feed_uses_local_audio_independently_of_star_and_text() {
         let root = tempfile::tempdir().unwrap();
-        let manager = HistoryManager::new_for_test(root.path()).unwrap();
-        let id = manager
-            .save_meeting(
-                None,
-                &crate::actions::MeetingWav::test_audio(&[0.1; 1600]),
-                String::new(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+        let manager = std::sync::Arc::new(HistoryManager::new_for_test(root.path()).unwrap());
+        let wav = crate::actions::MeetingWav::test_audio(root.path(), Uuid::new_v4(), &[0.1; 1600]);
+        let id = save_meeting(&manager, &wav, "").unwrap();
         let status = MeetingStatus {
             audio: MeetingPart::Ready,
             transcript: MeetingPart::Unavailable,
@@ -1296,7 +1305,7 @@ mod tests {
     #[tokio::test]
     async fn meeting_insert_failure_preserves_audio_and_feed_for_recovery() {
         let root = tempfile::tempdir().unwrap();
-        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let manager = std::sync::Arc::new(HistoryManager::new_for_test(root.path()).unwrap());
         let feed =
             crate::meeting_feed::MeetingFeed::start(&manager.recordings_dir, 0, None).unwrap();
         feed.finish(false);
@@ -1305,16 +1314,9 @@ mod tests {
             .unwrap()
             .execute("DROP TABLE transcription_history", [])
             .unwrap();
-        assert!(manager
-            .save_meeting(
-                Some(feed.recording()),
-                &crate::actions::MeetingWav::test_audio(&[0.2; 1600]),
-                "meeting".into(),
-                None,
-                None
-            )
-            .await
-            .is_err());
+        let wav =
+            crate::actions::MeetingWav::test_audio(root.path(), feed.recording().id, &[0.2; 1600]);
+        assert!(save_meeting(&manager, &wav, "meeting").is_err());
         let audio = feed.folder.with_extension("wav");
         assert_eq!(hound::WavReader::open(audio).unwrap().duration(), 1600);
         assert!(feed.folder.join("events.jsonl").exists());
@@ -1324,7 +1326,7 @@ mod tests {
     #[tokio::test]
     async fn meeting_deletion_requires_an_exact_name_and_never_follows_links() {
         let root = tempfile::tempdir().unwrap();
-        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let manager = std::sync::Arc::new(HistoryManager::new_for_test(root.path()).unwrap());
         let feed =
             crate::meeting_feed::MeetingFeed::start(&manager.recordings_dir, 0, None).unwrap();
         feed.finish(false);
@@ -1332,28 +1334,11 @@ mod tests {
         fs::write(&unrelated, b"keep").unwrap();
         let audio = feed.folder.with_extension("wav");
         std::os::unix::fs::symlink(&unrelated, &audio).unwrap();
-        assert!(manager
-            .save_meeting(
-                Some(feed.recording()),
-                &crate::actions::MeetingWav::test_audio(&[0.2]),
-                "meeting".into(),
-                None,
-                None
-            )
-            .await
-            .is_err());
+        let wav = crate::actions::MeetingWav::test_audio(root.path(), feed.recording().id, &[0.2]);
+        assert!(save_meeting(&manager, &wav, "meeting").is_err());
         fs::remove_file(&audio).unwrap();
 
-        let id = manager
-            .save_meeting(
-                Some(feed.recording()),
-                &crate::actions::MeetingWav::test_audio(&[0.2]),
-                "meeting".into(),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+        let id = save_meeting(&manager, &wav, "meeting").unwrap();
         let conn = manager.get_connection().unwrap();
         for invalid in ["../unrelated.wav", "meeting-unknown.wav"] {
             conn.execute(

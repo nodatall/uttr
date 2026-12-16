@@ -20,7 +20,9 @@ use crate::managers::full_system_audio::{
     FullSystemSessionStopResult, FullSystemSessionTranscriptionSamples,
     FullSystemTranscriptionSource, FullSystemTranscriptionSourceSamples,
 };
-use crate::managers::history::HistoryManager;
+use crate::managers::history::{
+    HistoryManager, MeetingJob, MeetingPart, MeetingStatus, MeetingText,
+};
 use crate::managers::model::is_cloud_model_id;
 use crate::managers::transcription::{
     is_accidental_fn_tap, DictationPass, DictationRequestContext, DictationTranscription,
@@ -176,6 +178,9 @@ struct FullSystemLiveRuntime {
     summary_provider: Mutex<Option<String>>,
     summary_error: Mutex<Option<String>>,
     summary_disabled: AtomicBool,
+    summary_task: Mutex<Option<JoinHandle<()>>>,
+    summarized_chunks: AtomicU64,
+    cancel: tokio::sync::watch::Sender<bool>,
     pending: Mutex<VecDeque<FullSystemSessionTranscriptionSamples>>,
     audio_failed: AtomicBool,
     audio_pending: tokio::sync::Notify,
@@ -204,6 +209,9 @@ impl FullSystemLiveRuntime {
             summary_provider: Mutex::new(None),
             summary_error: Mutex::new(None),
             summary_disabled: AtomicBool::new(false),
+            summary_task: Mutex::new(None),
+            summarized_chunks: AtomicU64::new(0),
+            cancel: tokio::sync::watch::channel(false).0,
             pending: Mutex::new(VecDeque::new()),
             audio_failed: AtomicBool::new(false),
             audio_pending: tokio::sync::Notify::new(),
@@ -235,17 +243,6 @@ struct FullSystemLiveSession {
     runtime: Arc<FullSystemLiveRuntime>,
     capture_handle: JoinHandle<()>,
     worker_handle: JoinHandle<()>,
-}
-
-struct FullSystemLiveFinal {
-    recording: Option<crate::meeting_feed::MeetingRecording>,
-    transcript_text: String,
-    summary_text: Option<String>,
-    summary_provider: Option<String>,
-    audio: MeetingWav,
-    chunk_count: u64,
-    final_transcription_timed_out: bool,
-    final_transcription_failed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2076,64 +2073,141 @@ fn close_meeting_audio(runtime: &FullSystemLiveRuntime) -> anyhow::Result<Meetin
         .close(minimum, cutoff)
 }
 
-fn snapshot_full_system_live_runtime(
-    runtime: &FullSystemLiveRuntime,
-    audio: MeetingWav,
-) -> Option<FullSystemLiveFinal> {
-    let transcript_text = runtime.transcript_text.lock().unwrap().clone();
-    let summary_text = runtime.summary_text.lock().unwrap().clone();
-    let summary_provider = runtime.summary_provider.lock().unwrap().clone();
-    let recording = runtime.feed.as_ref().map(MeetingFeed::recording);
-    let chunk_count = runtime.chunk_count.load(Ordering::Relaxed);
-
-    if transcript_text.trim().is_empty() && audio.is_empty() {
-        audio.discard();
-        return None;
+impl FullSystemLiveRuntime {
+    fn meeting_text(&self) -> MeetingText {
+        // A summary completed after an earlier speech error may have replaced
+        // its notice. Keep the warning in the saved text in either order.
+        if self.final_transcription_timed_out.load(Ordering::Relaxed) {
+            mark_full_system_live_transcription_failure(self, true);
+        } else if self.final_transcription_failed.load(Ordering::Relaxed) {
+            mark_full_system_live_transcription_failure(self, false);
+        }
+        MeetingText {
+            transcript: self.transcript_text.lock().unwrap().clone(),
+            summary: self.summary_text.lock().unwrap().clone(),
+            prompt: Some(format!(
+                "Live session summary via {} after {} chunk(s)",
+                self.summary_provider
+                    .lock()
+                    .unwrap()
+                    .as_deref()
+                    .unwrap_or("live summary"),
+                self.chunk_count.load(Ordering::Relaxed)
+            )),
+        }
     }
 
-    Some(FullSystemLiveFinal {
-        recording,
-        transcript_text,
-        summary_text,
-        summary_provider,
-        audio,
-        chunk_count,
-        final_transcription_timed_out: runtime
-            .final_transcription_timed_out
-            .load(Ordering::Relaxed),
-        final_transcription_failed: runtime.final_transcription_failed.load(Ordering::Relaxed),
-    })
+    fn speech_failed(&self) -> bool {
+        self.final_transcription_timed_out.load(Ordering::Relaxed)
+            || self.final_transcription_failed.load(Ordering::Relaxed)
+    }
+
+    fn summary_status(&self) -> MeetingPart {
+        if self.transcript_text.lock().unwrap().trim().is_empty() {
+            MeetingPart::Unavailable
+        } else if self.summarized_chunks.load(Ordering::Acquire)
+            == self.chunk_count.load(Ordering::Relaxed)
+            && self.summary_provider.lock().unwrap().is_some()
+        {
+            MeetingPart::Ready
+        } else if self.summary_disabled.load(Ordering::Relaxed) {
+            MeetingPart::Failed
+        } else {
+            MeetingPart::Pending
+        }
+    }
 }
 
-fn should_persist_full_system_live_final(live_final: &FullSystemLiveFinal) -> bool {
-    live_final
-        .recording
-        .is_some_and(|recording| recording.has_video)
-        || !live_final.transcript_text.trim().is_empty()
-        || ((live_final.final_transcription_timed_out || live_final.final_transcription_failed)
-            && !live_final.audio.is_empty())
+// Both tracks may be the first to qualify. Cache even a failed publication:
+// only restart recovery may finish a journaled insertion.
+struct MeetingPublication<'a> {
+    history: &'a Arc<HistoryManager>,
+    audio: &'a MeetingWav,
+    runtime: &'a FullSystemLiveRuntime,
+    job: OnceLock<anyhow::Result<Arc<MeetingJob>>>,
 }
 
-async fn persist_full_system_live_final(
-    history_manager: &HistoryManager,
-    live_final: &FullSystemLiveFinal,
-) -> anyhow::Result<i64> {
-    history_manager
-        .save_meeting(
-            live_final.recording,
-            &live_final.audio,
-            live_final.transcript_text.clone(),
-            live_final.summary_text.clone(),
-            Some(format!(
-                "Live session summary via {} after {} chunk(s)",
-                live_final
-                    .summary_provider
-                    .clone()
-                    .unwrap_or_else(|| "live summary".to_string()),
-                live_final.chunk_count
-            )),
-        )
-        .await
+impl MeetingPublication<'_> {
+    fn publish_if_ready(&self, app: Option<&AppHandle>) {
+        let runtime = self.runtime;
+        if self.job.get().is_some() {
+            return;
+        }
+        let video = runtime
+            .feed
+            .as_ref()
+            .is_some_and(|feed| feed.recording().has_video);
+        if !video
+            && runtime.transcript_text.lock().unwrap().trim().is_empty()
+            && (!runtime.speech_failed() || self.audio.is_empty())
+        {
+            return;
+        }
+        self.job.get_or_init(|| {
+            let status = MeetingStatus {
+                audio: MeetingPart::Ready,
+                transcript: MeetingPart::Pending,
+                summary: runtime.summary_status(),
+                video: if video {
+                    MeetingPart::Pending
+                } else if runtime.screen_requested {
+                    MeetingPart::Failed
+                } else {
+                    MeetingPart::Unavailable
+                },
+            };
+            let text = runtime.meeting_text();
+            let job = self
+                .history
+                .publish_meeting(self.audio, &text, status, &runtime.cancel)?;
+            if let Some(app) = app {
+                // This is the last session event. Detail refreshes carry only
+                // the durable ID, including while a newer meeting is active.
+                emit_session_window_state(
+                    app,
+                    session_window_state_payload(
+                        FullSystemProgressStage::Complete,
+                        None,
+                        None,
+                        Some(job.id),
+                    ),
+                );
+            }
+            if video {
+                let export = job.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = export.export() {
+                        warn!("Could not finalize meeting video: {error}");
+                    }
+                });
+            }
+            Ok(job)
+        });
+    }
+}
+
+async fn finish_meeting_summary(
+    app: AppHandle,
+    runtime: Arc<FullSystemLiveRuntime>,
+    job: Arc<MeetingJob>,
+) {
+    let live = runtime.summary_task.lock().unwrap().take();
+    if let Some(task) = live {
+        let _ = task.await;
+    }
+    if job.cancelled() {
+        return;
+    }
+    if runtime.summary_status() == MeetingPart::Pending {
+        update_meeting_summary(&app, &runtime, true).await;
+    }
+    let status = match runtime.summary_status() {
+        MeetingPart::Pending => MeetingPart::Failed,
+        other => other,
+    };
+    if let Err(error) = job.finish_summary(&runtime.meeting_text(), status) {
+        warn!("Could not save meeting summary: {error}");
+    }
 }
 
 fn trim_after_stop(
@@ -3321,21 +3395,7 @@ async fn settle_live_transcription(
     transcription_timeout: Option<Duration>,
 ) -> bool {
     let chunk_index = runtime.chunk_count.load(Ordering::Relaxed) + 1;
-    if is_final_chunk {
-        emit_session_window_state(
-            app,
-            SessionWindowStatePayload {
-                stage: "transcribing".to_string(),
-                title: "Preparing summary".to_string(),
-                subtitle: "Finishing the final audio chunk.".to_string(),
-                progress_label: "Transcribing final chunk".to_string(),
-                progress_value: 0.72,
-                summary_text: runtime.summary_text.lock().unwrap().clone(),
-                raw_transcript_text: None,
-                history_entry_id: None,
-            },
-        );
-    } else if !runtime.stop_requested.load(Ordering::Relaxed) {
+    if !is_final_chunk && !runtime.stop_requested.load(Ordering::Relaxed) {
         emit_session_window_state(
             app,
             SessionWindowStatePayload {
@@ -3351,16 +3411,27 @@ async fn settle_live_transcription(
         );
     }
 
-    let transcription_task = transcription_task.unwrap_or_else(|| {
-        spawn_full_system_live_transcription_task(Arc::clone(tm), chunk.clone(), chunk_index)
-    });
+    let transcription_task = match transcription_task {
+        Some(task) => task,
+        None if *runtime.cancel.borrow() => return false,
+        None => spawn_full_system_live_transcription_task(Arc::clone(tm), chunk, chunk_index),
+    };
     let (transcription_result, timed_out) = if let Some(timeout_duration) = transcription_timeout {
-        match timeout(
-            timeout_duration,
-            await_full_system_live_transcription_task(&transcription_task),
-        )
-        .await
-        {
+        let mut cancel = runtime.cancel.subscribe();
+        let result = tokio::select! {
+            biased;
+            _ = async { let _ = cancel.wait_for(|cancelled| *cancelled).await; } => {
+                let mut task = transcription_task.lock().await;
+                task.abort();
+                let _ = (&mut *task).await;
+                return false;
+            }
+            result = timeout(
+                timeout_duration,
+                await_full_system_live_transcription_task(&transcription_task),
+            ) => result,
+        };
+        match result {
             Ok(result) => (result, false),
             Err(_) => {
                 reap_full_system_live_transcription_task(Arc::clone(&transcription_task));
@@ -3392,21 +3463,7 @@ async fn settle_live_transcription(
                 "Live transcription failed for chunk {}: {}",
                 chunk_index, error
             ));
-            if is_final_chunk {
-                emit_session_window_state(
-                    app,
-                    SessionWindowStatePayload {
-                        stage: "processing".to_string(),
-                        title: "Preparing summary".to_string(),
-                        subtitle: "Unable to transcribe the final audio chunk.".to_string(),
-                        progress_label: "Processing".to_string(),
-                        progress_value: 0.88,
-                        summary_text: runtime.summary_error.lock().unwrap().clone(),
-                        raw_transcript_text: None,
-                        history_entry_id: None,
-                    },
-                );
-            } else if !runtime.stop_requested.load(Ordering::Relaxed) {
+            if !is_final_chunk && !runtime.stop_requested.load(Ordering::Relaxed) {
                 emit_live_session_summary_state(
                     app,
                     runtime.chunk_count.load(Ordering::Relaxed),
@@ -3438,26 +3495,29 @@ async fn update_meeting_summary(
     runtime: &FullSystemLiveRuntime,
     is_final_chunk: bool,
 ) {
-    let transcript_so_far = runtime.transcript_text.lock().unwrap().clone();
+    let (transcript_so_far, completed_chunk) = {
+        let text = runtime.transcript_text.lock().unwrap();
+        (text.clone(), runtime.chunk_count.load(Ordering::Relaxed))
+    };
     if transcript_so_far.trim().is_empty() || runtime.summary_disabled.load(Ordering::Relaxed) {
         return;
     }
-    let completed_chunk = runtime.chunk_count.load(Ordering::Relaxed);
-    if is_final_chunk {
-        emit_session_window_state(
-            app,
-            SessionWindowStatePayload {
-                stage: "processing".to_string(),
-                title: "Preparing summary".to_string(),
-                subtitle: "Updating the final summary.".to_string(),
-                progress_label: "Summarizing final chunk".to_string(),
-                progress_value: 0.88,
-                summary_text: runtime.summary_text.lock().unwrap().clone(),
-                raw_transcript_text: None,
-                history_entry_id: None,
-            },
-        );
-    } else if !runtime.stop_requested.load(Ordering::Relaxed) {
+
+    fn while_live(runtime: &FullSystemLiveRuntime, is_final_chunk: bool, emit: impl FnOnce()) {
+        if is_final_chunk {
+            return;
+        }
+        // Serialize the last live notification with removal of this runtime.
+        let active = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|session| std::ptr::eq(session.runtime.as_ref(), runtime))
+            && !runtime.stop_requested.load(Ordering::Relaxed)
+        {
+            emit();
+        }
+    }
+    while_live(runtime, is_final_chunk, || {
         emit_session_window_state(
             app,
             SessionWindowStatePayload {
@@ -3471,39 +3531,32 @@ async fn update_meeting_summary(
                 history_entry_id: None,
             },
         );
-    }
+    });
 
     let previous_summary = runtime.summary_text.lock().unwrap().clone();
-    match summarize_live_session_with_timeout(
-        app,
-        &transcript_so_far,
-        previous_summary,
-        completed_chunk,
-    )
-    .await
-    {
+    let mut cancel = runtime.cancel.subscribe();
+    let result = tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => return,
+        result = summarize_live_session_with_timeout(
+            app,
+            &transcript_so_far,
+            previous_summary,
+            completed_chunk,
+        ) => result,
+    };
+    match result {
         Ok(result) => {
             let summary = result.summary;
             *runtime.summary_text.lock().unwrap() = Some(summary.clone());
             *runtime.summary_provider.lock().unwrap() = Some(result.provider_label);
             *runtime.summary_error.lock().unwrap() = None;
-            if is_final_chunk {
-                emit_session_window_state(
-                    app,
-                    SessionWindowStatePayload {
-                        stage: "processing".to_string(),
-                        title: "Preparing summary".to_string(),
-                        subtitle: "Saving the session.".to_string(),
-                        progress_label: "Saving".to_string(),
-                        progress_value: 0.92,
-                        summary_text: Some(summary),
-                        raw_transcript_text: None,
-                        history_entry_id: None,
-                    },
-                );
-            } else if !runtime.stop_requested.load(Ordering::Relaxed) {
-                emit_live_session_summary_state(app, completed_chunk, Some(summary), None);
-            }
+            runtime
+                .summarized_chunks
+                .store(completed_chunk, Ordering::Release);
+            while_live(runtime, is_final_chunk, || {
+                emit_live_session_summary_state(app, completed_chunk, Some(summary), None)
+            });
         }
         Err(error) => {
             let message = friendly_live_summary_error(&error);
@@ -3511,28 +3564,14 @@ async fn update_meeting_summary(
                 runtime.summary_disabled.store(true, Ordering::Relaxed);
             }
             *runtime.summary_error.lock().unwrap() = Some(message.clone());
-            if is_final_chunk {
-                emit_session_window_state(
-                    app,
-                    SessionWindowStatePayload {
-                        stage: "processing".to_string(),
-                        title: "Preparing summary".to_string(),
-                        subtitle: "Saving the session without a final summary update.".to_string(),
-                        progress_label: "Saving".to_string(),
-                        progress_value: 0.92,
-                        summary_text: runtime.summary_text.lock().unwrap().clone(),
-                        raw_transcript_text: None,
-                        history_entry_id: None,
-                    },
-                );
-            } else if !runtime.stop_requested.load(Ordering::Relaxed) {
+            while_live(runtime, is_final_chunk, || {
                 emit_live_session_summary_state(
                     app,
                     completed_chunk,
                     runtime.summary_text.lock().unwrap().clone(),
                     Some(message),
                 );
-            }
+            });
         }
     }
 }
@@ -3818,7 +3857,6 @@ fn start_full_system_live_session(
         }
     });
     let worker_handle = tauri::async_runtime::spawn(async move {
-        let mut summary: Option<JoinHandle<()>> = None;
         let mut last_summary = Instant::now();
         let mut summarized = 0;
         while !worker_runtime.stop_requested.load(Ordering::Relaxed) {
@@ -3896,7 +3934,11 @@ fn start_full_system_live_session(
             let completed = worker_runtime.chunk_count.load(Ordering::Relaxed);
             if completed > summarized
                 && last_summary.elapsed() >= FULL_SYSTEM_LIVE_SUMMARY_INTERVAL
-                && summary
+                && !worker_runtime.stop_requested.load(Ordering::Relaxed)
+                && worker_runtime
+                    .summary_task
+                    .lock()
+                    .unwrap()
                     .as_ref()
                     .is_none_or(|handle| handle.inner().is_finished())
             {
@@ -3904,19 +3946,16 @@ fn start_full_system_live_session(
                 summarized = completed;
                 let app = worker_app.clone();
                 let runtime = worker_runtime.clone();
-                summary = Some(tauri::async_runtime::spawn(async move {
-                    update_meeting_summary(&app, &runtime, false).await;
-                }));
+                *worker_runtime.summary_task.lock().unwrap() =
+                    Some(tauri::async_runtime::spawn(async move {
+                        update_meeting_summary(&app, &runtime, false).await;
+                    }));
             }
             let _ = timeout(
                 FULL_SYSTEM_LIVE_CHUNK_POLL_INTERVAL,
                 worker_runtime.audio_pending.notified(),
             )
             .await;
-        }
-        if let Some(summary) = summary {
-            summary.abort();
-            let _ = summary.await;
         }
     });
 
@@ -3998,15 +4037,16 @@ async fn finish_full_system_live_session(
     binding_id: &str,
     tail_samples: Option<FullSystemSessionTranscriptionSamples>,
     tm: Arc<TranscriptionManager>,
-) -> anyhow::Result<Option<FullSystemLiveFinal>> {
+    history: &Arc<HistoryManager>,
+) -> anyhow::Result<bool> {
     let session = {
         let mut guard = FULL_SYSTEM_LIVE_SESSION.lock().unwrap();
         let Some(session) = guard.take() else {
-            return Ok(None);
+            return Ok(false);
         };
         if session.binding_id != binding_id {
             *guard = Some(session);
-            return Ok(None);
+            return Ok(false);
         }
         session
     };
@@ -4034,20 +4074,31 @@ async fn finish_full_system_live_session(
     })
     .await??;
 
+    let publication = MeetingPublication {
+        runtime: &session.runtime,
+        audio: &audio,
+        history,
+        job: OnceLock::new(),
+    };
+    publication.publish_if_ready(Some(app));
+
     // Each source settles its original in-flight request before reading its
     // own tail, one bounded phrase at a time.
     let settle_track = async |source| loop {
+        // Always take the original handle, even if deletion arrived before
+        // this track was first polled. settle_live_transcription joins it.
         let item = match take_final_chunk(&session.runtime, source) {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(err) => {
                 warn!("Could not read queued meeting phrase ({:?})", err.kind());
                 mark_full_system_live_transcription_failure(&session.runtime, false);
+                publication.publish_if_ready(Some(app));
                 break;
             }
         };
         let timeout = full_system_live_final_chunk_timeout(&item.chunk);
-        if !settle_live_transcription(
+        let keep_going = settle_live_transcription(
             app,
             &session.runtime,
             &tm,
@@ -4056,8 +4107,9 @@ async fn finish_full_system_live_session(
             item.transcription_task,
             Some(timeout),
         )
-        .await
-        {
+        .await;
+        publication.publish_if_ready(Some(app));
+        if !keep_going || *session.runtime.cancel.borrow() {
             break;
         }
     };
@@ -4066,37 +4118,57 @@ async fn finish_full_system_live_session(
         settle_track(FullSystemTranscriptionSource::SystemAudio),
     )
     .await;
-    update_meeting_summary(app, &session.runtime, true).await;
-    if session
-        .runtime
-        .final_transcription_timed_out
-        .load(Ordering::Relaxed)
-    {
-        mark_full_system_live_transcription_failure(&session.runtime, true);
-    } else if session
-        .runtime
-        .final_transcription_failed
-        .load(Ordering::Relaxed)
-    {
-        mark_full_system_live_transcription_failure(&session.runtime, false);
-    }
-    let runtime = session.runtime;
-    Ok(tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = snapshot_full_system_live_runtime(&runtime, audio);
-        let discard = !snapshot
-            .as_ref()
-            .is_some_and(should_persist_full_system_live_final);
-        if discard {
-            if let Some(live_final) = &snapshot {
-                live_final.audio.discard();
-            }
-        }
+    let discard = publication.job.get().is_none();
+    let runtime = session.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
         if let Some(feed) = &runtime.feed {
             feed.finish(discard);
         }
-        snapshot
     })
-    .await?)
+    .await?;
+    let Some(job) = publication.job.into_inner() else {
+        audio.discard();
+        emit_session_window_state(
+            app,
+            session_window_state_payload(
+                FullSystemProgressStage::Complete,
+                Some("No transcript was captured for this session.".into()),
+                None,
+                None,
+            ),
+        );
+        return Ok(true);
+    };
+    let job = job?;
+    audio.cleanup();
+    let runtime = session.runtime;
+    let summary = runtime.summary_status();
+    let text = runtime.meeting_text();
+    let transcript = if runtime.speech_failed() {
+        MeetingPart::Failed
+    } else if text.transcript.trim().is_empty() {
+        MeetingPart::Unavailable
+    } else {
+        MeetingPart::Ready
+    };
+    if job.cancelled() {
+        let task = runtime.summary_task.lock().unwrap().take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    } else {
+        match job.finish_speech(&text, transcript, summary) {
+            Ok(true) if summary == MeetingPart::Pending => {
+                tauri::async_runtime::spawn(finish_meeting_summary(app.clone(), runtime, job));
+            }
+            Err(error) => {
+                warn!("Could not save final meeting transcript: {error}");
+                let _ = app.emit("transcription-error", MEETING_STORAGE_ERROR);
+            }
+            _ => {}
+        }
+    }
+    Ok(true)
 }
 
 fn cancel_incremental_for_completion(
@@ -5814,6 +5886,7 @@ impl ShortcutAction for FullSystemTranscribeAction {
                 &live_binding_id,
                 live_tail_samples,
                 Arc::clone(&live_tm),
+                &live_hm,
             )
             .await;
             let Ok(result) = result else {
@@ -5835,63 +5908,7 @@ impl ShortcutAction for FullSystemTranscribeAction {
                 ui_guard.suppress();
                 return;
             };
-            if let Some(live_final) = result {
-                if !should_persist_full_system_live_final(&live_final) {
-                    debug!("Live full-system session stopped without transcript text");
-                    emit_session_window_state(
-                        &live_app,
-                        session_window_state_payload(
-                            FullSystemProgressStage::Complete,
-                            Some("No transcript was captured for this session.".to_string()),
-                            None,
-                            None,
-                        ),
-                    );
-                    change_tray_icon(&live_app, TrayIconState::Idle);
-                    ui_guard.suppress();
-                    return;
-                }
-
-                if live_final.transcript_text.trim().is_empty()
-                    && (live_final.final_transcription_timed_out
-                        || live_final.final_transcription_failed)
-                {
-                    let failure_kind = if live_final.final_transcription_timed_out {
-                        "final transcription timeout"
-                    } else {
-                        "transcription failure"
-                    };
-                    warn!(
-                        "Saving full-system session audio without transcript after {}",
-                        failure_kind
-                    );
-                }
-
-                match persist_full_system_live_final(&live_hm, &live_final).await {
-                    Ok(history_entry_id) => {
-                        emit_session_window_state(
-                            &live_app,
-                            session_window_state_payload(
-                                FullSystemProgressStage::Complete,
-                                live_final.summary_text.clone(),
-                                Some(live_final.transcript_text.clone()),
-                                Some(history_entry_id),
-                            ),
-                        );
-                    }
-                    Err(error) => {
-                        warn!("Failed to save live full-system session: {}", error);
-                        emit_session_window_state(
-                            &live_app,
-                            session_window_state_payload(
-                                FullSystemProgressStage::Complete,
-                                Some(format!("Session could not be saved: {}", error)),
-                                Some(live_final.transcript_text.clone()),
-                                None,
-                            ),
-                        );
-                    }
-                }
+            if result {
                 change_tray_icon(&live_app, TrayIconState::Idle);
                 ui_guard.suppress();
                 return;
@@ -6092,21 +6109,19 @@ mod tests {
         is_effectively_silent_full_system_source_audio, is_supported_post_process_model,
         mark_full_system_live_transcription_failure,
         meeting_speech::LIMIT as FULL_SYSTEM_LIVE_CHUNK_SAMPLES, normalize_live_summary_output,
-        parse_meeting_summary_state, persist_full_system_live_final,
-        persist_with_cancellation_rollback, publish_new_ask_selection_session_if_active,
+        parse_meeting_summary_state, persist_with_cancellation_rollback,
+        publish_new_ask_selection_session_if_active,
         publish_transcription_error_if_operation_active, quick_dictation_ui_restore_is_current,
         reap_full_system_live_transcription_task, release_dictation_operation,
         render_meeting_summary_markdown, resolved_post_process_system_prompt,
         select_preferred_groq_model, should_pause_live_summaries,
-        should_persist_full_system_live_final,
         should_refresh_microphone_stream_after_suspected_no_input, should_restore_meeting_ui,
-        snapshot_full_system_live_runtime, take_next_full_system_live_chunk,
-        transcribe_full_system_live_chunk_sources_with, transcription_timeout_for_samples,
-        update_ask_selection_session, CompletionOwner, FullSystemFinalizationBarrier,
-        FullSystemLiveChunk, FullSystemLiveInFlightChunk, FullSystemLiveRuntime,
-        FullSystemLiveSessionStatus, FullSystemLiveTranscriptionTask, LabeledTranscriptSegment,
-        TranscriptionCompletionContext, TranscriptionCompletionMode, ACTION_MAP,
-        ACTIVE_QUICK_DICTATION_UI_OPERATION,
+        take_next_full_system_live_chunk, transcribe_full_system_live_chunk_sources_with,
+        transcription_timeout_for_samples, update_ask_selection_session, CompletionOwner,
+        FullSystemFinalizationBarrier, FullSystemLiveChunk, FullSystemLiveInFlightChunk,
+        FullSystemLiveRuntime, FullSystemLiveSessionStatus, FullSystemLiveTranscriptionTask,
+        LabeledTranscriptSegment, TranscriptionCompletionContext, TranscriptionCompletionMode,
+        ACTION_MAP, ACTIVE_QUICK_DICTATION_UI_OPERATION,
     };
     use crate::app_context::AppContextSnapshot;
     use crate::managers::full_system_audio::{
@@ -6496,14 +6511,7 @@ mod tests {
         let stopped_meeting_id = coordinator.request_meeting_stop();
         assert_eq!(stopped_meeting_id, meeting_id);
         coordinator.assert_duplicate_stop_is_ignored();
-        let live_final = snapshot_full_system_live_runtime(
-            &runtime,
-            super::close_meeting_audio(&runtime).unwrap(),
-        )
-        .expect("snapshot meeting");
-        let meeting_history_id = persist_full_system_live_final(&history_manager, &live_final)
-            .await
-            .expect("persist stopped meeting");
+        let meeting_history_id = publish_test_meeting(&history_manager, &runtime);
         coordinator.notify_meeting_finished(stopped_meeting_id);
 
         let entries = history_manager
@@ -7529,27 +7537,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn meeting_audio_is_private_until_first_qualifying_result_and_playable_before_tail() {
+        for result in ["empty", "silent", "timeout", "failed", "speech"] {
+            let root = tempfile::tempdir().unwrap();
+            let history = Arc::new(HistoryManager::new_for_test(root.path()).unwrap());
+            let runtime = FullSystemLiveRuntime::new();
+            if result != "empty" {
+                seed_mix(&runtime, vec![0.2; 1600]);
+            }
+            let audio = super::close_meeting_audio(&runtime).unwrap();
+            let publication = super::MeetingPublication {
+                history: &history,
+                audio: &audio,
+                runtime: &runtime,
+                job: Default::default(),
+            };
+            publication.publish_if_ready(None);
+            assert!(publication.job.get().is_none());
+            assert!(history.get_history_entries().await.unwrap().is_empty());
+            match result {
+                "empty" | "timeout" | "failed" => {
+                    mark_full_system_live_transcription_failure(&runtime, result == "timeout")
+                }
+                "speech" => {
+                    commit_full_system_live_transcription_segments(
+                        &runtime,
+                        &[LabeledTranscriptSegment {
+                            start_ns: 0,
+                            end_ns: 1_000_000,
+                            approximate: true,
+                            source: FullSystemTranscriptionSource::Microphone,
+                            text: "first".into(),
+                        }],
+                    );
+                }
+                _ => {}
+            }
+            publication.publish_if_ready(None);
+            publication.publish_if_ready(None);
+            if matches!(result, "empty" | "silent") {
+                assert!(publication.job.get().is_none());
+                assert!(history.get_history_entries().await.unwrap().is_empty());
+                audio.discard();
+                continue;
+            }
+            let job = publication.job.into_inner().unwrap().unwrap();
+            assert_eq!(history.get_history_entries().await.unwrap().len(), 1);
+            assert!(history.get_meeting_playback(job.id).await.is_some());
+            let row = history.get_entry_by_id(job.id).await.unwrap().unwrap();
+            assert_eq!(
+                hound::WavReader::open(history.get_audio_file_path(&row.file_name))
+                    .unwrap()
+                    .duration(),
+                1600
+            );
+            assert_eq!(row.meeting.unwrap().transcript, super::MeetingPart::Pending);
+            if result == "speech" {
+                assert_eq!(row.transcription_text, "Me: first");
+            } else {
+                assert!(row
+                    .post_processed_text
+                    .unwrap()
+                    .contains(if result == "timeout" {
+                        "timed out"
+                    } else {
+                        "failed"
+                    }));
+            }
+        }
+    }
+
+    fn publish_test_meeting(history: &Arc<HistoryManager>, runtime: &FullSystemLiveRuntime) -> i64 {
+        let audio = super::close_meeting_audio(runtime).unwrap();
+        let publication = super::MeetingPublication {
+            history,
+            audio: &audio,
+            runtime,
+            job: Default::default(),
+        };
+        publication.publish_if_ready(None);
+        publication.publish_if_ready(None);
+        let job = publication.job.into_inner().unwrap().unwrap();
+        if let Some(feed) = &runtime.feed {
+            feed.finish(false);
+        }
+        job.id
+    }
+
+    #[tokio::test]
     async fn silent_meeting_video_survives_stop_without_any_audio_or_transcript() {
         let root = tempfile::tempdir().unwrap();
-        let history = HistoryManager::new_for_test(root.path()).unwrap();
+        let history = Arc::new(HistoryManager::new_for_test(root.path()).unwrap());
         let feed = super::MeetingFeed::start(&root.path().join("recordings"), 100, None).unwrap();
         let folder = feed.folder.clone();
         feed.simulate_video_stop(2_000_000_000);
+        let stage = super::AudioStage::create(root.path(), feed.recording().id).unwrap();
         let runtime = FullSystemLiveRuntime {
             feed: Some(feed),
-            ..FullSystemLiveRuntime::new()
+            ..FullSystemLiveRuntime::with_stage(stage, None)
         };
 
-        let snapshot = snapshot_full_system_live_runtime(
-            &runtime,
-            super::close_meeting_audio(&runtime).unwrap(),
-        )
-        .expect("video alone is enough");
-        assert!(should_persist_full_system_live_final(&snapshot));
-        runtime.feed.as_ref().unwrap().finish(false);
-        let id = persist_full_system_live_final(&history, &snapshot)
-            .await
-            .unwrap();
+        let id = publish_test_meeting(&history, &runtime);
         let row = history.get_entry_by_id(id).await.unwrap().unwrap();
         let audio = history.get_audio_file_path(&row.file_name);
         assert_eq!(audio, folder.with_extension("wav"));
@@ -7564,29 +7652,14 @@ mod tests {
     #[tokio::test]
     async fn live_non_timeout_transcription_failure_persists_audio_without_a_transcript() {
         let root = tempfile::tempdir().expect("create history root");
-        let history_manager =
-            HistoryManager::new_for_test(root.path()).expect("create test history manager");
+        let history_manager = Arc::new(
+            HistoryManager::new_for_test(root.path()).expect("create test history manager"),
+        );
         let runtime = FullSystemLiveRuntime::new();
         seed_mix(&runtime, vec![0.1, 0.2, 0.3, 0.4]);
         mark_full_system_live_transcription_failure(&runtime, false);
 
-        let live_final = snapshot_full_system_live_runtime(
-            &runtime,
-            super::close_meeting_audio(&runtime).unwrap(),
-        )
-        .expect("audio-only failed-transcription snapshot");
-        assert!(live_final.transcript_text.is_empty());
-        assert!(live_final.final_transcription_failed);
-        assert!(!live_final.final_transcription_timed_out);
-        assert!(should_persist_full_system_live_final(&live_final));
-        assert!(live_final
-            .summary_text
-            .as_deref()
-            .is_some_and(|notice| notice.contains("transcription failed")));
-
-        let history_entry_id = persist_full_system_live_final(&history_manager, &live_final)
-            .await
-            .expect("persist audio-only failed-transcription meeting");
+        let history_entry_id = publish_test_meeting(&history_manager, &runtime);
         let entries = history_manager
             .get_history_entries()
             .await
