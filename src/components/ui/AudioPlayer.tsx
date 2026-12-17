@@ -221,6 +221,8 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           const newSrc = await onLoadRequest();
           dispatch({ type: "loading", isLoading: false });
           if (newSrc) {
+            // Assign lazy sources once. Rendering them again as a src prop
+            // restarts the load and can abort this first play request.
             audio.src = newSrc;
             dispatch({ type: "loaded_src", loadedSrc: newSrc });
             await audio.play();
@@ -277,7 +279,7 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
     <div className={`flex items-center gap-3 ${className}`}>
       <audio
         ref={audioRef}
-        src={src ?? undefined}
+        src={initialSrc}
         preload="metadata"
         autoPlay={autoPlay}
         aria-label="Audio preview"

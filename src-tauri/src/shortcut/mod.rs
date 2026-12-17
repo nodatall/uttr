@@ -963,7 +963,7 @@ fn maybe_select_first_api_key_transcription_model(
     api_key: &str,
     already_had_api_key: bool,
 ) -> bool {
-    if api_key.trim().is_empty() || already_had_api_key || settings.scribe_live_dictation {
+    if api_key.trim().is_empty() || already_had_api_key || settings.live_dictation_enabled() {
         return false;
     }
 
@@ -983,7 +983,10 @@ pub fn change_post_process_api_key_setting(
     api_key: String,
 ) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
-    if provider_id != crate::byok_secrets::ELEVENLABS_SECRET_KEY {
+    if !matches!(
+        provider_id.as_str(),
+        crate::byok_secrets::ELEVENLABS_SECRET_KEY | crate::byok_secrets::SONIOX_SECRET_KEY
+    ) {
         validate_provider_exists(&settings, &provider_id)?;
     }
     let trimmed_api_key = api_key.trim();
@@ -1261,6 +1264,8 @@ mod tests {
     #[test]
     fn saving_keys_preserves_explicit_live_and_compatible_model_choices() {
         for (live, provider) in [
+            (false, "soniox"),
+            (true, "soniox"),
             (false, "elevenlabs"),
             (true, "elevenlabs"),
             (true, "groq"),

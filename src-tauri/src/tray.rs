@@ -270,11 +270,12 @@ fn build_menu(app: &AppHandle, state: TrayIconState, key: &MenuKey) -> Menu<taur
     }
 }
 
-fn last_transcript_text(entry: &HistoryEntry) -> &str {
-    entry
+fn last_transcript_text(entry: &HistoryEntry) -> Option<&str> {
+    let text = entry
         .post_processed_text
         .as_deref()
-        .unwrap_or(&entry.transcription_text)
+        .unwrap_or(&entry.transcription_text);
+    (!text.trim().is_empty()).then_some(text)
 }
 
 pub fn set_tray_visibility(app: &AppHandle, visible: bool) {
@@ -299,8 +300,11 @@ pub fn copy_last_transcript(app: &AppHandle) {
             return;
         }
     };
-    let text = last_transcript_text(&entry).to_string();
-    let text_for_paste = text.clone();
+    // An audio-only recovery row must never trigger paste or auto-submit.
+    let Some(text) = last_transcript_text(&entry) else {
+        return;
+    };
+    let text_for_paste = text.to_owned();
     let app_handle = app.clone();
 
     if let Err(err) = app.run_on_main_thread(move || {
@@ -322,7 +326,7 @@ pub fn copy_last_transcript(app: &AppHandle) {
             "Failed to schedule last transcript paste on main thread: {:?}",
             err
         );
-        if let Err(copy_err) = crate::clipboard::copy_text_for_manual_paste(&text, app) {
+        if let Err(copy_err) = crate::clipboard::copy_text_for_manual_paste(text, app) {
             error!(
                 "Failed to copy last transcript to clipboard after scheduling error: {}",
                 copy_err
@@ -442,6 +446,27 @@ mod tests {
             cache.update_key(changed);
             assert_eq!(cache.current_menu, None);
         }
+    }
+
+    #[test]
+    fn empty_fallback_cannot_be_pasted_by_copy_last() {
+        let mut entry = HistoryEntry {
+            id: 1,
+            file_name: "sample.wav".into(),
+            timestamp: 0,
+            saved: false,
+            title: String::new(),
+            transcription_text: String::new(),
+            post_processed_text: None,
+            post_process_prompt: None,
+            recording_source: "dictation".into(),
+            meeting: None,
+        };
+        assert_eq!(last_transcript_text(&entry), None);
+        entry.transcription_text = "test".into();
+        assert_eq!(last_transcript_text(&entry), Some("test"));
+        entry.post_processed_text = Some("Test.".into());
+        assert_eq!(last_transcript_text(&entry), Some("Test."));
     }
 
     #[test]

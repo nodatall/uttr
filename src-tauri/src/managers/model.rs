@@ -20,6 +20,7 @@ use tauri::{AppHandle, Emitter, Manager};
 pub enum EngineType {
     Whisper,
     Parakeet,
+    Cohere,
     Moonshine,
     MoonshineStreaming,
     SenseVoice,
@@ -29,16 +30,25 @@ pub const GROQ_MODEL_WHISPER_LARGE_V3_TURBO: &str = "groq-whisper-large-v3-turbo
 pub const GROQ_MODEL_WHISPER_LARGE_V3: &str = "groq-whisper-large-v3";
 pub const OPENAI_MODEL_GPT_4O_TRANSCRIBE: &str = "openai-gpt-4o-transcribe";
 pub const ELEVENLABS_MODEL_SCRIBE_V3_LIVE: &str = "elevenlabs-scribe-v3-live";
+pub const SONIOX_MODEL_RT_V6: &str = "soniox-stt-rt-v6";
+pub const COHERE_MODEL_ID: &str = "cohere-transcribe-2.0";
 pub const DEFAULT_LOCAL_MODEL_ID: &str = "parakeet-tdt-0.6b-v3";
 
 pub fn is_cloud_model_id(model_id: &str) -> bool {
     model_id.starts_with("groq-")
         || model_id.starts_with("openai-")
-        || model_id == ELEVENLABS_MODEL_SCRIBE_V3_LIVE
+        || is_live_dictation_model(model_id)
+}
+
+pub fn is_live_dictation_model(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        ELEVENLABS_MODEL_SCRIBE_V3_LIVE | SONIOX_MODEL_RT_V6
+    )
 }
 
 fn is_user_visible_model_id(model_id: &str) -> bool {
-    is_cloud_model_id(model_id) || model_id == DEFAULT_LOCAL_MODEL_ID
+    is_cloud_model_id(model_id) || matches!(model_id, DEFAULT_LOCAL_MODEL_ID | COHERE_MODEL_ID)
 }
 
 pub fn groq_api_model_name(model_id: &str) -> Option<&'static str> {
@@ -311,28 +321,33 @@ impl ModelManager {
             },
         );
 
-        available_models.insert(
-            ELEVENLABS_MODEL_SCRIBE_V3_LIVE.to_string(),
-            ModelInfo {
-                id: ELEVENLABS_MODEL_SCRIBE_V3_LIVE.to_string(),
-                name: "ElevenLabs Scribe v3 Live".to_string(),
-                description: "Realtime microphone dictation.".to_string(),
-                filename: ELEVENLABS_MODEL_SCRIBE_V3_LIVE.to_string(),
-                url: None,
-                size_mb: 0,
-                is_downloaded: true,
-                is_downloading: false,
-                partial_size: 0,
-                is_directory: false,
-                engine_type: EngineType::Whisper,
-                accuracy_score: 0.0,
-                speed_score: 0.98,
-                supports_translation: false,
-                is_recommended: false,
-                supported_languages: Vec::new(),
-                is_custom: false,
-            },
-        );
+        for (id, name) in [
+            (ELEVENLABS_MODEL_SCRIBE_V3_LIVE, "ElevenLabs Scribe v3 Live"),
+            (SONIOX_MODEL_RT_V6, "Soniox STT v6 Live"),
+        ] {
+            available_models.insert(
+                id.to_string(),
+                ModelInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: "Realtime microphone dictation.".to_string(),
+                    filename: id.to_string(),
+                    url: None,
+                    size_mb: 0,
+                    is_downloaded: true,
+                    is_downloading: false,
+                    partial_size: 0,
+                    is_directory: false,
+                    engine_type: EngineType::Whisper,
+                    accuracy_score: 0.0,
+                    speed_score: 0.98,
+                    supports_translation: false,
+                    is_recommended: false,
+                    supported_languages: Vec::new(),
+                    is_custom: false,
+                },
+            );
+        }
 
         // Add NVIDIA Parakeet models (directory-based)
         available_models.insert(
@@ -390,6 +405,33 @@ impl ModelManager {
                 is_custom: false,
             },
         );
+
+        // Installed separately on Apple Silicon. Never advertise an unavailable download.
+        if super::cohere::installed(&app_handle.path().app_data_dir()?) {
+            available_models.insert(
+                COHERE_MODEL_ID.to_string(),
+                ModelInfo {
+                    id: COHERE_MODEL_ID.to_string(),
+                    name: "Cohere Transcribe 2".to_string(),
+                    description: "Runs on your Mac with 8-bit MLX. Supports 14 languages."
+                        .to_string(),
+                    filename: super::cohere::DIRECTORY.to_string(),
+                    url: None,
+                    size_mb: 2572,
+                    is_downloaded: true,
+                    is_downloading: false,
+                    partial_size: 0,
+                    is_directory: true,
+                    engine_type: EngineType::Cohere,
+                    accuracy_score: 0.85,
+                    speed_score: 0.80,
+                    supports_translation: false,
+                    is_recommended: false,
+                    supported_languages: super::cohere::languages(),
+                    is_custom: false,
+                },
+            );
+        }
 
         available_models.insert(
             "moonshine-base".to_string(),
@@ -549,7 +591,10 @@ impl ModelManager {
         let models = self.available_models.lock().unwrap();
         models
             .values()
-            .filter(|model| is_user_visible_model_id(&model.id))
+            .filter(|model| {
+                is_user_visible_model_id(&model.id)
+                    && (model.id != COHERE_MODEL_ID || model.is_downloaded)
+            })
             .cloned()
             .collect()
     }
@@ -666,6 +711,13 @@ impl ModelManager {
             let exists = models.contains_key(&settings.selected_model);
             let is_visible = is_user_visible_model_id(&settings.selected_model);
             drop(models);
+
+            // Losing the optional runtime must never reset an explicit offline
+            // choice to the cloud default on the next settings load.
+            if !exists && settings.selected_model == COHERE_MODEL_ID {
+                warn!("Cohere is unavailable. Reinstall it or select another model.");
+                return Ok(());
+            }
 
             if !exists || !is_visible {
                 info!(

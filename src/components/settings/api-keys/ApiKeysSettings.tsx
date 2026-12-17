@@ -28,6 +28,13 @@ const providers = [
     keysUrl: "https://elevenlabs.io/app/developers/api-keys",
     placeholder: "ElevenLabs API key",
   },
+  {
+    id: "soniox",
+    name: "Soniox",
+    providerName: "Soniox",
+    keysUrl: "https://console.soniox.com/",
+    placeholder: "Soniox API key",
+  },
 ] as const;
 
 const ProviderKeyField = ({

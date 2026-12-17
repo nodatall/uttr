@@ -299,9 +299,18 @@ fn release_smoke_enabled() -> bool {
         .unwrap_or(false)
 }
 
+// Long fixture runs must be able to verify History without typing into
+// whichever window is active at Stop. macOS forces the normal paste method.
+struct HistoryOnlySmoke;
+
 fn initialize_release_smoke_input(app_handle: &AppHandle) {
     if !release_smoke_enabled() {
         return;
+    }
+
+    if std::env::var("UTTR_RELEASE_SMOKE_HISTORY_ONLY").as_deref() == Ok("1") {
+        app_handle.manage(HistoryOnlySmoke);
+        log::info!("Release smoke history-only mode active");
     }
 
     log::info!("Release smoke initializing input from backend");

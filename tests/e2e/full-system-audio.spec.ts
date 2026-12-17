@@ -437,7 +437,10 @@ async function installBrowserMocks(
               );
               turboSaveInProgress = true;
             }
-            if (args.modelId !== "elevenlabs-scribe-v3-live") {
+            if (
+              args.modelId !== "elevenlabs-scribe-v3-live" &&
+              args.modelId !== "soniox-stt-rt-v6"
+            ) {
               dispatchTauriEvent("model-state-changed", {
                 event_type: "loading_started",
                 model_id: args.modelId,
@@ -449,6 +452,10 @@ async function installBrowserMocks(
               setting: "scribe_live_dictation",
               value: args.modelId === "elevenlabs-scribe-v3-live",
             });
+            dispatchTauriEvent("settings-changed", {
+              setting: "soniox_live_dictation",
+              value: args.modelId === "soniox-stt-rt-v6",
+            });
             dispatchTauriEvent("model-state-changed", null);
             return null;
           case "get_post_process_api_key_statuses":
@@ -458,11 +465,18 @@ async function installBrowserMocks(
                   once: true,
                 }),
               );
-            return { elevenlabs: hasElevenLabsKey() };
+            return {
+              elevenlabs: hasElevenLabsKey(),
+              soniox: localStorage.getItem("mock-soniox-saved") === "true",
+            };
           case "change_post_process_api_key_setting":
-            if (args.providerId !== "elevenlabs") return null;
+            if (
+              args.providerId !== "elevenlabs" &&
+              args.providerId !== "soniox"
+            )
+              return null;
             localStorage.setItem(
-              "mock-elevenlabs-saved",
+              "mock-" + args.providerId + "-saved",
               String(Boolean(args.apiKey)),
             );
             return null;
@@ -489,6 +503,26 @@ async function installBrowserMocks(
                 supported_languages: ["en"],
                 is_custom: false,
               },
+              {
+                id: "cohere-transcribe-2.0",
+                name: "Cohere Transcribe 2",
+                description:
+                  "Runs on your Mac with 8-bit MLX. Supports 14 languages.",
+                filename: "cohere-transcribe-2.0-8bit",
+                url: null,
+                size_mb: 2572,
+                is_downloaded: true,
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: true,
+                engine_type: "Cohere" as const,
+                accuracy_score: 0.85,
+                speed_score: 0.8,
+                supports_translation: false,
+                is_recommended: false,
+                supported_languages: ["en", "fr"],
+                is_custom: false,
+              },
               ...[
                 [
                   "groq-whisper-large-v3",
@@ -506,6 +540,11 @@ async function installBrowserMocks(
                   "Extremely fast.",
                 ],
                 [
+                  "soniox-stt-rt-v6",
+                  "Soniox STT v6 Live",
+                  "Realtime microphone dictation.",
+                ],
+                [
                   "elevenlabs-scribe-v3-live",
                   "ElevenLabs Scribe v3 Live",
                   "Realtime microphone dictation.",
@@ -515,10 +554,10 @@ async function installBrowserMocks(
                 name,
                 description,
                 is_downloaded: true,
-                supported_languages: id.startsWith("elevenlabs")
+                supported_languages: /^(elevenlabs|soniox)-/.test(id)
                   ? []
                   : ["en", "es"],
-                accuracy_score: id.startsWith("elevenlabs") ? 0 : 0.9,
+                accuracy_score: /^(elevenlabs|soniox)-/.test(id) ? 0 : 0.9,
                 speed_score: 0.98,
                 supports_translation: id.startsWith("groq"),
               })),
@@ -528,6 +567,9 @@ async function installBrowserMocks(
           case "get_app_settings":
             return {
               ...e2eState.settings,
+              soniox_live_dictation:
+                localStorage.getItem("mock-selected-model") ===
+                "soniox-stt-rt-v6",
               scribe_live_dictation:
                 localStorage.getItem("mock-selected-model") ===
                 "elevenlabs-scribe-v3-live",
@@ -539,7 +581,9 @@ async function installBrowserMocks(
             return e2eState.useSettingsIpc
               ? {
                   ...e2eState.installAccess,
-                  has_byok_secret: hasElevenLabsKey(),
+                  has_byok_secret:
+                    hasElevenLabsKey() ||
+                    localStorage.getItem("mock-soniox-saved") === "true",
                 }
               : e2eState.installAccess;
           case "delete_history_entry":
@@ -919,7 +963,7 @@ test.describe("full-system audio settings", () => {
     });
   }
 
-  for (const provider of ["groq", "openai", "elevenlabs"] as const) {
+  for (const provider of ["groq", "openai", "elevenlabs", "soniox"] as const) {
     test(`keeps the ${provider} API key draft and shows failed saves`, async ({
       page,
     }, testInfo) => {
@@ -953,60 +997,83 @@ test.describe("full-system audio settings", () => {
     });
   }
 
-  test("selects Scribe before setup, saves and clears its key, and switches back", async ({
-    page,
-  }, testInfo) => {
-    const state = createTestState(false, true);
-    state.settings.debug_mode = true;
-    state.useSettingsIpc = true;
-    await page.setViewportSize({ width: 1510, height: 1115 });
-    await installBrowserMocks(page, state);
-    await page.goto("/");
-    const models = page.getByRole("button", { name: "Models", exact: true });
-    const keys = page.getByRole("button", { name: "API Keys", exact: true });
-    const scribe = page.getByRole("button", {
-      name: /ElevenLabs Scribe v3 Live/,
-    });
-    const groq = page.getByRole("button").filter({
-      has: page.getByRole("heading", {
-        name: "Groq Whisper Large V3",
-        exact: true,
-      }),
-    });
-    await models.click();
-    await expect(
-      groq.locator("xpath=following-sibling::*[1]").getByRole("heading"),
-    ).toHaveText("Groq Whisper Large V3 Turbo");
-    await expect(scribe).toContainText("Cloud");
-    await scribe.click();
-    await expect(scribe).toContainText("Active");
-    await scribe.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: testInfo.outputPath("scribe-selected.png") });
+  for (const [provider, modelName] of [
+    ["ElevenLabs", "ElevenLabs Scribe v3 Live"],
+    ["Soniox", "Soniox STT v6 Live"],
+  ] as const) {
+    test(
+      "selects " +
+        provider +
+        " before setup, saves and clears its key, and switches back",
+      async ({ page }, testInfo) => {
+        const state = createTestState(false, true);
+        state.settings.debug_mode = true;
+        state.useSettingsIpc = true;
+        await page.setViewportSize({ width: 1510, height: 1115 });
+        await installBrowserMocks(page, state);
+        await page.goto("/");
+        const models = page.getByRole("button", {
+          name: "Models",
+          exact: true,
+        });
+        const keys = page.getByRole("button", {
+          name: "API Keys",
+          exact: true,
+        });
+        const live = page.getByRole("button", {
+          name: new RegExp(modelName),
+        });
+        const groq = page.getByRole("button").filter({
+          has: page.getByRole("heading", {
+            name: "Groq Whisper Large V3",
+            exact: true,
+          }),
+        });
+        await models.click();
+        await expect(
+          groq.locator("xpath=following-sibling::*[1]").getByRole("heading"),
+        ).toHaveText("Groq Whisper Large V3 Turbo");
+        await expect(live).toContainText("Cloud");
+        await live.click();
+        await expect(live).toContainText("Active");
+        await live.scrollIntoViewIfNeeded();
+        await page.screenshot({
+          path: testInfo.outputPath(provider + "-selected.png"),
+        });
 
-    await groq.click();
-    await keys.click();
-    const field = page.getByRole("region", { name: "ElevenLabs" });
-    const input = field.getByLabel("ElevenLabs API key");
-    await input.fill("synthetic-browser-test");
-    await field.getByRole("button", { name: "Save key" }).click();
-    await expect(input).toHaveValue("");
-    await expect(input).toHaveAttribute("placeholder", "Saved key");
-    await field.scrollIntoViewIfNeeded();
-    await page.screenshot({
-      path: testInfo.outputPath("elevenlabs-key-saved.png"),
-    });
-    await models.click();
-    await expect(groq).toContainText("Active");
+        await groq.click();
+        await keys.click();
+        const field = page.getByRole("region", { name: provider });
+        const input = field.getByLabel(provider + " API key");
+        await input.fill("synthetic-browser-test");
+        await field.getByRole("button", { name: "Save key" }).click();
+        await expect(input).toHaveValue("");
+        await expect(input).toHaveAttribute("placeholder", "Saved key");
+        await field.scrollIntoViewIfNeeded();
+        await page.screenshot({
+          path: testInfo.outputPath(provider + "-key-saved.png"),
+        });
+        await models.click();
+        await expect(groq).toContainText("Active");
 
-    await scribe.click();
-    await keys.click();
-    await field.getByRole("button", { name: "Clear key" }).click();
-    await expect(input).toHaveAttribute("placeholder", "ElevenLabs API key");
-    await models.click();
-    await expect(scribe).toContainText("Active");
-    await groq.click();
-    await expect(groq).toContainText("Active");
-  });
+        await live.click();
+        await keys.click();
+        await field.getByRole("button", { name: "Clear key" }).click();
+        await expect(input).toHaveAttribute(
+          "placeholder",
+          provider + " API key",
+        );
+        await models.click();
+        await expect(live).toContainText("Active");
+        await page.reload();
+        await models.click();
+        await expect(live).toContainText("Active");
+        await groq.click();
+        await expect(groq).toContainText("Active");
+        await expect(live).not.toContainText("Active");
+      },
+    );
+  }
 
   test("switches to Groq Turbo without a loading flash or a stale active card", async ({
     page,
@@ -1078,6 +1145,34 @@ test.describe("full-system audio settings", () => {
     await page.reload();
     await page.getByRole("button", { name: "Models", exact: true }).click();
     await expect(scribe).toContainText("Active");
+  });
+
+  test("switches to installed Cohere Transcribe 2 locally and back to Parakeet", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.settings.debug_mode = true;
+    state.useSettingsIpc = true;
+    await page.setViewportSize({ width: 1300, height: 1130 });
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const models = page.getByRole("button", { name: "Models", exact: true });
+    const cohere = page.getByRole("button", { name: /Cohere Transcribe 2/ });
+    const parakeet = page.getByRole("button", { name: /Parakeet V3/ });
+    await models.click();
+    await expect(cohere).toContainText("Local");
+    await expect(cohere).not.toContainText("Delete");
+    await page.getByRole("button", { name: /Soniox STT v6 Live/ }).click();
+    await cohere.click();
+    await expect(cohere).toContainText("Active");
+    await page.reload();
+    await models.click();
+    await expect(cohere).toContainText("Active");
+    await cohere.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: testInfo.outputPath("cohere-local.png") });
+    await parakeet.click();
+    await expect(parakeet).toContainText("Active");
+    await expect(cohere).not.toContainText("Active");
   });
 
   test("restores the saved model when selecting Groq Turbo fails", async ({
@@ -2119,6 +2214,17 @@ test.describe("full-system audio settings", () => {
         post_process_prompt: null,
         recording_source: "dictation",
       },
+      {
+        id: 9,
+        file_name: meetingAudioUrl(),
+        timestamp: 1_717_196_500,
+        saved: false,
+        title: "Dictation",
+        transcription_text: "",
+        post_processed_text: null,
+        post_process_prompt: null,
+        recording_source: "dictation",
+      },
     ];
     await installBrowserMocks(page, state);
 
@@ -2167,6 +2273,24 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
     await expect(page.getByText("normal dictation transcript")).toBeVisible();
     await expect(page.getByText(/Meeting summary/)).toHaveCount(0);
+    const failed = page.locator('[data-history-entry-id="9"]');
+    await expect(failed).toContainText(
+      "Transcription failed. Play the recording below.",
+    );
+    await expect(
+      failed.getByTitle("Copy transcription to clipboard"),
+    ).toBeDisabled();
+    await expect(failed.getByTitle("Save transcription")).toBeEnabled();
+    await expect(failed.getByTitle("Delete entry")).toBeEnabled();
+    await failed.getByRole("button", { name: "Play" }).click();
+    await expect(failed.getByRole("button", { name: "Pause" })).toBeVisible();
+    await expect(failed.locator("audio")).not.toHaveJSProperty(
+      "currentTime",
+      0,
+    );
+    await page.screenshot({
+      path: testInfo.outputPath("failed-dictation.png"),
+    });
   });
 
   test("active turns match a full scan for overlaps, gaps, boundaries and backward seeks", () => {

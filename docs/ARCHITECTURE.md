@@ -11,7 +11,7 @@ This document records the repo boundaries that are easy to blur during desktop f
 - `src-tauri/src/clipboard.rs` owns normal dictation paste/copy behavior. Ask Selection should not use this paste path because it displays answers instead of replacing text.
 - `src-tauri/src/managers/full_system_audio.rs` owns native meeting source capture. Live meetings use timestamped source blocks for both playback and transcription, including the last drain at Stop.
 - During full-system meeting capture, `src-tauri/src/transcription_coordinator.rs` may run normal dictation as a nested quick action. `src-tauri/src/managers/audio.rs` owns microphone borrow, sample boundary, and restore behavior; full-system session lifecycle stays owned by `src-tauri/src/managers/full_system_audio.rs`.
-- `src-tauri/src/scribe_live/` owns ElevenLabs streaming for standalone dictation. The shortcut listener confirms a continuous plain Fn push-to-talk hold before its operation can send audio. The recorder supplies audio by sample position, and the dictation action owns cancellation, final speech checks, history, and paste.
+- `src-tauri/src/scribe_live/` owns ElevenLabs and Soniox streaming for standalone dictation. The shortcut listener confirms a continuous plain Fn push-to-talk hold before its operation can send audio. The recorder supplies audio by sample position, and the dictation action owns cancellation, final speech checks, history, and paste.
 - `tray.rs` caches icons and shares the Cancel menu across recording and transcription. Accepted Stop wakes the incremental worker in `managers/transcription.rs`. Reusing a single completed 10-second opening still requires 15 seconds of total audio. A shorter tail can lose or duplicate words.
 
 ## Startup And Speech Routing
@@ -19,8 +19,20 @@ This document records the repo boundaries that are easy to blur during desktop f
 - The main window shares one initial settings read across input and language setup. Key status reads run independently. Separate panels request only the app language, and the sound picker checks custom sounds when mounted.
 - `useInputStartup.ts` uses the shared settings store and checks macOS Accessibility and Microphone permissions before completing onboarding. `commands::initialize_input` rechecks both grants and onboarding before starting keyboard automation, shortcuts and the audio recovery monitor once. Missing or uncertain grants bring up recovery even on hidden launches.
 - `managers/transcription/groq_health.rs` tracks primary direct Groq requests for plain standalone dictation. The press fixes the route. Count at most one outcome per admitted operation, even across chunks, retries and local recovery. Two consecutive network, timeout or 5xx failures start a 30-second cooldown. A direct success or other direct error breaks the streak. Ignore cancelled and silent input.
-- During cooldown, new eligible presses use a compatible downloaded model when available. Automatic language selection requires known detection support. A local route sends no speech probe. Expiry, a model, language or key change, or relaunch clears the state. Meetings, nested dictation, translation, Ask Selection, files, proxy, OpenAI and Scribe stay outside this policy.
+- Standalone direct Groq dictation waits for Stop before uploading until Groq reports a daily request limit above 100. Larger budgets permit the configured incremental mode. A single HTTP 429 blocks repeat uploads in the same operation and starts a cooldown from the response's `Retry-After` in seconds (30 seconds if missing). Prepare quiet audio once so fallback receives the same gain as the original request.
+- During cooldown, new eligible presses use a compatible downloaded model when available. Automatic language selection requires known detection support. A local route sends no speech probe. Expiry clears the cooldown. A model, language or key change or relaunch also clears the observed daily limit. Meetings, nested dictation, translation, Ask Selection, files, proxy, OpenAI and live transcription models stay outside this policy.
 - Temporary local recognition leaves the saved model and text cleanup unchanged. Configured cloud cleanup may still receive text and app context.
+
+- Soniox uses a single authenticated WebSocket for an admitted dictation. Stream 16 kHz mono PCM by sample offset, send the remaining samples on release, then send an empty text frame. Only paste final tokens after a finished response. Soniox errors keep the selected model and do not trigger another cloud upload.
+
+### Local dictation on Apple Silicon
+
+- To install the optional full Cohere Transcribe 2 model, run `python3 scripts/setup-cohere-local.py` with `uv` available and restart Uttr. Use `--source <directory>` to reuse the pinned 8-bit MLX weights. The installer verifies file hashes and places the weights and Python environment in separate directories under Uttr’s Application Support folder. The app bundle contains neither.
+- Models shows Cohere under Downloaded Models when installed. The local engine warms one MLX worker at load, sends 16 kHz mono PCM over private pipes, and stops the worker on unload or timeout. Model loading is offline. Existing text post-processing settings still apply.
+- Parakeet V3 and Cohere warm at load. After five idle minutes, pressing the standalone dictation shortcut starts one background pass on synthetic silence if the engine is free. The shortcut and microphone start do not wait for inference.
+- With incremental transcription enabled, the recorder gives Parakeet V3 or Cohere a window as soon as it has ten seconds of retained audio past the last cut. Stop cancels pending reads. Only cloud chunking polls and waits for a pause or two more seconds. Local dictation looks for a quiet cut, rereads 1.5 seconds for context, and checks for matching words before joining. A short recording, uncertain join or failed chunk uses the complete local recording. Translation and meeting dictation keep their existing paths.
+- The recorder retains quiet speech immediately. When voice detection resumes, it recovers only previously skipped frames. The overlap between recognition windows never enters History.
+- For plain push-to-talk Fn on Parakeet V3 or Cohere, the first poll after 40 ms may finish a release when the latest 30 ms of contiguous microphone audio after key-up is fresh and quiet. The final decoder input receives 60 ms of silence. History and speech detection use the captured audio. Other releases retain the 100 ms delay. The 200 ms tap guard still uses the original key edges.
 
 ## Meeting Recordings
 
@@ -58,7 +70,7 @@ Skip unchanged attempts, including at Stop. A failed or malformed reply preserve
 - `src-tauri/src/settings.rs` remains the source for persisted shortcut ids and default binding metadata.
 - The `edit_mode` setting key and shortcut id are compatibility names. User-facing labels should say Ask Selection.
 - `src/components/settings/` owns the settings UI for enabling Ask Selection and editing its shortcut.
-- Scribe selection applies to standalone microphone dictation. The saved compatible model serves meeting, file, Ask Selection, and translation requests.
+- Scribe or Soniox selection applies to standalone microphone dictation. The saved compatible model serves meeting, file, Ask Selection, and translation requests.
 
 ## Dependency Direction
 

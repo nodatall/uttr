@@ -1,6 +1,11 @@
 export const SCRIBE_LIVE_MODEL_ID = "elevenlabs-scribe-v3-live";
 
+export const SONIOX_LIVE_MODEL_ID = "soniox-stt-rt-v6";
+
+export const isLiveDictationModel = (modelId: string): boolean =>
+  modelId === SCRIBE_LIVE_MODEL_ID || modelId === SONIOX_LIVE_MODEL_ID;
+
 export const isCloudModel = (modelId: string): boolean =>
   modelId.startsWith("groq-") ||
   modelId.startsWith("openai-") ||
-  modelId === SCRIBE_LIVE_MODEL_ID;
+  isLiveDictationModel(modelId);

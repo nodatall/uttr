@@ -11,7 +11,7 @@ use crate::groq_client::{self, DirectTranscriptionProvider};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{
     groq_api_model_name, is_cloud_model_id, openai_api_model_name, EngineType, ModelInfo,
-    ModelManager, DEFAULT_LOCAL_MODEL_ID, GROQ_MODEL_WHISPER_LARGE_V3,
+    ModelManager, COHERE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, GROQ_MODEL_WHISPER_LARGE_V3,
 };
 use crate::settings::{
     get_settings, update_settings, AccessState, AppSettings, ModelUnloadTimeout, TrialState,
@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -75,12 +75,50 @@ impl From<String> for MeetingTranscription {
 enum LoadedEngine {
     Whisper(WhisperEngine),
     Parakeet(ParakeetEngine),
+    Cohere(super::cohere::CohereEngine),
     Moonshine(MoonshineEngine),
     MoonshineStreaming(MoonshineStreamingEngine),
     SenseVoice(SenseVoiceEngine),
 }
 
 const SAMPLE_RATE: usize = 16_000;
+const LOCAL_REWARM_IDLE_MS: u64 = 5 * 60 * 1000;
+
+fn mark_local_press(last_activity: &AtomicU64, now_ms: u64) -> bool {
+    // Count the press as activity so the idle watcher doesn't evict the
+    // model mid-recording. Never run a periodic keep-alive while idle.
+    let last = last_activity.swap(now_ms, Ordering::Relaxed);
+    now_ms.saturating_sub(last) >= LOCAL_REWARM_IDLE_MS
+}
+
+impl LoadedEngine {
+    fn warm_up_local(&mut self) {
+        let start = Instant::now();
+        let result = catch_unwind(AssertUnwindSafe(|| match self {
+            Self::Cohere(engine) => engine.warm_up(),
+            Self::Parakeet(engine) => engine
+                .transcribe_samples(
+                    vec![0.0; SAMPLE_RATE],
+                    Some(ParakeetInferenceParams {
+                        timestamp_granularity: TimestampGranularity::Segment,
+                        ..Default::default()
+                    }),
+                )
+                .map(|_| ())
+                .map_err(|err| anyhow::anyhow!("Parakeet warm-up failed: {err}")),
+            _ => Ok(()),
+        }));
+        match result {
+            Ok(Ok(())) => info!(
+                "Local model warm-up completed in {}ms",
+                start.elapsed().as_millis()
+            ),
+            Ok(Err(err)) => warn!("Local model warm-up failed: {err}"),
+            Err(_) => warn!("Local model warm-up panicked"),
+        }
+    }
+}
+
 const CHUNK_SAMPLES: usize = SAMPLE_RATE * 10;
 const CHUNK_OVERLAP_SAMPLES: usize = SAMPLE_RATE * 3 / 2; // 1.5s
 const CHUNK_FORCE_WAIT_SAMPLES: usize = SAMPLE_RATE * 2; // 2s of additional speech
@@ -130,7 +168,8 @@ struct DictationAttemptStats {
     // Client/engine invocations, not proof that an HTTP request was sent.
     attempted: u64,
     completed: u64,
-    scribe_recorded_samples_written: usize,
+    live_recorded_samples_written: usize,
+    groq_fallback: Option<groq_client::DirectTranscriptionErrorKind>,
 }
 
 /// Explicit microphone-dictation identity, even when analysis is unavailable.
@@ -140,6 +179,7 @@ pub(crate) struct DictationRequestContext {
     operation_id: u64,
     analysis: Option<DictationAnalysis>,
     attempts: Arc<Mutex<DictationAttemptStats>>,
+    local_at_press: Option<&'static str>,
     groq: Option<Arc<GroqRoute>>,
 }
 
@@ -154,6 +194,7 @@ impl DictationRequestContext {
             operation_id,
             analysis: analysis.filter(|analysis| analysis.matches(binding_id, operation_id)),
             attempts: Arc::new(Mutex::new(DictationAttemptStats::default())),
+            local_at_press: None,
             groq: None,
         }
     }
@@ -162,14 +203,70 @@ impl DictationRequestContext {
         self.binding_id == "transcribe" && !in_meeting
     }
 
+    fn select_local_route(&mut self, settings: &AppSettings, plain_fn: bool) -> bool {
+        // A change in the picker during a hold cannot send local audio to a cloud provider.
+        let model = match settings.dictation_model_id() {
+            COHERE_MODEL_ID => COHERE_MODEL_ID,
+            DEFAULT_LOCAL_MODEL_ID => DEFAULT_LOCAL_MODEL_ID,
+            _ => return false,
+        };
+        self.local_at_press = Some(model);
+        if plain_fn && !settings.translate_to_english {
+            if let Some(analysis) = &self.analysis {
+                analysis.enable_local_fn();
+            }
+        }
+        true
+    }
+
     pub(crate) fn local_override(&self) -> Option<&str> {
         self.groq.as_ref()?.local_model.as_deref()
+    }
+
+    /// A failed chunk alone doesn't mean the final pass used local recovery.
+    /// Only keep audio when the observer positively detected speech. The lower
+    /// no-speech cutoff merely admits uncertain input to recognition.
+    pub(crate) fn empty_dictation_reason(
+        &self,
+        evidence: SpeechEvidence,
+        text: &str,
+        empty_soniox: bool,
+    ) -> Option<String> {
+        if !text.trim().is_empty()
+            || !matches!(evidence, SpeechEvidence::Complete { max_score } if (0.5..=1.0).contains(&max_score))
+        {
+            return None;
+        }
+        if empty_soniox {
+            return Some("Soniox returned no text for this recording.".into());
+        }
+        let reason = self.local_fallback_reason()?;
+        Some(format!(
+            "{reason} Local transcription produced no usable text."
+        ))
+    }
+
+    fn local_fallback_reason(&self) -> Option<&'static str> {
+        use groq_client::DirectTranscriptionErrorKind::*;
+        if self.groq.as_ref().is_some_and(|route| route.rate_limited()) {
+            return Some("Groq reached its request limit.");
+        }
+        if self.local_override().is_some() {
+            return Some("Uttr was using local recognition while Groq was unavailable.");
+        }
+        Some(match self.attempts.lock().unwrap().groq_fallback? {
+            NetworkError => "Uttr could not connect to Groq.",
+            Timeout => "Groq timed out.",
+            AuthFailed => "Groq rejected the API key.",
+            RateLimited | QuotaExceeded => "Groq reached a usage or rate limit.",
+            _ => "Groq could not transcribe this recording.",
+        })
     }
 
     pub(crate) fn allows_groq_recovery(&self) -> bool {
         // Press-time direct Groq and temporary local routes are both terminal.
         // Neither can become an OpenAI request if settings change during capture.
-        self.groq.is_none()
+        self.groq.is_none() && self.local_at_press.is_none()
     }
 
     pub(crate) fn timeout_error(
@@ -209,11 +306,8 @@ impl DictationRequestContext {
         );
     }
 
-    pub(crate) fn record_scribe_write(&self, samples: usize) {
-        self.attempts
-            .lock()
-            .unwrap()
-            .scribe_recorded_samples_written += samples;
+    pub(crate) fn record_live_write(&self, samples: usize) {
+        self.attempts.lock().unwrap().live_recorded_samples_written += samples;
     }
 
     #[cfg(test)]
@@ -222,15 +316,15 @@ impl DictationRequestContext {
         (
             stats.attempted,
             stats.completed,
-            stats.scribe_recorded_samples_written,
+            stats.live_recorded_samples_written,
         )
     }
 
     fn log_skip(&self, boundary: &str) {
         let stats = self.attempts.lock().unwrap();
         info!(
-            "Dictation speech gate suppressed operation={} boundary={} attempted_total={} completed_total={} scribe_recorded_samples_written={}",
-            self.operation_id, boundary, stats.attempted, stats.completed, stats.scribe_recorded_samples_written
+            "Dictation speech gate suppressed operation={} boundary={} attempted_total={} completed_total={} live_recorded_samples_written={}",
+            self.operation_id, boundary, stats.attempted, stats.completed, stats.live_recorded_samples_written
         );
     }
 
@@ -306,6 +400,7 @@ impl DictationRequestContext {
         DictationRequestAudio {
             context: self.clone(),
             pass: DictationPass::Primary,
+            final_audio: false,
             source_ranges: Some(vec![range]),
             unique_source_ranges: None,
         }
@@ -324,12 +419,28 @@ impl DictationRequestContext {
 struct DictationRequestAudio {
     context: DictationRequestContext,
     pass: DictationPass,
+    final_audio: bool,
     source_ranges: Option<Vec<Range<usize>>>,
     // Original coordinates of this upload chunk's non-overlap portion.
     unique_source_ranges: Option<Vec<Range<usize>>>,
 }
 
 impl DictationRequestAudio {
+    // Apply only after speech checks and source mapping. Captured history and
+    // in-flight chunks must never receive synthetic decoder context.
+    fn pad_local_end(&self, audio: &mut Vec<f32>) {
+        if self.final_audio
+            && self.pass == DictationPass::Primary
+            && self
+                .context
+                .analysis
+                .as_ref()
+                .is_some_and(DictationAnalysis::released_early)
+        {
+            audio.resize(audio.len() + SAMPLE_RATE * 60 / 1000, 0.0);
+        }
+    }
+
     fn valid_ranges(&self, sample_count: usize) -> Option<&[Range<usize>]> {
         let ranges = self.source_ranges.as_deref()?;
         let mut total = 0usize;
@@ -368,6 +479,7 @@ impl DictationRequestAudio {
         Self {
             context: self.context.clone(),
             pass: self.pass,
+            final_audio: self.final_audio && range.end == sample_count,
             source_ranges,
             unique_source_ranges: self.unique_source_ranges.clone(),
         }
@@ -456,7 +568,42 @@ struct IncrementalRuntime {
     dictation: Option<DictationRequestContext>,
 }
 
+fn incremental_enabled(
+    settings: &AppSettings,
+    active_model: &str,
+    dictation: Option<&DictationRequestContext>,
+) -> bool {
+    if !settings.incremental_transcription_enabled || settings.translate_to_english {
+        return false;
+    }
+    // Only a standalone dictation pinned to a local model at press can run
+    // local chunks. A meeting, edit, or Groq recovery stays on its own route.
+    if let Some(model) = dictation.and_then(|context| context.local_at_press) {
+        return active_model == model && settings.dictation_model_id() == model;
+    }
+    is_cloud_model_id(active_model)
+        && dictation
+            .and_then(|context| context.groq.as_ref())
+            .is_none_or(|route| route.allow_incremental())
+}
+
 impl IncrementalRuntime {
+    fn local_context(&self) -> Option<&DictationRequestContext> {
+        self.dictation
+            .as_ref()
+            .filter(|context| context.local_at_press.is_some())
+    }
+
+    fn append_chunk(&self, text: &str) -> Result<()> {
+        let mut assembled = self.assembled_raw.lock().unwrap();
+        if self.local_context().is_some() {
+            append_local_chunk(&mut assembled, text)
+        } else {
+            append_stitched_text(&mut assembled, text);
+            Ok(())
+        }
+    }
+
     fn stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
         // One worker per session. A permit also covers Stop racing entry to a wait.
@@ -465,6 +612,33 @@ impl IncrementalRuntime {
 
     async fn wait_for_poll(&self, interval: Duration) {
         let _ = timeout(interval, self.stop_wake.notified()).await;
+    }
+
+    async fn next_local_chunk<F>(
+        &self,
+        next_start: usize,
+        read: impl FnOnce(Range<usize>) -> F,
+    ) -> Option<(Vec<f32>, usize)>
+    where
+        F: std::future::Future<Output = Option<Vec<f32>>>,
+    {
+        let start = next_start.saturating_sub(CHUNK_OVERLAP_SAMPLES);
+        let end = next_start + CHUNK_SAMPLES;
+        let samples = tokio::select! {
+            biased;
+            _ = self.stop_wake.notified() => return None,
+            samples = read(start..end) => samples,
+        };
+        let Some(mut samples) = samples.filter(|pcm| pcm.len() == end - start) else {
+            if !self.stop_requested.load(Ordering::SeqCst) {
+                *self.failure.lock().unwrap() = Some(anyhow::anyhow!("Lost local audio position"));
+            }
+            return None;
+        };
+        // The overlap supplies context but never counts towards the next ten seconds.
+        let cut = next_start + local_chunk_end(&samples[next_start - start..]);
+        samples.truncate(cut - start);
+        Some((samples, cut))
     }
 
     fn has_progress(&self) -> bool {
@@ -723,6 +897,59 @@ fn normalize_stitch_token(token: &str) -> String {
     } else {
         trimmed.to_lowercase()
     }
+}
+
+// Prefer cutting within 100 ms of quiet in the last second of a local
+// window. Keep every sample and use the actual cut as the next absolute offset.
+fn local_chunk_end(window: &[f32]) -> usize {
+    const HALF: usize = SAMPLE_RATE / 20;
+    const STEP: usize = SAMPLE_RATE / 50;
+    const QUIET_RMS: f32 = 0.002;
+    (0..SAMPLE_RATE - HALF)
+        .step_by(STEP)
+        .map(|back| window.len() - HALF - back)
+        .find(|&cut| {
+            let energy: f32 = window[cut - HALF..cut + HALF].iter().map(|x| x * x).sum();
+            energy <= QUIET_RMS * QUIET_RMS * (2 * HALF) as f32
+        })
+        .unwrap_or(window.len())
+}
+
+// Local recognizers often revise the word at a hard cut. Require a shared
+// phrase, then take its ending from the decoder that heard what followed.
+// An uncertain join must leave the full recording available for a single pass.
+fn append_local_chunk(existing: &mut String, incoming: &str) -> Result<()> {
+    let incoming = incoming.trim();
+    anyhow::ensure!(!incoming.is_empty(), "Empty local chunk");
+    if existing.is_empty() {
+        existing.push_str(incoming);
+        return Ok(());
+    }
+
+    // Only the edges can be shared. Avoid retokenizing a long dictation.
+    const EDGE: usize = 10;
+    let left: Vec<_> = existing.split_whitespace().rev().take(EDGE).collect();
+    let right: Vec<_> = incoming.split_whitespace().take(EDGE + 1).collect();
+    for overlap in (2..=left.len().min(right.len())).rev() {
+        let matches = left[..overlap].iter().rev().zip(&right).all(|(a, b)| {
+            let a = normalize_stitch_token(a);
+            a.chars().any(char::is_alphanumeric) && a == normalize_stitch_token(b)
+        });
+        if matches {
+            anyhow::ensure!(right.len() > overlap, "Local chunk contained only overlap");
+            let keep = existing.len() - left[0].len();
+            existing.truncate(keep);
+            existing.push_str(
+                &incoming
+                    .split_whitespace()
+                    .skip(overlap - 1)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Uncertain local chunk overlap")
 }
 
 fn append_stitched_text(existing: &mut String, incoming: &str) {
@@ -1038,6 +1265,7 @@ impl TranscriptionManager {
                 match loaded_engine {
                     LoadedEngine::Whisper(ref mut e) => e.unload_model(),
                     LoadedEngine::Parakeet(ref mut e) => e.unload_model(),
+                    LoadedEngine::Cohere(_) => {} // Dropping the engine terminates its worker.
                     LoadedEngine::Moonshine(ref mut e) => e.unload_model(),
                     LoadedEngine::MoonshineStreaming(ref mut e) => e.unload_model(),
                     LoadedEngine::SenseVoice(ref mut e) => e.unload_model(),
@@ -1256,6 +1484,9 @@ impl TranscriptionManager {
                                 .transcribe_samples(audio, Some(params))
                                 .map_err(|e| anyhow::anyhow!("Whisper transcription failed: {}", e))
                         }
+                        LoadedEngine::Cohere(engine) => {
+                            engine.transcribe(audio, &settings.selected_language)
+                        }
                         LoadedEngine::Parakeet(parakeet_engine) => {
                             let params = ParakeetInferenceParams {
                                 timestamp_granularity: TimestampGranularity::Segment,
@@ -1458,10 +1689,14 @@ impl TranscriptionManager {
             return Ok(DictationTranscription::Text(String::new()));
         }
 
-        let audio = prepare_transcription_audio(audio);
         let required_model = dictation
             .as_ref()
-            .and_then(|request| request.context.local_override())
+            .and_then(|request| {
+                request
+                    .context
+                    .local_at_press
+                    .or_else(|| request.context.local_override())
+            })
             .map(str::to_owned);
         if let Some(model_id) = &required_model {
             self.wait_for_loading_if_needed();
@@ -1484,8 +1719,25 @@ impl TranscriptionManager {
         let Some((audio, dictation)) = filter_dictation_request(audio, dictation) else {
             return Ok(DictationTranscription::NoSpeech);
         };
+        if let Some(route) = dictation
+            .as_ref()
+            .and_then(|request| request.context.groq.as_ref())
+            .filter(|route| {
+                !route.rate_limited_at_press
+                    && (route.local_model.is_some() || route.rate_limited())
+            })
+        {
+            // Only announce the first admitted local chunk of the switch.
+            route
+                .local_notice
+                .call_once(|| crate::overlay::show_local_speech_notice(&self.app_handle));
+        }
         let sample_count = audio.len();
         log_dictation_attempt(&dictation, "local", sample_count, false);
+        let mut audio = audio;
+        if let Some(request) = &dictation {
+            request.pad_local_end(&mut audio);
+        }
         let result = self.transcribe_with_local_engine(audio, settings, required_model.as_deref());
         if result.is_ok() {
             log_dictation_attempt(&dictation, "local", sample_count, true);
@@ -1552,6 +1804,22 @@ impl TranscriptionManager {
             // Validate the exact credential passed to this request, including
             // each incremental chunk and tail. Never retain the key in context.
             route.validate_credential(&api_key)?;
+            if route.rate_limited() {
+                // A chunk or tail already received 429 in this same dictation.
+                // Do not upload the entire recording again on release.
+                if !allow_local_fallback_on_cloud_error {
+                    anyhow::bail!("Groq reached its request limit.");
+                }
+                return self
+                    .transcribe_with_local_fallback_after_cloud_issue(
+                        "Groq",
+                        "reached its request limit",
+                        audio,
+                        settings,
+                        dictation,
+                    )
+                    .await;
+            }
             route.started();
         }
         log_dictation_attempt(&dictation, "groq", audio.len(), false);
@@ -1562,17 +1830,28 @@ impl TranscriptionManager {
             &audio,
             &settings.selected_language,
             settings.translate_to_english,
+            |limits| {
+                if let Some(route) = direct {
+                    route.observe_limits(limits);
+                }
+            },
         )
         .await;
         if let Some(route) = direct {
             route.finished(response.as_ref().err().map(|err| err.kind()));
         }
+        let primary_direct = direct.is_some();
         match response {
             Ok(text) => {
                 log_dictation_attempt(&dictation, "groq", audio.len(), true);
                 Ok(DictationTranscription::Text(text))
             }
             Err(groq_error) => {
+                warn!(
+                    "Direct Groq transcription failed: kind={} status={:?}",
+                    groq_error.kind().as_str(),
+                    groq_error.status_code()
+                );
                 report_byok_transcription_failure(
                     settings,
                     model_id,
@@ -1585,53 +1864,18 @@ impl TranscriptionManager {
                     return Err(anyhow::Error::new(groq_error).context("Groq transcription failed"));
                 }
 
-                let Some((audio, dictation)) = filter_dictation_request(audio, dictation) else {
-                    return Ok(DictationTranscription::NoSpeech);
-                };
-                let fallback_local_model_id = self
-                    .select_local_fallback_model_id(
-                        self.get_current_model()
-                            .filter(|id| !is_cloud_model_id(id))
-                            .or_else(|| {
-                                if settings.selected_model.is_empty() {
-                                    None
-                                } else {
-                                    Some(settings.selected_model.clone())
-                                }
-                            })
-                            .as_deref(),
-                    )
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Groq transcription failed: {}. No downloaded local model available for fallback.",
-                            groq_error
-                        )
-                    })?;
-
-                let local_engine_loaded = {
-                    let engine_guard = self.lock_engine();
-                    engine_guard.is_some()
-                };
-                let current_model = self.get_current_model();
-                if current_model.as_deref() != Some(fallback_local_model_id.as_str())
-                    || !local_engine_loaded
-                {
-                    warn!(
-                        "Switching transcription to local fallback model '{}' after Groq failure",
-                        fallback_local_model_id
-                    );
-                    self.load_model(&fallback_local_model_id).map_err(|load_error| {
-                        anyhow::anyhow!(
-                            "Groq transcription failed: {}. Local fallback model '{}' failed to load: {}",
-                            groq_error,
-                            fallback_local_model_id,
-                            load_error
-                        )
-                    })?;
+                if let Some(request) = dictation.as_ref().filter(|_| primary_direct) {
+                    request.context.attempts.lock().unwrap().groq_fallback =
+                        Some(groq_error.kind());
                 }
-
-                self.transcribe_raw_local_with_settings_async(audio, settings, dictation)
-                    .await
+                self.transcribe_with_local_fallback_after_cloud_issue(
+                    "Groq",
+                    &format!("transcription failed: {groq_error}"),
+                    audio,
+                    settings,
+                    dictation,
+                )
+                .await
             }
         }
     }
@@ -2201,8 +2445,20 @@ impl TranscriptionManager {
             return Ok(DictationTranscription::Text(String::new()));
         }
 
+        // Local recognition must receive exactly the same prepared PCM as the
+        // cloud model. Reapplying gain on fallback can exceed the 4x cap.
+        let audio = prepare_transcription_audio(audio);
         let mut routed_settings = None;
         if let Some(request) = &dictation {
+            if let Some(model) = request.context.local_at_press {
+                anyhow::ensure!(
+                    settings.dictation_model_id() == model,
+                    "Local model changed during recording. Please try again."
+                );
+                return self
+                    .transcribe_raw_local_with_settings_async(audio, settings, dictation)
+                    .await;
+            }
             if let Some(route) = request
                 .context
                 .groq
@@ -2211,18 +2467,17 @@ impl TranscriptionManager {
             {
                 let resolved = route.settings(settings.clone());
                 if route.local_model.is_some() {
-                    // Only an admitted primary request can announce the switch.
-                    // Fn preview and promotion to Ask Selection never reach here.
-                    crate::overlay::show_local_speech_notice(&self.app_handle);
                     return self
                         .transcribe_raw_local_with_settings_async(audio, &resolved, dictation)
                         .await;
+                }
+                if route.rate_limited_at_press {
+                    anyhow::bail!("Groq reached its request limit. No compatible local model is available. Try again later.");
                 }
                 routed_settings = Some(resolved);
             }
         }
         let settings = routed_settings.as_ref().unwrap_or(settings);
-        let audio = prepare_transcription_audio(audio);
         let selected_model_id = if settings.selected_model.is_empty() {
             None
         } else {
@@ -2381,6 +2636,22 @@ impl TranscriptionManager {
                 })?;
                 LoadedEngine::Whisper(engine)
             }
+            EngineType::Cohere => {
+                let engine =
+                    super::cohere::CohereEngine::load(self.app_handle.path().app_data_dir()?)
+                        .inspect_err(|error| {
+                            let _ = self.app_handle.emit(
+                                "model-state-changed",
+                                ModelStateEvent {
+                                    event_type: "loading_failed".to_string(),
+                                    model_id: Some(model_id.to_string()),
+                                    model_name: Some(model_info.name.clone()),
+                                    error: Some(error.to_string()),
+                                },
+                            );
+                        })?;
+                LoadedEngine::Cohere(engine)
+            }
             EngineType::Parakeet => {
                 let mut engine = ParakeetEngine::new();
                 engine
@@ -2399,7 +2670,9 @@ impl TranscriptionManager {
                         );
                         anyhow::anyhow!(error_msg)
                     })?;
-                LoadedEngine::Parakeet(engine)
+                let mut loaded = LoadedEngine::Parakeet(engine);
+                loaded.warm_up_local();
+                loaded
             }
             EngineType::Moonshine => {
                 let mut engine = MoonshineEngine::new();
@@ -2476,6 +2749,7 @@ impl TranscriptionManager {
             *current_model = Some(model_id.to_string());
         }
 
+        self.update_last_activity();
         // Emit loading completed event
         let _ = self.app_handle.emit(
             "model-state-changed",
@@ -2494,6 +2768,48 @@ impl TranscriptionManager {
             load_duration.as_millis()
         );
         Ok(())
+    }
+
+    pub(crate) fn prepare_local_dictation(&self, context: Option<&DictationRequestContext>) {
+        let Some((operation, model)) =
+            context.and_then(|ctx| ctx.local_at_press.map(|id| (ctx.operation_id, id)))
+        else {
+            self.initiate_model_load();
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let idle = mark_local_press(&self.last_activity, now.as_millis() as u64);
+        let replace = self.get_current_model().as_deref() != Some(model);
+        if try_reserve_model_preload(&self.is_loading, &self.engine, replace) {
+            // Both local models already warm on a fresh load.
+            self.spawn_model_load(Some(model.to_owned()));
+        } else if idle && !replace {
+            let manager = self.clone();
+            let generation = self.cancel_generation();
+            tauri::async_runtime::spawn_blocking(move || {
+                // Never queue synthetic work behind a real inference.
+                let Ok(mut engine) = manager.engine.try_lock() else {
+                    return;
+                };
+                if manager.is_cancel_requested()
+                    || manager.cancel_generation() != generation
+                    || manager.get_current_model().as_deref() != Some(model)
+                    || !manager
+                        .dictation_context
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.matches("transcribe", operation))
+                {
+                    return;
+                }
+                if let Some(engine) = engine.as_mut() {
+                    engine.warm_up_local();
+                }
+            });
+        }
     }
 
     /// Best-effort preload from the recording coordinator.
@@ -2581,12 +2897,16 @@ impl TranscriptionManager {
         settings: &AppSettings,
         pressed_at: Instant,
         in_meeting: bool,
+        plain_fn: bool,
     ) {
         if !context.is_standalone_dictation(in_meeting) {
             return;
         }
+        if context.select_local_route(settings, plain_fn) {
+            return;
+        }
         let credential = if groq_api_model_name(&settings.selected_model).is_some()
-            && !settings.scribe_live_dictation
+            && !settings.live_dictation_enabled()
         {
             crate::byok_secrets::load_groq_api_key(&self.app_handle, settings)
                 .ok()
@@ -2653,57 +2973,22 @@ impl TranscriptionManager {
         }
     }
 
-    pub(crate) fn start_dictation_incremental_session(
-        &self,
-        binding_id: &str,
-        audio_manager: Arc<AudioRecordingManager>,
-        context: DictationRequestContext,
-    ) -> Result<()> {
-        self.start_incremental_session_inner(binding_id, audio_manager, Some(context))
-    }
-
-    pub fn start_incremental_session(
-        &self,
-        binding_id: &str,
-        audio_manager: Arc<AudioRecordingManager>,
-    ) -> Result<()> {
-        self.start_incremental_session_inner(binding_id, audio_manager, None)
-    }
-
-    fn start_incremental_session_inner(
+    pub(crate) fn start_incremental_session(
         &self,
         binding_id: &str,
         audio_manager: Arc<AudioRecordingManager>,
         dictation: Option<DictationRequestContext>,
-    ) -> Result<()> {
-        self.clear_cancel_request();
-
-        let settings = get_settings(&self.app_handle);
-        if !settings.incremental_transcription_enabled {
-            return Ok(());
-        }
-
-        if settings.translate_to_english {
-            debug!(
-                "Skipping incremental session for binding '{}' because translate_to_english is enabled",
-                binding_id
-            );
-            return Ok(());
-        }
-
-        let active_model_id = if settings.selected_model.is_empty() {
+        settings: &AppSettings,
+    ) {
+        let active_model = if settings.selected_model.is_empty() {
             self.get_current_model().unwrap_or_default()
         } else {
             settings.selected_model.clone()
         };
-        if active_model_id.is_empty() || !is_cloud_model_id(&active_model_id) {
-            debug!(
-                "Skipping incremental session for binding '{}' because active model '{}' is not cloud",
-                binding_id, active_model_id
-            );
-            return Ok(());
+        if !incremental_enabled(settings, &active_model, dictation.as_ref()) {
+            return;
         }
-
+        self.clear_cancel_request();
         let runtime = Arc::new(IncrementalRuntime::with_dictation(dictation));
         let binding = binding_id.to_string();
         let manager_clone = self.clone();
@@ -2725,8 +3010,6 @@ impl TranscriptionManager {
             runtime,
             worker_handle,
         });
-
-        Ok(())
     }
 
     async fn run_incremental_worker(
@@ -2736,7 +3019,10 @@ impl TranscriptionManager {
         runtime: Arc<IncrementalRuntime>,
     ) {
         let started_at = Instant::now();
-        let mut speech_buffer = Vec::<f32>::new();
+        let local = runtime
+            .local_context()
+            .map(|ctx| audio_manager.local_chunk_reader(&binding_id, ctx.operation_id));
+        let mut cloud_buffer = Vec::<f32>::new();
         let mut saw_pause = false;
 
         loop {
@@ -2747,43 +3033,55 @@ impl TranscriptionManager {
                 break;
             }
 
-            if started_at.elapsed() < CHUNK_WARMUP_DURATION {
-                runtime.wait_for_poll(Duration::from_millis(200)).await;
-                continue;
-            }
-
-            let drained = audio_manager.drain_recording_delta(&binding_id);
             let mut made_progress = false;
-
-            if let Some(delta) = drained {
-                if !delta.samples.is_empty() {
-                    speech_buffer.extend_from_slice(&delta.samples);
-                    made_progress = true;
+            if local.is_none() {
+                if started_at.elapsed() < CHUNK_WARMUP_DURATION {
+                    runtime.wait_for_poll(Duration::from_millis(200)).await;
+                    continue;
                 }
-                if delta.saw_pause {
-                    saw_pause = true;
+                if let Some(delta) = audio_manager.drain_recording_delta(&binding_id) {
+                    if !delta.samples.is_empty() {
+                        cloud_buffer.extend_from_slice(&delta.samples);
+                        made_progress = true;
+                    }
+                    saw_pause |= delta.saw_pause;
                 }
             }
 
             'chunking: loop {
                 let next_start = runtime.next_chunk_start.load(Ordering::Relaxed);
-                let available = speech_buffer.len().saturating_sub(next_start);
-                if available < CHUNK_SAMPLES {
-                    break;
-                }
-
-                let extra_after_min = available - CHUNK_SAMPLES;
-                if !saw_pause && extra_after_min < CHUNK_FORCE_WAIT_SAMPLES {
-                    break;
-                }
-
-                let chunk_end = next_start + CHUNK_SAMPLES;
                 let chunk_start = next_start.saturating_sub(CHUNK_OVERLAP_SAMPLES);
-                let chunk_samples = speech_buffer[chunk_start..chunk_end].to_vec();
+                let (chunk_samples, chunk_end) = if let Some(reader) = &local {
+                    let Some(chunk) = runtime
+                        .next_local_chunk(next_start, |range| reader.read(range))
+                        .await
+                    else {
+                        return;
+                    };
+                    debug!(
+                        "Local chunk ready at {}ms (threshold={} samples)",
+                        started_at.elapsed().as_millis(),
+                        next_start + CHUNK_SAMPLES
+                    );
+                    chunk
+                } else {
+                    let chunk_end = next_start + CHUNK_SAMPLES;
+                    if cloud_buffer.len() < chunk_end
+                        || (!saw_pause && cloud_buffer.len() - chunk_end < CHUNK_FORCE_WAIT_SAMPLES)
+                    {
+                        break;
+                    }
+                    (cloud_buffer[chunk_start..chunk_end].to_vec(), chunk_end)
+                };
                 let (chunk_samples, dictation_request) = if let Some(context) = &runtime.dictation {
                     let Some((samples, request)) =
                         context.request_audio(chunk_samples, chunk_start..chunk_end)
                     else {
+                        if local.is_some() {
+                            *runtime.failure.lock().unwrap() =
+                                Some(anyhow::anyhow!("Local chunk rejected by speech gate"));
+                            break 'chunking;
+                        }
                         runtime.next_chunk_start.store(chunk_end, Ordering::Relaxed);
                         saw_pause = false;
                         made_progress = true;
@@ -2811,6 +3109,11 @@ impl TranscriptionManager {
 
                 match chunk_result {
                     Ok(DictationTranscription::NoSpeech) => {
+                        if local.is_some() {
+                            *runtime.failure.lock().unwrap() =
+                                Some(anyhow::anyhow!("No speech in local chunk"));
+                            break 'chunking;
+                        }
                         runtime.next_chunk_start.store(chunk_end, Ordering::Relaxed);
                         saw_pause = false;
                         made_progress = true;
@@ -2819,8 +3122,10 @@ impl TranscriptionManager {
                         if self.cancel_requested.load(Ordering::Relaxed) {
                             break 'chunking;
                         }
-                        let mut assembled = runtime.assembled_raw.lock().unwrap();
-                        append_stitched_text(&mut assembled, &chunk_text);
+                        if let Err(error) = runtime.append_chunk(&chunk_text) {
+                            *runtime.failure.lock().unwrap() = Some(error);
+                            break 'chunking;
+                        }
                         runtime.next_chunk_start.store(chunk_end, Ordering::Relaxed);
                         let count = runtime.chunk_count.fetch_add(1, Ordering::Relaxed) + 1;
                         debug!(
@@ -2852,7 +3157,7 @@ impl TranscriptionManager {
                 break;
             }
 
-            if !made_progress {
+            if local.is_none() && !made_progress {
                 runtime.wait_for_poll(CHUNK_POLL_INTERVAL).await;
             }
         }
@@ -2921,16 +3226,19 @@ impl TranscriptionManager {
             return Err(anyhow::anyhow!("Transcription cancelled"));
         }
 
+        let local = session.runtime.local_context().is_some();
         let mut worker_handle = session.worker_handle;
         match timeout(STOP_IN_FLIGHT_WAIT, async { (&mut worker_handle).await }).await {
             Ok(join_result) => {
                 if let Err(join_err) = join_result {
+                    anyhow::ensure!(!local, "Local chunk worker failed: {join_err}");
                     warn!("Incremental worker join error: {}", join_err);
                 }
             }
             Err(_) => {
                 warn!("Timed out waiting for incremental in-flight chunk; aborting worker");
                 worker_handle.abort();
+                anyhow::ensure!(!local, "Local chunk worker timed out");
             }
         }
 
@@ -2941,7 +3249,7 @@ impl TranscriptionManager {
             .and_then(|context| context.groq.as_deref())
             .is_some_and(|route| route.eligible(DictationPass::Primary));
         if let Some(error) = session.runtime.failure.lock().unwrap().take() {
-            if direct || error.is::<ProviderFailure>() {
+            if local || direct || error.is::<ProviderFailure>() {
                 return Err(error);
             }
             let completed_chunk_count = session.runtime.chunk_count.load(Ordering::Relaxed);
@@ -2981,12 +3289,19 @@ impl TranscriptionManager {
                     tail_audio,
                     tail_start.min(full_samples.len())..full_samples.len(),
                 )
-                .map(|(audio, request)| (audio, Some(request)))
+                .map(|(audio, mut request)| {
+                    request.final_audio = true;
+                    (audio, Some(request))
+                })
                 .unwrap_or_default()
         } else {
             (tail_audio, None)
         };
         let tail_sample_count = tail_audio.len();
+        anyhow::ensure!(
+            !local || tail_sample_count > 0,
+            "Local tail rejected by speech gate"
+        );
         info!(
             "Incremental finalization state completed_chunks={} next_chunk_start={} full_samples={} tail_samples={}",
             completed_chunk_count,
@@ -3017,19 +3332,20 @@ impl TranscriptionManager {
                 }
             }
             match tail_result {
-                Ok(Ok(DictationTranscription::NoSpeech)) => {}
+                Ok(Ok(DictationTranscription::NoSpeech)) => {
+                    anyhow::ensure!(!local, "No speech in local tail");
+                }
                 Ok(Ok(DictationTranscription::Text(tail_text))) => {
                     if self.cancel_requested.load(Ordering::Relaxed) {
                         return Err(anyhow::anyhow!("Transcription cancelled"));
                     }
-                    let mut assembled = session.runtime.assembled_raw.lock().unwrap();
-                    append_stitched_text(&mut assembled, &tail_text);
+                    session.runtime.append_chunk(&tail_text)?;
                     debug!(
                         "Incremental tail processed in {}ms",
                         tail_st.elapsed().as_millis()
                     );
                 }
-                Ok(Err(err)) if direct || err.is::<ProviderFailure>() => return Err(err),
+                Ok(Err(err)) if local || direct || err.is::<ProviderFailure>() => return Err(err),
                 Ok(Err(err)) => {
                     warn!(
                         "Incremental tail failed after {} completed chunk(s); using completed chunks: {}",
@@ -3043,7 +3359,7 @@ impl TranscriptionManager {
                         "tail_failed",
                     );
                 }
-                Err(_) if direct => {
+                Err(_) if local || direct => {
                     anyhow::bail!("Incremental tail timed out; using full-pass fallback")
                 }
                 Err(_)
@@ -3087,7 +3403,11 @@ impl TranscriptionManager {
         }
 
         let settings = get_settings(&self.app_handle);
-        let final_result = self.apply_transcription_filters(raw, &settings);
+        let final_result = if local {
+            self.filter_with_audio_levels(raw, &settings, audio_levels(full_samples), true)
+        } else {
+            self.apply_transcription_filters(raw, &settings)
+        };
         info!(
             "Incremental transcription finalized with {} chunk(s)",
             completed_chunk_count
@@ -3329,6 +3649,7 @@ impl TranscriptionManager {
             return Ok(DictationTranscription::NoSpeech);
         };
         request.pass = pass;
+        request.final_audio = true;
         self.transcribe_with_source_policy(
             audio,
             source,
@@ -3367,6 +3688,9 @@ impl TranscriptionManager {
             return Err(anyhow::anyhow!("Transcription cancelled"));
         }
 
+        let operation = dictation
+            .as_ref()
+            .map(|request| request.context.operation_id);
         let raw_transcription = self
             .transcribe_raw_with_settings(
                 audio,
@@ -3383,12 +3707,21 @@ impl TranscriptionManager {
             self.maybe_unload_immediately("speech-free transcription");
             return Ok(DictationTranscription::NoSpeech);
         };
+        let raw_empty = raw_transcription.trim().is_empty();
         let filtered_result = self.filter_with_audio_levels(
             raw_transcription,
             settings,
             levels,
             retire_phrase_filter,
         );
+        if let Some(id) = operation.filter(|_| filtered_result.trim().is_empty()) {
+            let stage = if raw_empty {
+                "recognizer"
+            } else {
+                "text_filter"
+            };
+            info!("Empty dictation operation={id} stage={stage}");
+        }
 
         let et = std::time::Instant::now();
         let translation_note = if settings.translate_to_english {
@@ -3454,6 +3787,96 @@ impl Drop for TranscriptionManager {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn local_press_rewarms_once_after_inactivity() {
+        let last = AtomicU64::new(100);
+        assert!(!mark_local_press(&last, 100 + LOCAL_REWARM_IDLE_MS - 1));
+        let after_sleep = 8 * 60 * 60 * 1000;
+        assert!(mark_local_press(&last, after_sleep));
+        assert!(!mark_local_press(&last, after_sleep + 1));
+        assert!(!mark_local_press(&last, 5)); // Clock moved back.
+        assert!(mark_local_press(&last, 5 + LOCAL_REWARM_IDLE_MS));
+    }
+
+    #[test]
+    fn local_chunks_require_selected_standalone_route_and_opt_in() {
+        let mut settings = crate::settings::get_default_settings();
+        for model in [COHERE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID] {
+            settings.select_dictation_model(model.into());
+            settings.incremental_transcription_enabled = true;
+            let mut context = DictationRequestContext::new("transcribe", 1, None);
+            assert!(!incremental_enabled(&settings, model, None));
+            assert!(!incremental_enabled(&settings, model, Some(&context)));
+            assert!(context.select_local_route(&settings, true));
+            assert!(incremental_enabled(&settings, model, Some(&context)));
+            settings.translate_to_english = true;
+            assert!(!incremental_enabled(&settings, model, Some(&context)));
+            settings.translate_to_english = false;
+            settings.incremental_transcription_enabled = false;
+            assert!(!incremental_enabled(&settings, model, Some(&context)));
+            settings.incremental_transcription_enabled = true;
+            settings.select_dictation_model(GROQ_MODEL_WHISPER_LARGE_V3.into());
+            assert!(!incremental_enabled(
+                &settings,
+                GROQ_MODEL_WHISPER_LARGE_V3,
+                Some(&context)
+            ));
+            assert!(incremental_enabled(
+                &settings,
+                GROQ_MODEL_WHISPER_LARGE_V3,
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn local_chunk_cut_keeps_original_coordinates_and_overlapping_tail() {
+        let mut pcm = vec![0.1; SAMPLE_RATE * 24];
+        assert_eq!(local_chunk_end(&pcm[..CHUNK_SAMPLES]), CHUNK_SAMPLES);
+        let pause = CHUNK_SAMPLES - SAMPLE_RATE / 2;
+        pcm[pause - SAMPLE_RATE / 10..pause + SAMPLE_RATE / 10].fill(0.0);
+        let first = local_chunk_end(&pcm[..CHUNK_SAMPLES]);
+        assert!(first.abs_diff(pause) <= SAMPLE_RATE / 20);
+        let second = first + local_chunk_end(&pcm[first..first + CHUNK_SAMPLES]);
+        assert_eq!(second, first + CHUNK_SAMPLES);
+        let tail_start = incremental_tail_start(2, second, pcm.len()).unwrap();
+        assert_eq!(tail_start, second - CHUNK_OVERLAP_SAMPLES);
+        assert_eq!(
+            pcm[..first].len() + (second - first) + pcm[tail_start..].len() - CHUNK_OVERLAP_SAMPLES,
+            pcm.len()
+        );
+    }
+
+    #[test]
+    fn local_chunks_join_only_on_shared_words_and_reject_incomplete_text() {
+        let mut context = DictationRequestContext::new("transcribe", 1, None);
+        context.local_at_press = Some(COHERE_MODEL_ID);
+        let runtime = IncrementalRuntime::with_dictation(Some(context));
+        assert!(runtime.append_chunk("   ").is_err());
+        runtime
+            .append_chunk("Include the performance numbers.")
+            .unwrap();
+        runtime
+            .append_chunk("Performance numbers in the project notes.")
+            .unwrap();
+        runtime
+            .append_chunk("The project notes, then send it.")
+            .unwrap();
+        for bad in [
+            "",
+            "send it.",
+            "It might repeat.",
+            "ses notes and then",
+            "这是一句话",
+        ] {
+            assert!(runtime.append_chunk(bad).is_err());
+        }
+        assert_eq!(
+            runtime.assembled_raw.lock().unwrap().as_str(),
+            "Include the performance numbers in the project notes, then send it."
+        );
+    }
 
     #[test]
     fn model_preload_skips_busy_locks_and_only_replaces_an_engine_on_request() {
@@ -3580,6 +4003,59 @@ mod tests {
     }
 
     #[test]
+    fn local_dictation_stays_offline_and_only_plain_fn_arms_the_tail() {
+        for model in [
+            COHERE_MODEL_ID,
+            DEFAULT_LOCAL_MODEL_ID,
+            GROQ_MODEL_WHISPER_LARGE_V3,
+            super::super::model::SONIOX_MODEL_RT_V6,
+        ] {
+            for (plain_fn, translate) in [(true, false), (false, false), (true, true)] {
+                let mut settings = crate::settings::get_default_settings();
+                settings.select_dictation_model(model.to_owned());
+                settings.translate_to_english = translate;
+                let analysis = DictationAnalysis::test_unarmed();
+                let mut context =
+                    DictationRequestContext::new("transcribe", 42, Some(analysis.clone()));
+                let local = matches!(model, COHERE_MODEL_ID | DEFAULT_LOCAL_MODEL_ID);
+                assert_eq!(context.select_local_route(&settings, plain_fn), local);
+                assert_eq!(analysis.arm_fn_tail(1), local && plain_fn && !translate);
+                if local {
+                    assert_eq!(context.local_at_press, Some(model));
+                    assert!(!context.allows_groq_recovery());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_fn_adds_decoder_silence_to_the_final_local_request_only() {
+        let analysis = DictationAnalysis::test_local_fn();
+        assert!(analysis.arm_fn_tail(1_000_000_000));
+        analysis.observe_fn_tail(&crate::audio_toolkit::audio::MonoPacket {
+            capture_ns: 1_000_000_000,
+            sample_rate: 16_000,
+            samples: vec![0.0; 640],
+        });
+        let context = DictationRequestContext::new("transcribe", 42, Some(analysis.clone()));
+        let (mut audio, mut request) = context
+            .request_audio(vec![0.01; SAMPLE_RATE], 0..SAMPLE_RATE)
+            .unwrap();
+        request.final_audio = true;
+        request.pad_local_end(&mut audio);
+        assert_eq!(audio.len(), SAMPLE_RATE);
+        assert!(analysis.try_early_fn_release(1_040_000_000));
+        request.final_audio = false;
+        request.pad_local_end(&mut audio);
+        assert_eq!(audio.len(), SAMPLE_RATE);
+        request.final_audio = true;
+        request.pad_local_end(&mut audio);
+        assert_eq!(audio.len(), SAMPLE_RATE + 960);
+        assert_eq!(audio[SAMPLE_RATE - 1], 0.01);
+        assert!(audio[SAMPLE_RATE..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
     fn only_standalone_microphone_dictation_participates_in_groq_health() {
         for (binding, meeting, expected) in [
             ("transcribe", false, true),
@@ -3697,6 +4173,41 @@ mod tests {
             append_stitched_text(&mut assembled, next);
             assert_eq!(assembled, expected, "case: {name}");
         }
+    }
+
+    #[tokio::test]
+    async fn local_chunks_request_exact_windows_and_stop_interrupts_pending_audio() {
+        let runtime = IncrementalRuntime::with_dictation(None);
+        let (first, cut) = runtime
+            .next_local_chunk(0, |range| async move {
+                assert_eq!(range, 0..10 * SAMPLE_RATE);
+                let mut pcm = vec![0.2; range.len()];
+                pcm[9 * SAMPLE_RATE..].fill(0.0);
+                Some(pcm)
+            })
+            .await
+            .unwrap();
+        assert!(cut < CHUNK_SAMPLES);
+        assert_eq!(first.len(), cut);
+        let (next, end) = runtime
+            .next_local_chunk(cut, |range| async move {
+                assert_eq!(range, cut - CHUNK_OVERLAP_SAMPLES..cut + CHUNK_SAMPLES);
+                Some(vec![0.2; range.len()])
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.len(), CHUNK_SAMPLES + CHUNK_OVERLAP_SAMPLES);
+        assert_eq!(end, cut + CHUNK_SAMPLES);
+
+        let wait = runtime.next_local_chunk(end, |_| std::future::pending());
+        tokio::pin!(wait);
+        assert!(timeout(Duration::from_millis(1), &mut wait).await.is_err());
+        runtime.stop();
+        assert!(timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(runtime.failure.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -3961,6 +4472,44 @@ mod tests {
                 expected,
                 "levels={levels:?}, transcription={transcription:?}"
             );
+        }
+    }
+
+    #[test]
+    fn empty_dictation_requires_a_failed_route_and_positive_speech_evidence() {
+        let context = DictationRequestContext::new("transcribe", 60, None);
+        let speech = SpeechEvidence::Complete {
+            max_score: 0.9619064,
+        };
+        assert!(context.empty_dictation_reason(speech, "", false).is_none());
+        assert_eq!(
+            context.empty_dictation_reason(speech, "", true).as_deref(),
+            Some("Soniox returned no text for this recording.")
+        );
+        context.attempts.lock().unwrap().groq_fallback =
+            Some(groq_client::DirectTranscriptionErrorKind::NetworkError);
+        assert_eq!(
+            context
+                .empty_dictation_reason(speech, "  ", false)
+                .as_deref(),
+            Some("Uttr could not connect to Groq. Local transcription produced no usable text.")
+        );
+        assert!(context
+            .empty_dictation_reason(speech, "Yes", false)
+            .is_none());
+        for evidence in [
+            SpeechEvidence::Unknown,
+            SpeechEvidence::Complete { max_score: 0.01 },
+            SpeechEvidence::Complete { max_score: 0.29 },
+            SpeechEvidence::Complete {
+                max_score: f32::NAN,
+            },
+        ] {
+            for soniox in [false, true] {
+                assert!(context
+                    .empty_dictation_reason(evidence, "", soniox)
+                    .is_none());
+            }
         }
     }
 

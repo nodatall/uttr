@@ -660,7 +660,7 @@ export const useSettingsStore = create<SettingsStore>()(
       }));
       if (providerId === "groq" || providerId === "openai") {
         await get().refreshInstallAccess();
-      } else if (providerId === "elevenlabs") {
+      } else if (providerId === "elevenlabs" || providerId === "soniox") {
         await get().loadInstallAccessSnapshot();
       }
     },

@@ -1429,18 +1429,6 @@ fn refresh_microphone_stream_after_suspected_no_input(
     }
 }
 
-fn should_use_incremental_transcription(settings: &AppSettings, tm: &TranscriptionManager) -> bool {
-    let active_model_id = if settings.selected_model.is_empty() {
-        tm.get_current_model().unwrap_or_default()
-    } else {
-        settings.selected_model.clone()
-    };
-
-    settings.incremental_transcription_enabled
-        && !settings.translate_to_english
-        && is_cloud_model_id(&active_model_id)
-}
-
 fn start_transcription_session(app: &AppHandle, binding_id: &str, started: bool) {
     if started {
         if should_register_cancel_shortcut(binding_id, started) {
@@ -1622,6 +1610,15 @@ where
     complete_dictation_operation_if_active(operation_id, publish)
 }
 
+fn show_dictation_failure(app: &AppHandle, message: String) {
+    // Global dictation often runs with the main webview hidden or unloaded.
+    app.dialog()
+        .message(message)
+        .title("Dictation failed")
+        .kind(MessageDialogKind::Error)
+        .show(|_| {});
+}
+
 fn report_transcription_failure(
     app: &AppHandle,
     completion_mode: TranscriptionCompletionMode,
@@ -1630,16 +1627,58 @@ fn report_transcription_failure(
 ) -> bool {
     publish_transcription_error_if_operation_active(operation_id, || {
         if completion_mode == TranscriptionCompletionMode::Standard {
-            // Global dictation often runs with the main webview hidden or unloaded.
-            app.dialog()
-                .message(message)
-                .title("Dictation failed")
-                .kind(MessageDialogKind::Error)
-                .show(|_| {});
+            show_dictation_failure(app, message);
         } else {
             let _ = app.emit("transcription-error", message);
         }
     })
+}
+
+async fn finish_empty_dictation(
+    history: &HistoryManager,
+    operation_id: OperationId,
+    samples: Vec<f32>,
+    reason: &str,
+    settings: &AppSettings,
+    is_cancelled: impl Fn() -> bool,
+    report: impl FnOnce(String),
+) {
+    let retain = settings.recording_retention_period
+        != crate::settings::RecordingRetentionPeriod::PreserveLimit
+        || settings.history_limit > 0;
+    let mut entry_id = None;
+    let next_step = if !retain {
+        "Recording retention is disabled. Please dictate again."
+    } else {
+        match persist_with_cancellation_rollback(
+            &is_cancelled,
+            || history.save_transcription(samples, String::new(), None, None, "dictation"),
+            |id| history.rollback_dictation_entry(id),
+        )
+        .await
+        {
+            Ok(Some(id)) => {
+                entry_id = Some(id);
+                "You can play the recording in Transcriptions."
+            }
+            Ok(None) => return,
+            Err(err) => {
+                error!("Failed to save audio after empty transcription: {err}");
+                "Uttr could not save the recording. Please dictate again."
+            }
+        }
+    };
+    if is_cancelled() {
+        rollback_cancelled_dictation_history(history, entry_id);
+        return;
+    }
+    complete_persisted_dictation_if_active(history, entry_id, operation_id, || {
+        warn!(
+            "Empty transcription operation={operation_id} saved={}",
+            entry_id.is_some()
+        );
+        report(format!("{reason} {next_step}"));
+    });
 }
 
 fn show_recovered_dictation(
@@ -4198,7 +4237,7 @@ fn handle_transcription_stop(
     binding_id: &str,
     operation_id: OperationId,
     samples: Option<Vec<f32>>,
-    scribe: Option<crate::scribe_live::Session>,
+    live_session: Option<crate::scribe_live::Session>,
     recording_duration: Option<Duration>,
     observed_fn_hold: Option<Duration>,
     post_process: bool,
@@ -4426,12 +4465,14 @@ fn handle_transcription_stop(
         }
 
         let settings = get_settings(&ah);
-        let is_scribe = scribe.is_some();
-        let transcription_result = if let Some(session) = scribe {
-            session
-                .finish(samples)
-                .await
-                .map(|raw| tm_for_worker.finish_live_dictation(raw, &samples_clone))
+        let is_live_dictation = live_session.is_some();
+        let mut empty_soniox = false;
+        let transcription_result = if let Some(session) = live_session {
+            let soniox = session.is_soniox();
+            session.finish(samples).await.map(|raw| {
+                empty_soniox = soniox && raw.trim().is_empty();
+                tm_for_worker.finish_live_dictation(raw, &samples_clone)
+            })
         } else if use_incremental
             && samples.len() >= SHORT_UTTERANCE_SAMPLES
             && has_incremental_progress
@@ -4569,42 +4610,37 @@ fn handle_transcription_stop(
                 return;
             }
             Ok((DictationTranscription::Text(transcription), recovered)) => {
-                if dictation_output_was_cancelled(
-                    operation_id,
-                    &completion_context,
-                    quick_cancel_generation_at_start,
-                    &tm_for_worker,
-                    cancel_generation_at_start,
-                ) {
+                let is_cancelled = || {
+                    dictation_output_was_cancelled(
+                        operation_id,
+                        &completion_context,
+                        quick_cancel_generation_at_start,
+                        &tm_for_worker,
+                        cancel_generation_at_start,
+                    )
+                };
+                if is_cancelled() {
                     debug!("Quick dictation was cancelled before output handling");
                     restore_ui_after_transcription(&ah, &completion_context);
                     return;
                 }
                 let output_evidence = match &dictation_context {
-                    Some(context) => Some(context.output_evidence().await),
+                    Some(context) => Some((context, context.output_evidence().await)),
                     None => None,
                 };
-                if dictation_output_was_cancelled(
-                    operation_id,
-                    &completion_context,
-                    quick_cancel_generation_at_start,
-                    &tm_for_worker,
-                    cancel_generation_at_start,
-                ) {
+                if is_cancelled() {
                     debug!("Quick dictation was cancelled while awaiting speech evidence");
                     restore_ui_after_transcription(&ah, &completion_context);
                     return;
                 }
-                if dictation_context.as_ref().zip(output_evidence).is_some_and(
-                    |(context, evidence)| {
-                        context.reject_output(
-                            evidence,
-                            &samples_clone,
-                            observed_fn_hold,
-                            &transcription,
-                        )
-                    },
-                ) {
+                if output_evidence.is_some_and(|(context, evidence)| {
+                    context.reject_output(
+                        evidence,
+                        &samples_clone,
+                        observed_fn_hold,
+                        &transcription,
+                    )
+                }) {
                     cancel_incremental_for_completion(
                         &tm_for_worker,
                         &binding_id,
@@ -4644,6 +4680,26 @@ fn handle_transcription_stop(
                     }
                     return;
                 }
+                if let Some((context, reason)) = output_evidence.and_then(|(context, evidence)| {
+                    context
+                        .empty_dictation_reason(evidence, &transcription, empty_soniox)
+                        .map(|reason| (context, reason))
+                }) {
+                    finish_empty_dictation(
+                        &hm,
+                        operation_id,
+                        samples_clone,
+                        &reason,
+                        &get_settings(&ah),
+                        is_cancelled,
+                        |message| {
+                            tm_for_worker.commit_dictation_route(context);
+                            show_dictation_failure(&ah, message);
+                        },
+                    )
+                    .await;
+                    return;
+                }
                 debug!(
                     "{}",
                     format_transcription_completion_log(
@@ -4651,7 +4707,7 @@ fn handle_transcription_stop(
                         transcription.chars().count()
                     )
                 );
-                if !transcription.is_empty() {
+                if !transcription.trim().is_empty() {
                     let settings = get_settings(&ah);
                     if completion_mode == TranscriptionCompletionMode::EditMode {
                         let session_id = current_ask_selection_session_id();
@@ -4948,15 +5004,6 @@ fn handle_transcription_stop(
                             }
                         }
                     } else {
-                        let is_cancelled = || {
-                            dictation_output_was_cancelled(
-                                operation_id,
-                                &completion_context,
-                                quick_cancel_generation_at_start,
-                                &tm_for_worker,
-                                cancel_generation_at_start,
-                            )
-                        };
                         let dictation_history_entry_id = match persist_with_cancellation_rollback(
                             is_cancelled,
                             || {
@@ -4984,13 +5031,7 @@ fn handle_transcription_stop(
                             return;
                         }
 
-                        if dictation_output_was_cancelled(
-                            operation_id,
-                            &completion_context,
-                            quick_cancel_generation_at_start,
-                            &tm_for_worker,
-                            cancel_generation_at_start,
-                        ) {
+                        if is_cancelled() {
                             rollback_cancelled_dictation_history(&hm, dictation_history_entry_id);
                             restore_ui_after_transcription(&ah, &completion_context);
                             return;
@@ -5045,6 +5086,12 @@ fn handle_transcription_stop(
                                             }),
                                         );
                                     }
+                                }
+
+                                if ah_clone.try_state::<crate::HistoryOnlySmoke>().is_some() {
+                                    log::info!("Release smoke skipped dictation paste");
+                                    restore_ui_after_transcription(&ah_clone, &paste_completion_context);
+                                    return;
                                 }
 
                                 let text_for_paste = final_text.clone();
@@ -5156,7 +5203,10 @@ fn handle_transcription_stop(
                     change_tray_icon(&ah, TrayIconState::Idle);
                     return;
                 }
-                if suspected_no_input && !is_scribe && !retry_started.load(Ordering::Acquire) {
+                if suspected_no_input
+                    && !is_live_dictation
+                    && !retry_started.load(Ordering::Acquire)
+                {
                     refresh_microphone_stream_after_suspected_no_input(
                         &ah,
                         &binding_id,
@@ -5242,13 +5292,14 @@ impl TranscribeAction {
         utils::cancel_pending_overlay_transitions();
 
         let settings = get_settings(app);
+        let plain_fn = matches!(&live_gate, Some(crate::scribe_live::LiveGate::Fn(_)));
         let live_gate = live_gate.filter(|_| {
-            settings.scribe_live_dictation
+            settings.live_dictation_enabled()
                 && !settings.translate_to_english
                 && self.completion_mode == TranscriptionCompletionMode::Standard
         });
         let access = get_install_access_snapshot(app);
-        // Standalone Scribe is BYOK-only. A selected model with a cleared key
+        // Standalone live dictation is BYOK-only. A selected model with a cleared key
         // reports its configuration error after the Fn gate admits the recording.
         if live_gate.is_none() && !install_access_allows_transcription(&access) {
             change_tray_icon(app, TrayIconState::Idle);
@@ -5432,14 +5483,15 @@ impl TranscribeAction {
             }
         }
         tm.cancel_incremental_session();
-        let using_scribe = live_gate.is_some();
+        let using_live_dictation = live_gate.is_some();
         if let Some(context) = dictation_context.as_mut().filter(|_| recording_started) {
-            if operation_id.is_some() && !using_scribe {
+            if operation_id.is_some() && !using_live_dictation {
                 tm.choose_dictation_route(
                     context,
                     &settings,
                     start_time,
                     active_meeting_binding_for_quick_dictation(app, &binding_id).is_some(),
+                    plain_fn,
                 );
             }
             tm.begin_dictation_context(context.clone());
@@ -5447,9 +5499,6 @@ impl TranscribeAction {
         let local_override = dictation_context
             .as_ref()
             .and_then(DictationRequestContext::local_override);
-        let use_incremental = !using_scribe
-            && local_override.is_none()
-            && should_use_incremental_transcription(&settings, &tm);
         if let (true, Some(operation), Some(gate), Some(context)) = (
             recording_started,
             operation_id,
@@ -5481,25 +5530,23 @@ impl TranscribeAction {
         // is useful, but it can wait until after the overlay has been requested.
         if let Some(model_id) = local_override {
             tm.preload_local_override(model_id);
-        } else if !using_scribe
+        } else if !using_live_dictation
             && (preload_model_id.is_empty() || !is_cloud_model_id(&preload_model_id))
         {
-            tm.initiate_model_load();
+            tm.prepare_local_dictation(dictation_context.as_ref().filter(|_| recording_started));
         } else {
             debug!(
                 "Skipping preload for cloud model '{}' in hot path",
                 preload_model_id
             );
         }
-        if recording_started && use_incremental {
-            let result = if let Some(context) = dictation_context {
-                tm.start_dictation_incremental_session(&binding_id, Arc::clone(&rm), context)
-            } else {
-                tm.start_incremental_session(&binding_id, Arc::clone(&rm))
-            };
-            if let Err(e) = result {
-                warn!("Failed to start incremental transcription session: {}", e);
-            }
+        if recording_started && !using_live_dictation {
+            tm.start_incremental_session(
+                &binding_id,
+                Arc::clone(&rm),
+                dictation_context,
+                &settings,
+            );
         }
 
         debug!(
@@ -5560,12 +5607,12 @@ impl ShortcutAction for TranscribeAction {
         // When post-processing is enabled in settings, apply it automatically for normal
         // transcription. The dedicated post-process hotkey still forces it on.
         let post_process = self.post_process || settings.post_process_enabled;
-        let scribe = crate::scribe_live::take_for_stop(operation_id);
-        let observed_fn_hold = scribe
+        let live_session = crate::scribe_live::take_for_stop(operation_id);
+        let observed_fn_hold = live_session
             .as_ref()
             .and_then(|session| session.verified_release_hold())
             .or(observed_fn_hold);
-        let use_incremental = scribe.is_none()
+        let use_incremental = live_session.is_none()
             && tm.signal_incremental_stop(
                 binding_id,
                 (self.completion_mode == TranscriptionCompletionMode::Standard)
@@ -5600,7 +5647,7 @@ impl ShortcutAction for TranscribeAction {
         );
         let samples = if let Some(meeting_binding_id) = meeting_restore_binding.as_deref() {
             rm.finish_borrowed_recording_and_restore(binding_id, meeting_binding_id)
-        } else if scribe.is_some() {
+        } else if live_session.is_some() {
             rm.stop_recording_unpadded(binding_id)
         } else {
             rm.stop_recording(binding_id)
@@ -5636,7 +5683,7 @@ impl ShortcutAction for TranscribeAction {
             binding_id,
             operation_id,
             samples,
-            scribe,
+            live_session,
             recording_duration,
             observed_fn_hold,
             post_process,
@@ -6950,6 +6997,58 @@ mod tests {
             || {},
         ));
         release_dictation_operation(cancelled_operation);
+    }
+
+    #[tokio::test]
+    async fn empty_fallback_preserves_playable_audio_only_for_retained_active_dictation() {
+        let mut settings = get_default_settings();
+        settings.recording_retention_period =
+            crate::settings::RecordingRetentionPeriod::PreserveLimit;
+        for (case, limit, cancelled) in [(0, 20, false), (1, 0, false), (2, 20, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let history = HistoryManager::new_for_test(root.path()).unwrap();
+            let operation = u64::MAX - 960 - case;
+            settings.history_limit = limit;
+            let mut notice = None;
+            super::finish_empty_dictation(
+                &history,
+                operation,
+                vec![0.0063; 31_520],
+                "Groq timed out. Local transcription produced no usable text.",
+                &settings,
+                || cancelled && history.get_latest_entry().unwrap().is_some(),
+                |message| notice = Some(message),
+            )
+            .await;
+            let saved = history.get_latest_entry().unwrap();
+            if cancelled {
+                assert!(notice.is_none());
+            } else {
+                let notice = notice.unwrap();
+                assert!(notice.contains("Groq timed out."));
+                assert!(notice.contains("Local transcription produced no usable text"));
+                assert_eq!(notice.contains("play the recording"), limit > 0);
+            }
+            if cancelled || limit == 0 {
+                assert!(saved.is_none());
+                assert_eq!(
+                    std::fs::read_dir(root.path().join("recordings"))
+                        .unwrap()
+                        .count(),
+                    0
+                );
+            } else {
+                let entry = saved.unwrap();
+                assert_eq!(entry.recording_source, "dictation");
+                assert!(entry.transcription_text.is_empty());
+                assert!(entry.post_processed_text.is_none());
+                let wav =
+                    hound::WavReader::open(history.get_audio_file_path(&entry.file_name)).unwrap();
+                assert_eq!(wav.duration(), 31_520);
+                assert_eq!(wav.spec().sample_rate, 16_000);
+            }
+            release_dictation_operation(operation);
+        }
     }
 
     #[tokio::test]

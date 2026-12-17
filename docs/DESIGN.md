@@ -140,7 +140,7 @@ If macOS input permissions are missing, show both grant states even on a hidden 
 
 Settings groups are single rounded containers with internal row dividers. Each row has label content on the left and the control on the right. Descriptions should be short and only visible when they help the user decide.
 
-Cloud transcription models use the same selectable cards in the Models screen. Keep variants from the same provider together in a stable order. Mark a cloud choice active immediately. If saving fails, restore the saved choice and show the error. Show switching progress while a local engine loads. Configure provider credentials on the API Keys screen.
+Cloud transcription models use the same selectable cards in the Models screen. Keep variants from the same provider together in a stable order. Mark a cloud choice active immediately. If saving fails, restore the saved choice and show the error. Show switching progress while a local engine loads. Configure provider credentials on the API Keys screen. Live microphone models use the same cloud cards. Keep Models and API Keys accessible if the user clears the active live model’s key.
 
 ## Buttons
 
@@ -168,9 +168,11 @@ Start the recording bar's 90 ms fade-in as soon as the shortcut is pressed. Skip
 
 Animate only active waveforms. Clear stale levels between recordings and keep the meeting waveform independent of quick dictation.
 
-When a temporary Groq fallback starts local recognition, show a separate notice without taking focus, even if the app and recording bar are hidden. Explain the 30-second limit and that text cleanup is unchanged. Keep the selected model visible in settings.
+When a temporary Groq fallback starts local recognition, show a separate notice without taking focus, even if the app and recording bar are hidden. Explain the provider's rate limit or the 30-second connection delay and that text cleanup is unchanged. Show the rate limit notice once per cooldown. Keep the selected model visible in settings.
 
 When Groq recovers a failed cloud dictation, paste the recovered text before showing a native alert. Name the original provider, explain the failure, and tell the user which model transcribed the recording and whether their selection was saved. If the retry fails, show both failures in the alert.
+
+When local fallback produces no usable text for detected speech, explain the failure in a native alert. Offer playback only when History retained the recording. Mark audio-only dictations as failed and keep Play, Save and Delete available. Disable copying and skip Copy Last for these entries.
 
 Full-system meeting recording uses the session/settings surface for status and should not show the compact bottom recording overlay while passively recording. If normal dictation runs during a meeting, show the compact overlay only for that nested dictation/transcribing flow, then return to the meeting state with the bottom overlay hidden.
 

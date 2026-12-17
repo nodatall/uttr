@@ -176,7 +176,7 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
     if (row)
       document
         .querySelector<HTMLButtonElement>(
-          `[data-history-entry-id="${row.id}"] button`,
+          `[data-history-entry-id="${row.id}"] button:not(:disabled)`,
         )
         ?.focus();
   }, [page, onReady, reviewing]);
@@ -395,7 +395,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const [showCopied, setShowCopied] = useState(false);
-  const displayText = entry.display_text;
+  const displayText = entry.display_text.trim();
   const isSession = !!entry.meeting;
   const videoLabel = t("settings.history.videoAvailable", {
     defaultValue: "Video available",
@@ -458,28 +458,36 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
             )}
             <MeetingProgress status={entry.meeting} />
           </p>
-          <button
-            type="button"
-            onClick={handlePrimaryClick}
-            className={`w-full text-left text-[15px] leading-7 text-text/74 transition-colors hover:text-text ${
-              isSession ? "cursor-pointer" : "cursor-copy"
-            }`}
-            title={
-              isSession
-                ? t("settings.history.openSession", {
-                    defaultValue: "Open meeting",
-                  })
-                : t("settings.history.copyToClipboard")
-            }
-            style={{
-              display: "-webkit-box",
-              WebkitLineClamp: 3,
-              WebkitBoxOrient: "vertical",
-              overflow: "hidden",
-            }}
-          >
-            {previewText}
-          </button>
+          {!previewText ? (
+            <p className="text-[15px] leading-7 text-text/74">
+              {t("settings.history.failedDictation", {
+                defaultValue: "Transcription failed. Play the recording below.",
+              })}
+            </p>
+          ) : (
+            <button
+              type="button"
+              onClick={handlePrimaryClick}
+              className={`w-full text-left text-[15px] leading-7 text-text/74 transition-colors hover:text-text ${
+                isSession ? "cursor-pointer" : "cursor-copy"
+              }`}
+              title={
+                isSession
+                  ? t("settings.history.openSession", {
+                      defaultValue: "Open meeting",
+                    })
+                  : t("settings.history.copyToClipboard")
+              }
+              style={{
+                display: "-webkit-box",
+                WebkitLineClamp: 3,
+                WebkitBoxOrient: "vertical",
+                overflow: "hidden",
+              }}
+            >
+              {previewText}
+            </button>
+          )}
         </div>
         <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
           <button

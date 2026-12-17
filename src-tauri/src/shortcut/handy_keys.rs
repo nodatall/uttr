@@ -39,6 +39,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::audio_toolkit::DictationAnalysis;
+use crate::managers::audio::AudioRecordingManager;
+use crate::managers::transcription::is_accidental_fn_tap;
 use crate::settings::{self, get_settings, ShortcutBinding};
 use crate::transcription_coordinator::{is_transcribe_binding, transcribe_binding_push_to_talk};
 
@@ -104,6 +107,41 @@ struct PendingModifierOnlyRelease {
     due_at: Instant,
     force: bool,
     observed_fn_hold: Option<Duration>,
+    adaptive: Option<DictationAnalysis>,
+}
+
+impl PendingModifierOnlyRelease {
+    fn due(
+        &mut self,
+        now: Instant,
+        modifiers: handy_keys::Modifiers,
+        host_ns: impl FnOnce() -> u64,
+    ) -> bool {
+        if now >= self.due_at {
+            return true;
+        }
+        let elapsed = now.saturating_duration_since(self.due_at - MODIFIER_ONLY_RELEASE_DEBOUNCE);
+        if elapsed < Duration::from_millis(40) {
+            return false;
+        }
+        // One decision on the first poll after 40 ms. Never retry a noisy or
+        // stale observation, and never shorten a late poll or a changed gesture.
+        let Some(analysis) = self.adaptive.take() else {
+            return false;
+        };
+        let early = elapsed < Duration::from_millis(60)
+            && self.force
+            && modifiers.is_empty()
+            && self.observed_fn_hold.is_some()
+            && !is_accidental_fn_tap(self.observed_fn_hold)
+            && analysis.try_early_fn_release(host_ns());
+        log::info!(
+            "[latency] local Fn release early={} checked_ms={}",
+            early,
+            elapsed.as_millis()
+        );
+        early
+    }
 }
 
 #[derive(Default)]
@@ -133,6 +171,10 @@ impl PlainFnGesture {
         last_empty_poll: Instant,
         received_at: Instant,
     ) -> Option<Duration> {
+        let mut pending_release = pending_release;
+        if let Some(pending) = pending_release.as_deref_mut() {
+            pending.adaptive = None;
+        }
         if event.key.is_some() || event.changed_modifier != Some(handy_keys::Modifiers::FN) {
             // Chords and other key activity cannot supply an isolated Fn gesture.
             self.pressed_after = None;
@@ -797,6 +839,10 @@ impl HandyKeysState {
                                 effective_changed_modifier,
                             ),
                             observed_fn_hold,
+                            adaptive: observed_fn_hold
+                                .filter(|_| !is_accidental_fn_tap(observed_fn_hold))
+                                .and_then(|_| app.try_state::<Arc<AudioRecordingManager>>())
+                                .and_then(|manager| manager.arm_local_fn_release()),
                         },
                     );
                     pending_modifier_only_presses.remove(binding_id);
@@ -832,7 +878,7 @@ impl HandyKeysState {
         let mut completed_releases = Vec::new();
         let mut cancelled_releases = Vec::new();
 
-        for (binding_id, pending) in pending_modifier_only_releases.iter() {
+        for (binding_id, pending) in pending_modifier_only_releases.iter_mut() {
             let Some((hotkey, _)) = modifier_only_bindings.get(binding_id) else {
                 cancelled_releases.push(binding_id.clone());
                 continue;
@@ -845,7 +891,11 @@ impl HandyKeysState {
                 continue;
             }
 
-            if now >= pending.due_at {
+            if pending.due(
+                now,
+                modifier_only_modifiers,
+                crate::meeting_feed::host_time_ns,
+            ) {
                 completed_releases.push((
                     binding_id.clone(),
                     pending.hotkey_string.clone(),
@@ -1638,6 +1688,54 @@ mod tests {
             due_at: up + MODIFIER_ONLY_RELEASE_DEBOUNCE,
             force: true,
             observed_fn_hold: hold,
+            adaptive: None,
+        }
+    }
+
+    fn observed_release(up: Instant, level: f32) -> PendingModifierOnlyRelease {
+        let mut pending = pending_fn_release(Some(Duration::from_millis(300)), up);
+        let analysis = DictationAnalysis::test_local_fn();
+        assert!(analysis.arm_fn_tail(1_000_000_000));
+        analysis.observe_fn_tail(&crate::audio_toolkit::audio::MonoPacket {
+            capture_ns: 1_010_000_000,
+            sample_rate: 16_000,
+            samples: vec![level; 480],
+        });
+        pending.adaptive = Some(analysis);
+        pending
+    }
+
+    #[test]
+    fn adaptive_fn_only_shortens_isolated_quiet_local_holds() {
+        use handy_keys::Modifiers;
+        let up = Instant::now();
+        let at = |ms| up + Duration::from_millis(ms);
+        let now = || 1_040_000_000;
+        let mut quiet = observed_release(up, 0.0);
+        let handle = quiet.adaptive.clone().unwrap();
+        assert!(!quiet.due(at(39), Modifiers::empty(), now));
+        assert!(quiet.due(at(40), Modifiers::empty(), now));
+        assert!(handle.released_early());
+
+        let mut tap = observed_release(up, 0.0);
+        tap.observed_fn_hold = Some(Duration::from_millis(199));
+        let mut chord = observed_release(up, 0.0);
+        assert!(!chord.due(at(40), Modifiers::FN, now));
+        let cancelled = observed_release(up, 0.0);
+        cancelled.adaptive.as_ref().unwrap().invalidate();
+        let mut repress = observed_release(up, 0.0);
+        PlainFnGesture::default().observe(&raw_fn_edge(true), Some(&mut repress), up, at(25));
+        for mut pending in [
+            tap,
+            chord,
+            cancelled,
+            repress,
+            observed_release(up, 0.02),
+            pending_fn_release(Some(Duration::from_millis(300)), up),
+        ] {
+            assert!(!pending.due(at(40), Modifiers::empty(), now));
+            assert!(!pending.due(at(99), Modifiers::empty(), now));
+            assert!(pending.due(at(100), Modifiers::empty(), now));
         }
     }
 
@@ -1837,6 +1935,7 @@ mod tests {
                                     effective_changed_modifier,
                                 ),
                                 observed_fn_hold: None,
+                                adaptive: None,
                             },
                         );
                         self.pending_presses.remove(&binding_id);

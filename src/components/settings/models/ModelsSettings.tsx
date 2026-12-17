@@ -29,7 +29,8 @@ const useModelsSettingsController = () => {
     Boolean(
       settings?.byok_enabled ||
         settings?.debug_mode ||
-        settings?.scribe_live_dictation,
+        settings?.scribe_live_dictation ||
+        settings?.soniox_live_dictation,
     );
   const [languageFilter, setLanguageFilter] = useState("all");
   const [languageDropdownOpen, setLanguageDropdownOpen] = useState(false);

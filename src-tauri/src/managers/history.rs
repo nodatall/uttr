@@ -437,7 +437,7 @@ impl HistoryManager {
         // Count-based history retention applies only to normal dictations.
         // Meeting sessions are intentionally unbounded unless manually deleted.
         let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND recording_source != 'full_system_audio' ORDER BY timestamp DESC"
+            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND recording_source != 'full_system_audio' ORDER BY timestamp DESC, id DESC"
         )?;
 
         let rows = stmt.query_map([], |row| {
@@ -597,7 +597,7 @@ impl HistoryManager {
         let mut stmt = conn.prepare(
             "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source, meeting_status
              FROM transcription_history
-             ORDER BY timestamp DESC
+             ORDER BY timestamp DESC, id DESC
              LIMIT 1",
         )?;
 
@@ -1427,6 +1427,18 @@ mod tests {
         assert_eq!(entry.transcription_text, "second");
         assert_eq!(entry.post_processed_text.as_deref(), Some("processed"));
         assert_eq!(entry.recording_source, "dictation");
+
+        // A failed dictation in the same second must block Copy Last and
+        // survive a one-entry retention limit.
+        insert_entry(&conn, 200, "", None);
+        let latest = manager.get_latest_entry_with_conn(&conn).unwrap().unwrap();
+        assert_eq!(latest.id, 3);
+        assert!(latest.transcription_text.is_empty());
+        let expired = HistoryManager::count_cleanup_candidates(&conn, 1).unwrap();
+        assert_eq!(
+            expired.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [2, 1]
+        );
     }
 
     #[test]

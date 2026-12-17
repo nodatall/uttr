@@ -371,6 +371,7 @@ async fn transcribe_chunk_with_groq(
                 samples,
                 selected_language,
                 translate_to_english,
+                |_| {},
             )
             .await
             {

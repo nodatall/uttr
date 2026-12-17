@@ -124,7 +124,10 @@ pub fn get_post_process_api_key_statuses(app: AppHandle) -> Result<HashMap<Strin
         .post_process_providers
         .iter()
         .map(|provider| provider.id.as_str())
-        .chain(std::iter::once(crate::byok_secrets::ELEVENLABS_SECRET_KEY));
+        .chain([
+            crate::byok_secrets::ELEVENLABS_SECRET_KEY,
+            crate::byok_secrets::SONIOX_SECRET_KEY,
+        ]);
     Ok(provider_ids
         .map(|provider_id| {
             let has_key = crate::byok_secrets::load_provider_api_key(&app, &settings, provider_id)

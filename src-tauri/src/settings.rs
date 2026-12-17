@@ -424,6 +424,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub scribe_live_dictation: bool,
     #[serde(default)]
+    pub soniox_live_dictation: bool,
+    #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default = "default_install_id")]
     pub install_id: String,
@@ -1135,6 +1137,7 @@ pub fn get_default_settings() -> AppSettings {
         selected_model: "".to_string(),
         selected_model_is_explicit: false,
         scribe_live_dictation: false,
+        soniox_live_dictation: false,
         onboarding_completed: false,
         install_id: default_install_id(),
         device_fingerprint_hash: default_device_fingerprint_hash(),
@@ -1188,8 +1191,14 @@ pub fn get_default_settings() -> AppSettings {
 }
 
 impl AppSettings {
+    pub fn live_dictation_enabled(&self) -> bool {
+        self.soniox_live_dictation || self.scribe_live_dictation
+    }
+
     pub fn dictation_model_id(&self) -> &str {
-        if self.scribe_live_dictation {
+        if self.soniox_live_dictation {
+            crate::managers::model::SONIOX_MODEL_RT_V6
+        } else if self.scribe_live_dictation {
             crate::managers::model::ELEVENLABS_MODEL_SCRIBE_V3_LIVE
         } else {
             &self.selected_model
@@ -1199,7 +1208,8 @@ impl AppSettings {
     pub fn select_dictation_model(&mut self, model_id: String) {
         self.scribe_live_dictation =
             model_id == crate::managers::model::ELEVENLABS_MODEL_SCRIBE_V3_LIVE;
-        if !self.scribe_live_dictation {
+        self.soniox_live_dictation = model_id == crate::managers::model::SONIOX_MODEL_RT_V6;
+        if !self.live_dictation_enabled() {
             self.selected_model = model_id;
             self.selected_model_is_explicit = true;
         } else if self.selected_model.is_empty() {
@@ -1684,6 +1694,30 @@ mod tests {
             reloaded.select_dictation_model(DEFAULT_LOCAL_MODEL_ID.to_string());
             assert_eq!(reloaded.dictation_model_id(), DEFAULT_LOCAL_MODEL_ID);
             assert!(!reloaded.scribe_live_dictation);
+        }
+    }
+
+    #[test]
+    fn live_models_are_exclusive_and_keep_the_compatible_engine_across_restart() {
+        use crate::managers::model::{
+            ELEVENLABS_MODEL_SCRIBE_V3_LIVE, GROQ_MODEL_WHISPER_LARGE_V3_TURBO, SONIOX_MODEL_RT_V6,
+        };
+        let mut settings = get_default_settings();
+        let turbo = GROQ_MODEL_WHISPER_LARGE_V3_TURBO;
+        settings.select_dictation_model(turbo.into());
+        for id in [
+            ELEVENLABS_MODEL_SCRIBE_V3_LIVE,
+            SONIOX_MODEL_RT_V6,
+            ELEVENLABS_MODEL_SCRIBE_V3_LIVE,
+            SONIOX_MODEL_RT_V6,
+            turbo,
+        ] {
+            settings.select_dictation_model(id.into());
+            settings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+            assert_eq!(settings.selected_model, turbo);
+            assert_eq!(settings.dictation_model_id(), id);
+            assert_eq!(settings.live_dictation_enabled(), id != turbo);
+            assert!(!(settings.scribe_live_dictation && settings.soniox_live_dictation));
         }
     }
 

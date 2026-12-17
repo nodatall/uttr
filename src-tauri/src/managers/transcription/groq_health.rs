@@ -1,9 +1,9 @@
 //! A press owns one speech route. Only committing an admitted operation can
 //! change the next press, even if several chunks or a full-pass retry ran.
 use super::{groq_api_model_name, AppSettings, DictationPass, EngineType, ModelInfo};
-use crate::groq_client::DirectTranscriptionErrorKind;
+use crate::groq_client::{DirectTranscriptionErrorKind, GroqLimits};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 #[derive(PartialEq)]
@@ -18,11 +18,15 @@ pub(super) struct GroqHealth {
     configuration: Option<Arc<Configuration>>,
     previous_failure: bool,
     local_until: Option<Instant>,
+    limits: GroqLimits,
 }
 
 pub(super) struct GroqRoute {
     configuration: Arc<Configuration>,
     pub(super) local_model: Option<String>,
+    pub(super) rate_limited_at_press: bool,
+    pub(super) local_notice: Once,
+    limits: Mutex<GroqLimits>,
     outcome: Mutex<Option<Outcome>>,
 }
 
@@ -44,7 +48,7 @@ impl GroqHealth {
         let configuration = credential
             .filter(|key| {
                 !key.trim().is_empty()
-                    && !settings.scribe_live_dictation
+                    && !settings.live_dictation_enabled()
                     && groq_api_model_name(&settings.selected_model).is_some()
             })
             .map(|key| Configuration {
@@ -52,11 +56,20 @@ impl GroqHealth {
                 language: settings.selected_language.clone(),
                 credential: Sha256::digest(key.trim()).into(),
             });
-        if self.configuration.as_deref() != configuration.as_ref()
-            || self.local_until.is_some_and(|until| now >= until)
-        {
+        let changed = self.configuration.as_deref() != configuration.as_ref();
+        if changed || self.local_until.is_some_and(|until| now >= until) {
+            // Invalidate old operations. Expiry alone doesn't change the daily budget.
+            let daily_requests = if changed {
+                None
+            } else {
+                self.limits.daily_requests
+            };
             *self = Self {
                 configuration: configuration.map(Arc::new),
+                limits: GroqLimits {
+                    daily_requests,
+                    retry_at: None,
+                },
                 ..Default::default()
             };
         }
@@ -66,6 +79,9 @@ impl GroqHealth {
         Some(GroqRoute {
             configuration: self.configuration.clone()?,
             local_model: self.local_until.and_then(|_| choose_local()),
+            rate_limited_at_press: self.limits.retry_at.is_some(),
+            local_notice: Once::new(),
+            limits: Mutex::new(self.limits),
             outcome: Mutex::new(None),
         })
     }
@@ -81,6 +97,14 @@ impl GroqHealth {
         let Some(outcome) = route.outcome.lock().unwrap().take() else {
             return;
         };
+        self.limits = *route.limits.lock().unwrap();
+        if let Some(until) = self.limits.retry_at {
+            // Use the provider's deadline from receipt, not the later Stop or
+            // local model completion time. A single 429 is authoritative.
+            self.local_until = Some(until);
+            self.previous_failure = false;
+            return;
+        }
         use DirectTranscriptionErrorKind::*;
         match outcome {
             Outcome::Error(NetworkError | Timeout | Provider5xx) => {
@@ -101,6 +125,25 @@ impl GroqHealth {
 }
 
 impl GroqRoute {
+    pub(super) fn observe_limits(&self, limits: GroqLimits) {
+        let mut observed = self.limits.lock().unwrap();
+        observed.daily_requests = limits.daily_requests.or(observed.daily_requests);
+        observed.retry_at = limits.retry_at.or(observed.retry_at);
+    }
+
+    pub(super) fn rate_limited(&self) -> bool {
+        self.limits.lock().unwrap().retry_at.is_some()
+    }
+
+    pub(super) fn allow_incremental(&self) -> bool {
+        // Learn the account limit with a single final pass. On the 100
+        // requests/day tier a speculative chunk can cost another dictation.
+        let limits = self.limits.lock().unwrap();
+        self.local_model.is_none()
+            && limits.retry_at.is_none()
+            && limits.daily_requests.is_some_and(|n| n > 100)
+    }
+
     pub(super) fn settings(&self, mut settings: AppSettings) -> AppSettings {
         settings.selected_model = self
             .local_model
@@ -149,7 +192,10 @@ pub(super) fn supports_language(model: &ModelInfo, language: &str) -> bool {
             && model.supported_languages.len() > 1
             && matches!(
                 model.engine_type,
-                EngineType::Whisper | EngineType::SenseVoice | EngineType::Parakeet
+                EngineType::Whisper
+                    | EngineType::SenseVoice
+                    | EngineType::Parakeet
+                    | EngineType::Cohere
             );
     }
     model
@@ -195,6 +241,63 @@ mod tests {
         route.started();
         route.finished(error);
         health.commit(&route, now);
+    }
+
+    #[test]
+    fn a_single_429_blocks_reuploads_and_uses_the_response_deadline() {
+        let now = Instant::now();
+        let settings = settings();
+        let mut health = GroqHealth::default();
+        let route = begin(&mut health, &settings, now);
+        assert!(!route.allow_incremental());
+        route.started();
+        let deadline = now + Duration::from_secs(864);
+        route.observe_limits(GroqLimits {
+            daily_requests: Some(100),
+            retry_at: Some(deadline),
+        });
+        route.finished(Some(RateLimited));
+        assert!(route.rate_limited());
+        // A cancelled operation would never commit.
+        assert!(!begin(&mut health, &settings, now).rate_limited());
+        health.commit(&route, now + Duration::from_secs(3));
+
+        let before = deadline - Duration::from_millis(1);
+        let local = begin(&mut health, &settings, before);
+        assert!(local.rate_limited_at_press);
+        assert_eq!(local.local_model.as_deref(), Some(DEFAULT_LOCAL_MODEL_ID));
+        assert!(!local.allow_incremental());
+        let unavailable = health.begin(&settings, Some("a"), before, || None).unwrap();
+        assert!(unavailable.rate_limited_at_press);
+        assert!(unavailable.local_model.is_none());
+        health.commit(&local, before);
+        let retry = begin(&mut health, &settings, deadline);
+        assert!(retry.eligible(DictationPass::Primary));
+        assert!(!retry.rate_limited());
+        assert!(!retry.allow_incremental());
+    }
+
+    #[test]
+    fn speculative_chunks_require_a_confirmed_larger_daily_budget_for_this_key() {
+        let now = Instant::now();
+        let settings = settings();
+        let mut health = GroqHealth::default();
+        for (budget, enabled) in [(None, false), (Some(100), false), (Some(14400), true)] {
+            let route = begin(&mut health, &settings, now);
+            route.started();
+            route.observe_limits(GroqLimits {
+                daily_requests: budget,
+                retry_at: None,
+            });
+            route.finished(None);
+            health.commit(&route, now);
+            assert_eq!(
+                begin(&mut health, &settings, now).allow_incremental(),
+                enabled
+            );
+        }
+        let other = health.begin(&settings, Some("b"), now, || None).unwrap();
+        assert!(!other.allow_incremental());
     }
 
     #[test]

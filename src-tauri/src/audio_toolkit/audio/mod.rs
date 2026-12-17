@@ -2,6 +2,7 @@
 mod device;
 mod import;
 mod recorder;
+mod release_tail;
 mod resampler;
 mod speech_observer;
 mod utils;
