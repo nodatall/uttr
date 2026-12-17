@@ -7,6 +7,7 @@ import {
 import WindowDragRegion from "@/components/ui/WindowDragRegion";
 import { Button } from "@/components/ui/Button";
 import { Check, Keyboard, Mic } from "lucide-react";
+import ModelSetup from "./ModelSetup";
 import type { InputRecovery } from "./useInputStartup";
 
 const AccessibilityOnboarding: React.FC<{
@@ -15,6 +16,10 @@ const AccessibilityOnboarding: React.FC<{
 }> = ({ recovery, retry }) => {
   const { t } = useTranslation();
   const [requestFailed, setRequestFailed] = useState(false);
+
+  if (recovery.kind === "model") {
+    return <ModelSetup onReady={retry} />;
+  }
 
   if (recovery.kind === "error") {
     return (

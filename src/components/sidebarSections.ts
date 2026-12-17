@@ -36,6 +36,7 @@ export const SECTIONS_CONFIG = {
     defaultLabel: "Models",
     icon: Cpu,
     enabled: (settings) =>
+      settings?.hasCohere ||
       shouldShowModelControls(settings?.installAccess ?? null) ||
       Boolean(
         settings?.settings?.byok_enabled ||

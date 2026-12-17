@@ -3,6 +3,7 @@ import { subscribeWithSelector } from "zustand/middleware";
 import { produce } from "immer";
 import { listen } from "@tauri-apps/api/event";
 import { commands, type ModelInfo } from "@/bindings";
+import { COHERE_MODEL_ID } from "@/lib/constants/models";
 
 interface DownloadProgress {
   model_id: string;
@@ -175,7 +176,9 @@ export const useModelStore = create<ModelsStore>()(
         if (result.status === "ok") {
           return true;
         } else {
-          set({ error: `Failed to download model: ${result.error}` });
+          if (result.error !== "Download cancelled") {
+            set({ error: `Failed to download model: ${result.error}` });
+          }
           set(
             produce((state) => {
               clearDownloadState(state, modelId);
@@ -226,7 +229,9 @@ export const useModelStore = create<ModelsStore>()(
         if (result.status === "ok") {
           return true;
         } else {
-          set({ error: `Failed to download model: ${result.error}` });
+          if (result.error !== "Download cancelled") {
+            set({ error: `Failed to download model: ${result.error}` });
+          }
           set(
             produce((state) => {
               clearDownloadState(state, modelId);
@@ -250,6 +255,8 @@ export const useModelStore = create<ModelsStore>()(
         set({ error: null });
         const result = await commands.cancelDownload(modelId);
         if (result.status === "ok") {
+          // Wait for the installer to release its staging directory.
+          if (modelId === COHERE_MODEL_ID) return true;
           set(
             produce((state) => {
               clearDownloadState(state, modelId);
@@ -298,11 +305,6 @@ export const useModelStore = create<ModelsStore>()(
 
         // Load initial data
         await Promise.all([loadModels(), loadCurrentModel()]);
-
-        const state = get();
-        if (state.currentModel.trim().length > 0) {
-          void state.prefetchModel(BACKGROUND_PARAKEET_MODEL_ID);
-        }
 
         // Set up event listeners
         listen<DownloadProgress>("model-download-progress", (event) => {
@@ -413,6 +415,13 @@ export const useModelStore = create<ModelsStore>()(
         });
 
         set({ initialized: true });
+        const state = get();
+        if (
+          state.currentModel.trim() &&
+          state.currentModel !== COHERE_MODEL_ID
+        ) {
+          void state.prefetchModel(BACKGROUND_PARAKEET_MODEL_ID);
+        }
       })().finally(() => {
         initializePromise = null;
       });

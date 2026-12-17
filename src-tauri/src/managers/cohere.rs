@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 pub(super) const DIRECTORY: &str = "cohere-transcribe-2.0-8bit";
-const PYTHON: &str = "runtimes/cohere-mlx-0.6.12/bin/python";
+pub(super) mod install;
 const LANGUAGES: [&str; 14] = [
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];
@@ -28,24 +28,12 @@ fn language(selected: &str) -> &'static str {
     }
 }
 
-pub(super) fn installed(app_dir: &Path) -> bool {
-    let weights = app_dir.join("models").join(DIRECTORY);
+pub(super) fn supported() -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && app_dir.join(PYTHON).is_file()
-        && [
-            "config.json",
-            "model.safetensors",
-            "model.safetensors.index.json",
-            "generation_config.json",
-            "processor_config.json",
-            "special_tokens_map.json",
-            "alignment_tokenizer/tokenizer.json",
-            "alignment_tokenizer/tokenizer_config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-        ]
-        .iter()
-        .all(|file| weights.join(file).is_file())
+        && matches!(
+            tauri_plugin_os::version(),
+            tauri_plugin_os::Version::Semantic(14.., _, _)
+        )
 }
 
 pub(super) struct CohereEngine {
@@ -131,9 +119,11 @@ impl Drop for Worker {
 
 impl Worker {
     fn start(app_dir: &Path) -> Result<Self> {
-        let mut child = Command::new(app_dir.join(PYTHON))
+        let installation =
+            install::paths(app_dir).context("Download Cohere Transcribe 2 in Models first")?;
+        let mut child = Command::new(installation.python)
             .args(["-I", "-u", "-B", "-c", include_str!("cohere_worker.py")])
-            .arg(app_dir.join("models").join(DIRECTORY))
+            .arg(installation.weights)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env(
@@ -148,7 +138,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("Cannot start local Cohere. Run scripts/setup-cohere-local.py again")?;
+            .context("Cannot start local Cohere. Reinstall it in Models.")?;
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let (input, requests) = mpsc::channel();
@@ -218,7 +208,7 @@ mod tests {
     fn cohere_reuses_worker_and_recovers_after_it_exits() {
         let app = PathBuf::from(std::env::var_os("HOME").unwrap())
             .join("Library/Application Support/com.pais.uttr");
-        assert!(installed(&app));
+        assert!(install::paths(&app).is_some());
         let mut wav =
             hound::WavReader::open(std::env::var_os("UTTR_COHERE_TEST_WAV").unwrap()).unwrap();
         assert_eq!(wav.spec().sample_rate, 16000);
@@ -245,7 +235,7 @@ mod tests {
     #[test]
     fn cohere_requires_runtime_and_weights() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!installed(dir.path()));
+        assert!(install::paths(dir.path()).is_none());
         assert!(CohereEngine::load(dir.path().to_owned()).is_err());
     }
 }

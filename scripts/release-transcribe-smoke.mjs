@@ -13,8 +13,10 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
+import { createSmokeRun, finishSmokeRun } from "./smoke-artifacts.mjs";
 
-const repoRoot = path.resolve(new URL("..", import.meta.url).pathname);
+const repoRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const artifactRoot = path.join(
   repoRoot,
   "agent-scratch",
@@ -85,8 +87,7 @@ async function main() {
   }
 
   const provider = resolveProvider();
-  const runId = new Date().toISOString().replace(/[:.]/g, "-");
-  scratchDir = path.join(artifactRoot, runId);
+  scratchDir = await createSmokeRun(artifactRoot, keepArtifacts);
   const homeDir = path.join(scratchDir, "home");
   const appDataDir = path.join(
     homeDir,
@@ -281,7 +282,7 @@ Options:
   --record-seconds <seconds>      Recording duration. Default: 5.
   --preflight-only                Verify provider/settings setup without launching Uttr.
   --no-screenshots                Skip desktop screenshot evidence capture.
-  --keep-artifacts                Keep scratch evidence after a successful run.
+  --keep-artifacts                Keep this run outside automatic cleanup.
 
 Provider setup:
   By default, the smoke test copies your current Uttr app profile, including
@@ -1214,19 +1215,18 @@ async function canListenOnLocalhost(port) {
 }
 
 async function cleanup(success) {
-  if (!success) {
+  if (!preflightOnly) {
     await closeSmokeTextEditDocument().catch(() => {});
+    if (!success && smokeDocumentCreated) {
+      await closeEmptyFrontTextEditDocument().catch(() => {});
+      await closeTextEditDocumentsContaining(phrase).catch(() => {});
+      await closeTextEditDocumentsContaining(smokeDocumentMarker).catch(
+        () => {},
+      );
+    }
+    await closeEmptyTextEditDocuments().catch(() => {});
+    await quitTextEditIfNoDocuments().catch(() => {});
   }
-  if (success) {
-    await closeSmokeTextEditDocument().catch(() => {});
-  }
-  if (!success && smokeDocumentCreated) {
-    await closeEmptyFrontTextEditDocument().catch(() => {});
-    await closeTextEditDocumentsContaining(phrase).catch(() => {});
-    await closeTextEditDocumentsContaining(smokeDocumentMarker).catch(() => {});
-  }
-  await closeEmptyTextEditDocuments().catch(() => {});
-  await quitTextEditIfNoDocuments().catch(() => {});
 
   if (tauriProcess) {
     cleaningUpTauri = true;
@@ -1252,8 +1252,11 @@ async function cleanup(success) {
     await scrubSensitiveProfileArtifacts();
   }
 
-  if (success && scratchDir && !keepArtifacts && !preserveArtifacts) {
-    await rm(scratchDir, { recursive: true, force: true });
+  if (scratchDir) {
+    await finishSmokeRun(scratchDir, {
+      keep: keepArtifacts,
+      saveEvidence: !success || preserveArtifacts,
+    });
   }
 }
 

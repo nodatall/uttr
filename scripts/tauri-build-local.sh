@@ -52,6 +52,11 @@ if [[ ! -x "${TAURI_BIN}" ]]; then
   exit 1
 fi
 
+if [[ "${TAURI_CMD}" == "dev" || "${TAURI_CMD}" == "build" ]] &&
+  [[ "$OSTYPE" == darwin* || "$OSTYPE" == linux* ]] && command -v python3 >/dev/null; then
+  python3 -I "${ROOT_DIR}/scripts/clean-debug-cache.py"
+fi
+
 if [[ "${TAURI_CMD}" == "dev" ]]; then
   if [[ -z "${VITE_PORT:-}" ]]; then
     VITE_PORT="$(node <<'NODE'

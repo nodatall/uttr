@@ -20,6 +20,7 @@ type FullSystemAudioTestState = {
   permissions?: { microphone: boolean | "timeout"; accessibility: boolean };
   savedElevenLabsKey?: boolean;
   holdTurboSave?: boolean;
+  cohereDownload?: "missing" | "ready";
   settings: {
     record_full_system_audio: boolean;
     always_on_microphone: boolean;
@@ -414,7 +415,9 @@ async function installBrowserMocks(
           case "get_current_model": {
             const saved =
               localStorage.getItem("mock-selected-model") ??
-              "parakeet-tdt-0.6b-v3";
+              (testState.settings.onboarding_completed
+                ? "parakeet-tdt-0.6b-v3"
+                : "");
             if (turboSaveInProgress) {
               // Deliver an engine-triggered read after the new preference has been committed.
               await new Promise((resolve) =>
@@ -482,6 +485,46 @@ async function installBrowserMocks(
             return null;
           case "has_any_models_available":
             return true;
+          case "cancel_download":
+            window.dispatchEvent(new Event("cancel-install"));
+            return null;
+          case "download_model": {
+            if (
+              !testState.cohereDownload ||
+              args.modelId !== "cohere-transcribe-2.0"
+            ) {
+              throw new Error("Unexpected download");
+            }
+            const id = args.modelId;
+            dispatchTauriEvent("model-download-progress", {
+              model_id: id,
+              downloaded: 42,
+              total: 100,
+              percentage: 42,
+            });
+            const completed = await new Promise<boolean>((resolve) => {
+              window.addEventListener("finish-install", () => resolve(true), {
+                once: true,
+              });
+              window.addEventListener("cancel-install", () => resolve(false), {
+                once: true,
+              });
+            });
+            if (!completed) {
+              dispatchTauriEvent("model-download-cancelled", id);
+              throw "Download cancelled";
+            }
+            dispatchTauriEvent("model-extraction-started", id);
+            await new Promise((resolve) =>
+              window.addEventListener("finish-extraction", resolve, {
+                once: true,
+              }),
+            );
+            testState.cohereDownload = "ready";
+            dispatchTauriEvent("model-extraction-completed", id);
+            dispatchTauriEvent("model-download-complete", id);
+            return null;
+          }
           case "get_available_models":
             return [
               {
@@ -490,8 +533,8 @@ async function installBrowserMocks(
                 description: "Test model",
                 filename: "parakeet.bin",
                 url: null,
-                size_mb: 1,
-                is_downloaded: true,
+                size_mb: 478,
+                is_downloaded: testState.settings.onboarding_completed,
                 is_downloading: false,
                 partial_size: 0,
                 is_directory: false,
@@ -499,7 +542,7 @@ async function installBrowserMocks(
                 accuracy_score: 1,
                 speed_score: 1,
                 supports_translation: false,
-                is_recommended: true,
+                is_recommended: !testState.cohereDownload,
                 supported_languages: ["en"],
                 is_custom: false,
               },
@@ -509,9 +552,11 @@ async function installBrowserMocks(
                 description:
                   "Runs on your Mac with 8-bit MLX. Supports 14 languages.",
                 filename: "cohere-transcribe-2.0-8bit",
-                url: null,
-                size_mb: 2572,
-                is_downloaded: true,
+                url: testState.cohereDownload
+                  ? "https://example.org/model/"
+                  : null,
+                size_mb: 2582,
+                is_downloaded: testState.cohereDownload !== "missing",
                 is_downloading: false,
                 partial_size: 0,
                 is_directory: true,
@@ -519,7 +564,7 @@ async function installBrowserMocks(
                 accuracy_score: 0.85,
                 speed_score: 0.8,
                 supports_translation: false,
-                is_recommended: false,
+                is_recommended: Boolean(testState.cohereDownload),
                 supported_languages: ["en", "fr"],
                 is_custom: false,
               },
@@ -818,6 +863,120 @@ test.describe("input startup", () => {
     ).toHaveLength(1);
     return invoked;
   };
+
+  test("first run installs Cohere before enabling input, with cancel and retry", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.useSettingsIpc = true;
+    state.settings.onboarding_completed = false;
+    state.cohereDownload = "missing";
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const download = page.getByRole("button", {
+      name: /Download and use Cohere Transcribe 2/,
+    });
+    await expect(download).toContainText("GB");
+    await expect(
+      page.getByRole("button", { name: /Download and use Parakeet V3/ }),
+    ).toContainText("478 MB");
+    await page.screenshot({ path: testInfo.outputPath("cohere-setup.png") });
+    await download.click();
+    await expect(page.getByText("Downloading 42%")).toBeVisible();
+    await page.getByRole("button", { name: "Cancel download" }).click();
+    await expect(download).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(await calls(page)).not.toContain("initialize_input");
+    await download.click();
+    await expect(page.getByText("Downloading 42%")).toBeVisible();
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-install")),
+    );
+    await expect(page.getByText(/Installing Cohere/)).toBeVisible();
+    expect(await calls(page)).not.toContain("set_active_model");
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-extraction")),
+    );
+    const invoked = await ready(page);
+    expect(
+      invoked.filter((cmd) =>
+        [
+          "set_active_model",
+          "complete_onboarding",
+          "initialize_input",
+        ].includes(cmd),
+      ),
+    ).toEqual(["set_active_model", "complete_onboarding", "initialize_input"]);
+    expect(
+      await page.evaluate(() => localStorage.getItem("mock-selected-model")),
+    ).toBe("cohere-transcribe-2.0");
+    await page.reload();
+    await expect(page.getByTestId("home-workspace")).toBeVisible();
+    expect(await calls(page)).not.toContain("download_model");
+  });
+
+  test("failed setup keeps the cloud option explicit and the download retryable", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    state.useSettingsIpc = true;
+    state.settings.onboarding_completed = false;
+    state.cohereDownload = "missing";
+    state.commandFailures = {
+      download_model: { error: "Could not verify the download." },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const download = page.getByRole("button", {
+      name: /Download and use Cohere/,
+    });
+    await download.click();
+    await expect(page.getByRole("alert")).toContainText("Could not verify");
+    await expect(download).toBeEnabled();
+    expect(await calls(page)).not.toContain("set_active_model");
+    await page.getByRole("button", { name: /Use Groq in the cloud/ }).click();
+    await ready(page);
+    expect(
+      await page.evaluate(() => localStorage.getItem("mock-selected-model")),
+    ).toBe("groq-whisper-large-v3");
+  });
+
+  test("Models installs Cohere without an API key and preserves the previous choice", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.useSettingsIpc = true;
+    state.cohereDownload = "missing";
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 1200, height: 1000 });
+    await page.goto("/");
+    await ready(page);
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "API Keys", exact: true }),
+    ).toHaveCount(0);
+    const cohere = page.getByRole("button", { name: /Cohere Transcribe 2/ });
+    await expect(cohere).toContainText("Recommended");
+    await page.screenshot({ path: testInfo.outputPath("cohere-download.png") });
+    await cohere.click();
+    await expect(page.getByText("Downloading 42%")).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("cohere-progress.png") });
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-install")),
+    );
+    await expect(page.getByText(/Installing Cohere/)).toBeVisible();
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-extraction")),
+    );
+    await expect(cohere).toContainText("Delete");
+    await expect(
+      page.getByRole("button", { name: /Parakeet V3/ }),
+    ).toContainText("Active");
+    expect(await calls(page)).not.toContain("set_active_model");
+    await cohere.click();
+    await expect(cohere).toContainText("Active");
+    await expect(cohere).not.toContainText("Delete");
+  });
 
   test("shares settings and registers once on a confirmed returning launch", async ({
     page,

@@ -67,6 +67,7 @@ reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 sha2 = "0.10"
+ring = "0.17"
 aes-gcm = "0.10.3"
 base64 = "0.22"
 rand = "0.8"

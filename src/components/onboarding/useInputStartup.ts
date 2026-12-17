@@ -6,9 +6,11 @@ import {
 } from "tauri-plugin-macos-permissions-api";
 import { commands } from "@/bindings";
 import { logFrontendStartup } from "@/lib/startupLog";
+import { useModelStore } from "@/stores/modelStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 
 export type InputRecovery =
+  | { kind: "model" }
   | { kind: "permissions"; accessibility: boolean; microphone: boolean }
   | { kind: "error"; reason: "checkFailed" | "startupFailed" };
 
@@ -92,9 +94,27 @@ export function useInputStartup() {
         }
 
         if (!settings.onboarding_completed) {
+          if (platform() === "macos" && !settings.selected_model?.trim()) {
+            await withTimeout(useModelStore.getState().initialize(), 5000);
+            if (disposed) return;
+            if (attempt > 0 && !useModelStore.getState().models.length) {
+              await withTimeout(useModelStore.getState().loadModels(), 5000);
+              if (disposed) return;
+            }
+            const { models, currentModel } = useModelStore.getState();
+            if (!models.length) throw new Error("Models unavailable");
+            const cohere = models.find(
+              (model) => model.engine_type === "Cohere" && model.is_recommended,
+            );
+            if (!currentModel && cohere && !cohere.is_downloaded) {
+              recover({ kind: "model" });
+              return;
+            }
+          }
           const result = await withTimeout(commands.completeOnboarding(), 5000);
           if (disposed) return;
           if (result.status === "error") throw new Error("Onboarding failed");
+          void useModelStore.getState().loadCurrentModel();
           useSettingsStore.setState((state) => ({
             settings: state.settings && {
               ...state.settings,

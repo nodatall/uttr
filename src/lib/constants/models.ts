@@ -1,3 +1,6 @@
+export const COHERE_MODEL_ID = "cohere-transcribe-2.0";
+export const GROQ_MODEL_ID = "groq-whisper-large-v3";
+
 export const SCRIBE_LIVE_MODEL_ID = "elevenlabs-scribe-v3-live";
 
 export const SONIOX_LIVE_MODEL_ID = "soniox-stt-rt-v6";

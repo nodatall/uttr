@@ -2884,6 +2884,7 @@ dependencies = [
  "rdev 0.5.0-2",
  "regex",
  "reqwest",
+ "ring",
  "rodio",
  "rubato",
  "rusqlite",

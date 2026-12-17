@@ -972,6 +972,18 @@ fn ensure_onboarding_defaults(settings: &mut AppSettings) -> bool {
     true
 }
 
+pub(crate) fn finish_onboarding(settings: &mut AppSettings, cohere_ready: bool) {
+    if !settings.onboarding_completed
+        && settings.dictation_model_id().trim().is_empty()
+        && cohere_ready
+    {
+        settings.selected_model = crate::managers::model::COHERE_MODEL_ID.to_string();
+    } else {
+        ensure_default_selected_transcription_model(settings);
+    }
+    settings.onboarding_completed = true;
+}
+
 pub fn ensure_default_selected_transcription_model(settings: &mut AppSettings) -> bool {
     let selected_model = settings.selected_model.trim();
     let retired_default = !settings.selected_model_is_explicit
@@ -1738,6 +1750,29 @@ mod tests {
             reloaded.dictation_model_id(),
             GROQ_MODEL_WHISPER_LARGE_V3_TURBO
         );
+    }
+
+    #[test]
+    fn onboarding_prefers_ready_cohere_only_for_a_new_unselected_install() {
+        use crate::managers::model::{
+            COHERE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, GROQ_MODEL_WHISPER_LARGE_V3,
+        };
+        for (ready, previous, expected) in [
+            (true, "", COHERE_MODEL_ID),
+            (false, "", GROQ_MODEL_WHISPER_LARGE_V3),
+            (true, DEFAULT_LOCAL_MODEL_ID, DEFAULT_LOCAL_MODEL_ID),
+            (
+                true,
+                GROQ_MODEL_WHISPER_LARGE_V3,
+                GROQ_MODEL_WHISPER_LARGE_V3,
+            ),
+        ] {
+            let mut settings = get_default_settings();
+            settings.selected_model = previous.into();
+            finish_onboarding(&mut settings, ready);
+            assert!(settings.onboarding_completed);
+            assert_eq!(settings.dictation_model_id(), expected);
+        }
     }
 
     #[test]

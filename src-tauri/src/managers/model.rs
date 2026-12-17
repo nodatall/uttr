@@ -1,3 +1,4 @@
+use super::cohere;
 use crate::settings::{get_settings, write_settings};
 use anyhow::Result;
 use flate2::read::GzDecoder;
@@ -383,6 +384,7 @@ impl ModelManager {
         .map(String::from)
         .collect();
 
+        let supports_cohere = cohere::supported();
         available_models.insert(
             "parakeet-tdt-0.6b-v3".to_string(),
             ModelInfo {
@@ -400,14 +402,13 @@ impl ModelManager {
                 accuracy_score: 0.80,
                 speed_score: 0.85,
                 supports_translation: false,
-                is_recommended: true,
+                is_recommended: !supports_cohere,
                 supported_languages: parakeet_v3_languages,
                 is_custom: false,
             },
         );
 
-        // Installed separately on Apple Silicon. Never advertise an unavailable download.
-        if super::cohere::installed(&app_handle.path().app_data_dir()?) {
+        if supports_cohere {
             available_models.insert(
                 COHERE_MODEL_ID.to_string(),
                 ModelInfo {
@@ -415,10 +416,10 @@ impl ModelManager {
                     name: "Cohere Transcribe 2".to_string(),
                     description: "Runs on your Mac with 8-bit MLX. Supports 14 languages."
                         .to_string(),
-                    filename: super::cohere::DIRECTORY.to_string(),
-                    url: None,
-                    size_mb: 2572,
-                    is_downloaded: true,
+                    filename: cohere::install::MANAGED.to_string(),
+                    url: Some(cohere::install::weights_url()),
+                    size_mb: cohere::install::size_bytes().div_ceil(1024 * 1024),
+                    is_downloaded: false,
                     is_downloading: false,
                     partial_size: 0,
                     is_directory: true,
@@ -426,8 +427,8 @@ impl ModelManager {
                     accuracy_score: 0.85,
                     speed_score: 0.80,
                     supports_translation: false,
-                    is_recommended: false,
-                    supported_languages: super::cohere::languages(),
+                    is_recommended: true,
+                    supported_languages: cohere::languages(),
                     is_custom: false,
                 },
             );
@@ -591,10 +592,7 @@ impl ModelManager {
         let models = self.available_models.lock().unwrap();
         models
             .values()
-            .filter(|model| {
-                is_user_visible_model_id(&model.id)
-                    && (model.id != COHERE_MODEL_ID || model.is_downloaded)
-            })
+            .filter(|model| is_user_visible_model_id(&model.id))
             .cloned()
             .collect()
     }
@@ -650,6 +648,17 @@ impl ModelManager {
                 model.is_downloaded = true;
                 model.is_downloading = false;
                 model.partial_size = 0;
+                continue;
+            }
+
+            if model.id == COHERE_MODEL_ID {
+                let app = self.app_handle.path().app_data_dir()?;
+                let installation = cohere::install::paths(&app);
+                model.is_downloaded = installation.is_some();
+                let directory = installation.map_or(cohere::install::MANAGED, |i| i.directory);
+                model.filename = directory.to_owned();
+                model.url =
+                    (directory == cohere::install::MANAGED).then(cohere::install::weights_url);
                 continue;
             }
 
@@ -866,6 +875,10 @@ impl ModelManager {
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
+        if model_id == COHERE_MODEL_ID {
+            return self.download_cohere().await;
+        }
+
         let url = model_info
             .url
             .ok_or_else(|| anyhow::anyhow!("No download URL for model"))?;
@@ -1015,8 +1028,8 @@ impl ModelManager {
                     flags.remove(model_id);
                 }
 
-                // Keep partial file for resume functionality
-                return Ok(());
+                // A cancelled setup must not attempt to select an incomplete model.
+                return Err(anyhow::anyhow!("Download cancelled"));
             }
 
             let chunk = chunk.map_err(|e| {
@@ -1207,6 +1220,61 @@ impl ModelManager {
         Ok(())
     }
 
+    async fn download_cohere(&self) -> Result<()> {
+        let id = COHERE_MODEL_ID;
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut models = self.available_models.lock().unwrap();
+            let model = models
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("Unsupported Mac"))?;
+            anyhow::ensure!(!model.is_downloading, "Cohere is already downloading");
+            if model.is_downloaded {
+                let _ = self.app_handle.emit("model-download-complete", id);
+                return Ok(());
+            }
+            self.cancel_flags
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), cancel.clone());
+            model.is_downloading = true;
+        }
+        let total = cohere::install::size_bytes();
+        let result = cohere::install::install(
+            &self.models_dir,
+            &cancel,
+            |downloaded| {
+                let _ = self.app_handle.emit(
+                    "model-download-progress",
+                    DownloadProgress {
+                        model_id: id.into(),
+                        downloaded,
+                        total,
+                        percentage: downloaded as f64 * 100.0 / total as f64,
+                    },
+                );
+            },
+            || {
+                let _ = self.app_handle.emit("model-extraction-started", id);
+            },
+        )
+        .await;
+        self.cancel_flags.lock().unwrap().remove(id);
+        {
+            let mut models = self.available_models.lock().unwrap();
+            let model = models.get_mut(id).unwrap();
+            model.is_downloading = false;
+            model.is_downloaded = result.is_ok();
+        }
+        if let Err(error) = result {
+            let _ = self.app_handle.emit("model-download-cancelled", id);
+            return Err(error);
+        }
+        let _ = self.app_handle.emit("model-extraction-completed", id);
+        let _ = self.app_handle.emit("model-download-complete", id);
+        Ok(())
+    }
+
     pub fn delete_model(&self, model_id: &str) -> Result<()> {
         debug!("ModelManager: delete_model called for: {}", model_id);
 
@@ -1223,6 +1291,13 @@ impl ModelManager {
 
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+
+        if model_id == COHERE_MODEL_ID {
+            anyhow::ensure!(
+                model_info.url.is_some() && !model_info.is_downloading,
+                "Only a completed Uttr installation can be removed"
+            );
+        }
 
         debug!("ModelManager: Found model info: {:?}", model_info);
 
@@ -1346,6 +1421,11 @@ impl ModelManager {
             } else {
                 warn!("No active download found for: {}", model_id);
             }
+        }
+
+        // The Cohere installer owns the staging directory until its task exits.
+        if model_id == COHERE_MODEL_ID {
+            return Ok(());
         }
 
         // Update state immediately for UI responsiveness

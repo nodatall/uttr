@@ -147,9 +147,13 @@ pub fn get_default_settings() -> Result<AppSettings, String> {
 #[tauri::command]
 #[specta::specta]
 pub fn complete_onboarding(app: AppHandle) -> Result<(), String> {
+    use crate::managers::model::{ModelManager, COHERE_MODEL_ID};
+    let cohere_ready = app
+        .state::<std::sync::Arc<ModelManager>>()
+        .get_model_info(COHERE_MODEL_ID)
+        .is_some_and(|model| model.is_recommended && model.is_downloaded);
     crate::settings::update_settings(&app, |settings| {
-        crate::settings::ensure_default_selected_transcription_model(settings);
-        settings.onboarding_completed = true;
+        crate::settings::finish_onboarding(settings, cohere_ready);
     })
 }
 

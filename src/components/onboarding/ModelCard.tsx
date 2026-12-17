@@ -240,11 +240,13 @@ const ModelCard: React.FC<ModelCardProps> = ({
         {status === "downloadable" && !isCloudModel(model.id) && (
           <span className="ml-auto flex items-center gap-1.5">
             <Download className="w-3.5 h-3.5" />
+            {t("onboarding.download")}
             <span>{formatModelSize(Number(model.size_mb))}</span>
           </span>
         )}
         {onDelete &&
-          model.engine_type !== "Cohere" &&
+          (model.engine_type !== "Cohere" ||
+            (model.url && status === "available")) &&
           !isCloudModel(model.id) &&
           (status === "available" || status === "active") && (
             <Button
@@ -307,7 +309,9 @@ const ModelCard: React.FC<ModelCardProps> = ({
             <div className="h-full bg-logo-primary rounded-full animate-pulse w-full" />
           </div>
           <p className="text-xs text-text/50 mt-1">
-            {t("modelSelector.extractingGeneric")}
+            {model.engine_type === "Cohere"
+              ? t("onboarding.installingCohere")
+              : t("modelSelector.extractingGeneric")}
           </p>
         </div>
       )}

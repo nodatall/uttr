@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getVersion } from "@tauri-apps/api/app";
+import { useModelStore } from "@/stores/modelStore";
 import { useSettings } from "../hooks/useSettings";
 import UpdateChecker from "./update-checker/UpdateChecker";
 import { ManageSubscriptionButton } from "./settings/ManageSubscriptionButton";
@@ -26,6 +27,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const versionTapCountRef = useRef(0);
   const versionTapTimerRef = useRef<number | null>(null);
   const showAccountControls = installAccess !== null;
+  const hasCohere = useModelStore((state) =>
+    state.models.some((model) => model.engine_type === "Cohere"),
+  );
 
   useEffect(() => {
     const fetchVersion = async () => {
@@ -68,7 +72,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const availableSections = Object.entries(SECTIONS_CONFIG).reduce<
     Array<{ id: SidebarSection } & SectionConfig>
   >((sections, [id, config]) => {
-    if (config.enabled({ settings, installAccess })) {
+    if (config.enabled({ settings, installAccess, hasCohere })) {
       sections.push({ id: id as SidebarSection, ...config });
     }
 

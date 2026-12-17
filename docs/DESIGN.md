@@ -140,6 +140,8 @@ If macOS input permissions are missing, show both grant states even on a hidden 
 
 Settings groups are single rounded containers with internal row dividers. Each row has label content on the left and the control on the right. Descriptions should be short and only visible when they help the user decide.
 
+On supported Apple Silicon Macs, show Cohere first with the download size and a primary action during setup. Offer Parakeet and cloud dictation as alternatives. Reuse the model card for progress and cancellation. In Models, keep local downloads accessible without an API key and show the active model separately from the recommended download.
+
 Cloud transcription models use the same selectable cards in the Models screen. Keep variants from the same provider together in a stable order. Mark a cloud choice active immediately. If saving fails, restore the saved choice and show the error. Show switching progress while a local engine loads. Configure provider credentials on the API Keys screen. Live microphone models use the same cloud cards. Keep Models and API Keys accessible if the user clears the active live model’s key.
 
 ## Buttons

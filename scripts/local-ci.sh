@@ -90,7 +90,14 @@ run_step "Format check" bun run format:check
 run_step "Translation check" bun run check:translations
 run_step "Desktop frontend lint" bun run lint
 run_step "Desktop frontend build" bun run build
+if [[ "$OSTYPE" == darwin* || "$OSTYPE" == linux* ]] && command -v python3 >/dev/null; then
+  run_step "Rust cache cleanup tests" python3 -I scripts/test_clean_debug_cache.py
+  run_step "Check Rust debug cache" python3 -I scripts/clean-debug-cache.py
+fi
 run_shell_step "Rust tests" "cd src-tauri && cargo test"
+if [[ "$OSTYPE" == darwin* ]]; then
+  run_step "Transcription evidence cleanup tests" node --test scripts/smoke-artifacts.test.mjs
+fi
 run_step "Playwright E2E" bun run test:playwright
 run_shell_step "Marketing site lint" "npm --prefix marketing-site run lint"
 run_shell_step "Marketing site tests" "npm --prefix marketing-site test"

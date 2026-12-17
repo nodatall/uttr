@@ -67,3 +67,18 @@ bun install
 ```bash
 bun tauri dev
 ```
+
+### Local disk use
+
+With Python 3 on macOS or Linux, the local Tauri dev and build scripts and
+`bun run ci:local` check the default Rust debug cache before starting Cargo.
+At 20 GiB they clear generated dependencies, incremental files, fingerprints
+and build intermediates. The next compile takes longer. The check skips busy
+Cargo builds and custom target paths. It leaves executables, bundles and
+release builds in place. Direct Cargo commands do not run this check.
+
+The release transcription smoke test removes its isolated home after each run.
+It retains the latest three runs with screenshots or failures, including their
+logs, under `agent-scratch/release-transcribe-smoke`. The next smoke run
+removes abandoned profiles. Pass `--keep-artifacts` to retain a specific
+scrubbed run outside rotation. This can include large model files.
