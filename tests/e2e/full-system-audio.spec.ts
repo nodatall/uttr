@@ -87,6 +87,7 @@ type FullSystemAudioTestState = {
   startedFullSystemAudioSessions: number;
   stoppedFullSystemAudioSessions: number;
   historyDelayMs?: number;
+  copyLatestResult?: boolean;
   historyEntries: Array<{
     id: number;
     file_name: string;
@@ -419,7 +420,10 @@ async function installBrowserMocks(
             eventListeners.delete(Number(args.eventId));
             return null;
           case "plugin:clipboard-manager|write_text":
+          case "plugin:process|exit":
             return null;
+          case "copy_latest_transcript":
+            return e2eState.copyLatestResult ?? false;
           case "get_current_model": {
             const saved =
               localStorage.getItem("mock-selected-model") ??
@@ -852,6 +856,66 @@ async function installBrowserMocks(
     };
   }, state);
 }
+
+test("desktop title bar shows the configured shortcut, copies afresh and quits", async ({
+  page,
+}, testInfo) => {
+  const state = createTestState(true, true);
+  state.settings.bindings = {
+    ...bindings,
+    copy_last_transcript: {
+      ...bindings.copy_last_transcript,
+      current_binding: "command+fn",
+    },
+  };
+  state.copyLatestResult = true;
+  await page.setViewportSize({ width: 920, height: 760 });
+  await installBrowserMocks(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const header = page.getByRole("banner");
+  const copy = header.getByRole("button", { name: "Copy latest transcript" });
+  await expect(copy.locator("kbd")).toHaveText(["⌘", "fn"]);
+  await page.screenshot({
+    animations: "disabled",
+    path: testInfo.outputPath("desktop-titlebar.png"),
+  });
+  await page.setViewportSize({ width: 320, height: 760 });
+  await expect(copy.locator("kbd").first()).toBeHidden();
+  await expect(copy).toHaveAttribute("title", /Command \+ fn/);
+  await page.setViewportSize({ width: 920, height: 760 });
+
+  await copy.click();
+  await expect(header.getByRole("status")).toHaveText("Copied");
+  await page.evaluate(() => {
+    window.__testState.copyLatestResult = false;
+  });
+  await copy.click();
+  await expect(page.getByText("No transcript text to copy.")).toBeVisible();
+  await expect(header.getByRole("status")).toBeEmpty();
+  await page.evaluate(() => {
+    window.__testState.commandFailures = {
+      copy_latest_transcript: { error: "History unavailable" },
+    };
+  });
+  await copy.click();
+  await expect(
+    page.getByText("Could not copy the latest transcript."),
+  ).toBeVisible();
+  await header.getByRole("button", { name: "Quit" }).click();
+
+  const calls = await page.evaluate(() =>
+    window.__testState.invokedCommands.filter(({ cmd }) =>
+      /copy|paste|clipboard|exit/.test(cmd),
+    ),
+  );
+  expect(calls).toEqual([
+    { cmd: "copy_latest_transcript", args: {} },
+    { cmd: "copy_latest_transcript", args: {} },
+    { cmd: "copy_latest_transcript", args: {} },
+    { cmd: "plugin:process|exit", args: { code: 0 } },
+  ]);
+});
 
 test.describe("input startup", () => {
   const calls = (page: Page) =>

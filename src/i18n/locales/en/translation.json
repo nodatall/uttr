@@ -7,6 +7,13 @@
     "quit": "Quit",
     "cancel": "Cancel"
   },
+  "desktop": {
+    "copyLatest": "Copy latest transcript",
+    "copied": "Copied",
+    "copyUnavailable": "No transcript text to copy.",
+    "copyFailed": "Could not copy the latest transcript.",
+    "quitFailed": "Could not quit Uttr."
+  },
   "sidebar": {
     "general": "General",
     "fileTranscription": "Files",

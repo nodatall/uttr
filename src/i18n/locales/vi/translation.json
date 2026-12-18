@@ -7,6 +7,13 @@
     "quit": "Thoát",
     "cancel": "Hủy"
   },
+  "desktop": {
+    "copyLatest": "Sao chép bản chép lời mới nhất",
+    "copied": "Đã sao chép",
+    "copyUnavailable": "Không có nội dung bản chép lời để sao chép.",
+    "copyFailed": "Không thể sao chép bản chép lời mới nhất.",
+    "quitFailed": "Không thể thoát Uttr."
+  },
   "sidebar": {
     "general": "Chung",
     "models": "Mô hình",

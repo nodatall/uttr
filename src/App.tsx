@@ -13,6 +13,7 @@ import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 import "./Desktop.css";
 import { useInputStartup } from "./components/onboarding/useInputStartup";
+import { DesktopTitleBar } from "./components/DesktopTitleBar";
 import { Sidebar } from "./components/Sidebar";
 import type { SidebarSection } from "./components/sidebarSections";
 import { ApiKeysSettings } from "./components/settings/api-keys/ApiKeysSettings";
@@ -433,7 +434,10 @@ function App() {
   // Still checking onboarding status
   if (onboardingStep === null) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[linear-gradient(180deg,rgba(10,15,25,0.985),rgba(6,10,18,0.96))] text-text">
+      <div
+        data-tauri-drag-region
+        className="flex h-screen items-center justify-center bg-[linear-gradient(180deg,rgba(10,15,25,0.985),rgba(6,10,18,0.96))] text-text"
+      >
         <RoseThreeLoader
           className="h-28 w-28 text-logo-primary drop-shadow-[0_0_28px_rgba(103,215,163,0.28)]"
           ariaLabel="Loading settings"
@@ -467,6 +471,7 @@ function App() {
           },
         }}
       />
+      <DesktopTitleBar />
       <div className="desktop-layout flex min-h-0 flex-1 max-[760px]:flex-col">
         <Sidebar
           activeSection={currentSection}

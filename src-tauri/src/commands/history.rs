@@ -40,6 +40,23 @@ pub async fn get_history_entry(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn copy_latest_transcript(
+    app: AppHandle,
+    history_manager: State<'_, Arc<HistoryManager>>,
+) -> Result<bool, String> {
+    let entry = history_manager
+        .get_latest_entry()
+        .map_err(|e| e.to_string())?;
+    let Some(text) = entry.as_ref().and_then(crate::tray::last_transcript_text) else {
+        return Ok(false);
+    };
+    // The title bar must never simulate a paste into the focused window.
+    crate::clipboard::copy_text_for_manual_paste(text, &app)?;
+    Ok(true)
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn toggle_history_entry_saved(
     _app: AppHandle,
     history_manager: State<'_, Arc<HistoryManager>>,

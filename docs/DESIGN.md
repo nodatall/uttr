@@ -1,27 +1,28 @@
 ---
 name: Uttr Design System
-version: 1
-description: Shared visual rules for Uttr's desktop app, overlay, onboarding, and session workspace.
+version: 2
+description: Desktop tokens for Uttr after setup, with interaction guidelines for onboarding and overlays.
 tokens:
   colors:
-    background: "#0d1117"
-    background_deep: "#060a12"
-    surface: "#050a12"
-    surface_soft: "rgba(255, 255, 255, 0.04)"
-    surface_strong: "rgba(255, 255, 255, 0.08)"
-    border: "rgba(255, 255, 255, 0.08)"
-    border_strong: "rgba(255, 255, 255, 0.12)"
-    text: "#e6edf3"
-    text_muted: "#93a0b3"
-    primary: "#67d7a3"
-    primary_strong: "#1d9b64"
+    background: "#171819"
+    surface: "#1d1e20"
+    control: "#27292b"
+    field: "#161719"
+    border: "#323436"
+    text: "#edf0f3"
+    text_soft: "#d5dbe1"
+    text_muted: "#b1b7be"
+    iris: "#a09aff"
+    aqua: "#52e9f2"
+    accent: "linear-gradient(110deg, #a09aff 4%, #52e9f2 96%)"
     warning: "#f4c46f"
-    danger: "#faa2ca"
+    danger: "#ff948e"
   typography:
-    sans: "Space Grotesk, Avenir Next, Segoe UI, sans-serif"
+    sans: "Inter, system-ui, sans-serif"
     mono: "JetBrains Mono, Fira Code, SFMono-Regular, monospace"
     root_size: "15px"
-    body_line_height: "24px"
+    body_size: "14px"
+    body_line_height: "20px"
     weights:
       regular: 400
       medium: 500
@@ -35,26 +36,25 @@ tokens:
     xl: "24px"
     xxl: "32px"
   radius:
-    control: "12px"
-    group: "18px"
-    panel: "20px"
+    control: "5px"
+    field: "4px"
+    panel: "6px"
     pill: "999px"
   elevation:
     flat: "none"
     raised: "0 14px 40px rgba(0, 0, 0, 0.28)"
-    glow_primary: "0 0 0 1px rgba(103, 215, 163, 0.28), 0 12px 28px rgba(29, 155, 100, 0.18)"
 components:
   button:
     radius: "{tokens.radius.control}"
-    background: "{tokens.surface_soft}"
-    border: "{tokens.colors.border}"
+    background: "transparent"
+    border: "{tokens.colors.accent}"
   toggle:
-    track_on: "{tokens.colors.primary_strong}"
-    track_off: "rgba(255, 255, 255, 0.09)"
+    track_on: "{tokens.colors.accent}"
+    track_off: "{tokens.colors.border}"
   input:
-    radius: "{tokens.radius.control}"
-    background: "{tokens.surface_soft}"
-    border: "{tokens.colors.border_strong}"
+    radius: "{tokens.radius.field}"
+    background: "{tokens.colors.field}"
+    border: "{tokens.colors.border}"
 ---
 
 # Overview
@@ -67,29 +67,18 @@ Use this file as the shared design source of truth. It should stay broad enough 
 
 # Colors
 
-Uttr uses a dark neutral base with restrained green accents.
+Scope the desktop palette to `.desktop-window` after setup. Onboarding, the recording overlay and floating panels keep their own colors and typography.
 
-- `background` is the app base: `#0d1117`.
-- `background_deep` is used for darker panels and window edges: `#060a12`.
-- `surface` and `surface_soft` are for settings groups, menus, inputs, and cards.
-- `text` is the default foreground: `#e6edf3`.
-- `text_muted` is for secondary copy, inactive nav, captions, and metadata: `#93a0b3`.
-- `primary` is the bright Uttr accent: `#67d7a3`.
-- `primary_strong` is the active/control green: `#1d9b64`.
-- `warning` is reserved for locked, caution, or billing-related states.
-- `danger` is reserved for destructive or stop-recording states.
-
-Keep green as an accent, not a full-page theme. Avoid one-hue screens. Use neutral dark surfaces first, then green only to signal active, enabled, selected, or primary actions.
+Use graphite for the canvas, lighter surfaces for rows and the control color for selections. Separate sections with fine gray rules. Reserve the iris-to-aqua gradient for action outlines, enabled switches, active badges and the meeting waveform. Use muted text for captions and metadata. Preserve distinct warning and destructive states.
 
 # Typography
 
-Use `Space Grotesk` for app UI and `JetBrains Mono` only for code-like values, paths, logs, and fixed-width technical text.
+Use locally bundled Inter in the desktop window. Reserve JetBrains Mono for code, paths, logs and other fixed-width technical text.
 
-- Body text: `15px`, regular, `24px` line height.
-- Compact row labels: `14px` to `15px`, medium.
-- Section labels: `11px`, uppercase, `0.18em` letter spacing, muted.
-- Page titles: `24px` to `28px`, semibold.
-- Overlay labels: `12px` to `15px`, medium or semibold depending on state.
+- Set page titles at 16px and the API Keys title at 14px.
+- Use 14px body text and model names with a 20px line height.
+- Use 13px settings and provider labels, with 12px controls and supporting text.
+- Keep overlay labels at 12–15px, medium or semibold depending on state.
 
 Do not scale text with viewport width. Keep letter spacing normal except for small uppercase labels.
 
@@ -98,7 +87,7 @@ Do not scale text with viewport width. Keep letter spacing normal except for sma
 Desktop app screens use a sidebar plus a main working area when navigation is needed. The main area should be dense, scannable, and built for repeated use.
 
 - App surfaces fill the viewport.
-- Settings-style pages use a persistent left rail and a scrollable content panel.
+- At 920 × 760, use a 54px title bar above a 213px sidebar and an independently scrolling content panel. Move navigation above the content on narrow screens.
 - Rows and controls align on a clear horizontal grid.
 - Group related settings in one container with internal dividers instead of separate floating cards.
 - For tool surfaces and future session windows, prefer full-height work areas over decorative page sections.
@@ -112,7 +101,7 @@ Depth should be subtle. Use borders, soft transparency, and small shadows to sep
 
 - Default app surfaces are mostly flat.
 - Raised panels can use `tokens.elevation.raised`.
-- Active or selected surfaces can use a faint green inset/glow, not a large glow effect.
+- Distinguish selected rows with a lighter surface and clear text. Avoid glows.
 - Avoid decorative gradient blobs, floating orbs, bokeh, or purely atmospheric backgrounds.
 - Keep backdrop blur off the nearly opaque app shell. Reserve it for surfaces such as modal backdrops.
 
@@ -120,11 +109,8 @@ Depth should be subtle. Use borders, soft transparency, and small shadows to sep
 
 Uttr uses modest rounded corners.
 
-- Controls: `12px`.
-- Groups: `18px`.
-- Main panels: `20px`.
-- Status pills and toggles: fully rounded.
-- Cards should generally stay at `8px` radius or less unless matching an existing Uttr settings/overlay container.
+- Use 4px corners for fields, 5px for controls and badges and 6px for panels.
+- Round switch tracks and thumbs fully.
 
 Do not nest cards inside cards. A settings group may contain rows; a modal may contain controls; repeated items may be cards. Page sections should not become card stacks.
 
@@ -132,7 +118,9 @@ Do not nest cards inside cards. A settings group may contain rows; a modal may c
 
 ## Navigation
 
-The desktop app sidebar is compact and persistent. Inactive items are muted; active items use restrained green background, icon, and dot treatment. Keep labels short and predictable.
+Keep native window controls and reserve space for them on macOS. Place the tray icon and Uttr name at left, then **Copy latest transcript** with the configured shortcut and **Quit** at right. Leave the space between them draggable. Show a check on copy success and a message when no text is available or copying fails.
+
+Use a gray selection with an accented icon for the current sidebar page. Keep subscription controls, updates and version information at the bottom.
 
 If macOS input permissions are missing, show both grant states even on a hidden launch. Recheck while the user grants access. If checks time out or startup fails, show a retry action. Wait for confirmed access before enabling shortcuts.
 
@@ -140,27 +128,29 @@ If macOS input permissions are missing, show both grant states even on a hidden 
 
 Settings groups are single rounded containers with internal row dividers. Each row has label content on the left and the control on the right. Descriptions should be short and only visible when they help the user decide.
 
-On supported Apple Silicon Macs, show Cohere first with the download size and a primary action during setup. Offer Parakeet and cloud dictation as alternatives. Reuse the model card for progress and cancellation. In Models, keep local downloads accessible without an API key and show the active model separately from the recommended download.
+On supported Apple Silicon Macs, show Cohere first with the download size and a primary action during setup. Offer Parakeet and cloud dictation as alternatives. Reuse the model card for progress and cancellation.
 
-Cloud transcription models use the same selectable cards in the Models screen. Keep variants from the same provider together in a stable order. Mark a cloud choice active immediately. If saving fails, restore the saved choice and show the error. Show switching progress while a local engine loads. Configure provider credentials on the API Keys screen. Live microphone models use the same cloud cards. Keep Models and API Keys accessible if the user clears the active live model’s key.
+In Models, group compact single-line rows under **Local Models**, **Available to Download** and **Cloud Models**. Mark the active choice once on its row. Keep downloads accessible without an API key. Show progress while a local engine loads. Mark cloud choices active immediately and restore the saved choice with an error if saving fails.
+
+Keep provider names and links on API Keys. Use an in-field key label with **Save key** beside the empty field and **Clear key** beside the masked saved value. Keep Models and API Keys accessible after clearing a live model’s key.
 
 ## Buttons
 
 Use icon buttons for icon-native actions such as stop, pause, reset, delete, copy, and refresh. Use text buttons for commands that need words, such as "Save key" or "Check for updates".
 
-Primary actions use green sparingly. Destructive or stop actions use the danger token family. Disabled buttons should visibly disable pointer interaction and reduce contrast.
+Outline primary actions with the accent gradient. Use danger colors for destructive or stop actions. Keep keyboard focus visible and reduce contrast for disabled controls.
 
 ## Inputs and Dropdowns
 
-Inputs and dropdowns share the same dark translucent surface, subtle border, and `12px` radius. Placeholder text is muted. Links inside settings should use pointer cursors and clear hover states.
+Use dark fields with subtle borders and a clear caret without a glow. Use gray control surfaces for number inputs and dropdowns. Keep placeholders muted and links clearly interactive.
 
 ## Toggles
 
-Toggles are for binary settings. On state uses `primary_strong`; off state uses muted translucent white. Do not use a toggle where a command button or segmented control is clearer.
+Use toggles for binary settings. Fill enabled tracks with the accent gradient and disabled tracks with the divider gray.
 
 ## Pills
 
-Pills are for status, selected model/provider state, and compact metadata. Avoid redundant pills when the section title or card grouping already says the same thing.
+Fill active status badges with the gradient and dark text. Use neutral badges for model type. Omit redundant tags such as a latest-file label.
 
 ## Recording Overlay
 
@@ -192,11 +182,13 @@ A full-system session window should prioritize the live summary and meeting/sess
 
 Meeting raw transcripts may show compact source labels when source information is available. Use `Me` for local microphone audio and `Them` for captured system audio. Keep older unlabeled transcripts readable as plain text.
 
-When a saved video is available, append its local path to the copied raw transcript and mention the path in the Copy tooltip.
+Keep **Start** and the **Record** / **History** tabs at equal height. Use the meeting waveform to show input activity.
+
+Copy the full raw meeting transcript from History and meeting detail, even when a summary exists. When playback includes saved video, append a blank line and `Video: <local path>` and mention the path in the Copy tooltip. Leave the clipboard unchanged if raw text is unavailable.
 
 Show a small video icon beside the meeting date when a video is saved. Open saved meetings within History, with a way back to the list. Keep recording controls on Record.
 
-Show the latest 20 dictations including stars. Page through all meetings with **Newer meetings** and **Older meetings**. Copy full text even from a shortened preview. Restore keyboard focus on return or move it to a neighboring entry after deletion.
+Keep previously starred entries in the latest 20 dictations. Omit star controls in both lists and the count note in Transcriptions. Keep Copy and Delete accessible. Page through meetings with **Newer meetings** and **Older meetings**. Restore keyboard focus on return or move it to a neighboring entry after deletion.
 
 Use the same progress messages in History and the saved meeting view. Offer playback as soon as audio is saved. Name pending, failed or interrupted work separately for transcription, summary and video. Keep partial text and playable audio available. Enable a new Start when the current operation releases, even if summary or video is still pending.
 
@@ -233,6 +225,7 @@ Don't:
 # Implementation Notes
 
 - App shell: `src/App.tsx`
+- Desktop styling and title bar: `src/Desktop.css`, `src/components/DesktopTitleBar.tsx`
 - Global visual tokens and base CSS: `src/App.css`
 - Sidebar: `src/components/Sidebar.tsx`
 - Settings groups: `src/components/ui/SettingsGroup.tsx`

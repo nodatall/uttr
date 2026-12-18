@@ -13,9 +13,9 @@ Models sample: [ui-mockup-iris-aqua.html](ui-mockup-iris-aqua.html) · [Implemen
 
 ### 2. Main window
 
-- [ ] Apply the graphite palette, compact typography, sidebar and outlined actions across all six pages. Keep updates at bottom left. Match the meeting waveform and equal-height Start and Record/History controls. Remove the Latest file tag.
-- [ ] Use single-line model rows with Local Models, Available to Download and Cloud Models. Keep the active badge and actions. Remove descriptions, performance tags, language details and filter, and the duplicate active summary.
-- [ ] Use compact Settings controls and gray number fields. Keep provider titles and links, put key labels inside inputs and swap Save key for Clear key beside masked saved keys. Check both states.
+- [x] Apply the graphite palette, compact typography, sidebar and outlined actions across all six pages. Keep updates at bottom left. Match the meeting waveform and equal-height Start and Record/History controls. Remove the Latest file tag.
+- [x] Use single-line model rows with Local Models, Available to Download and Cloud Models. Keep the active badge and actions. Remove descriptions, performance tags, language details and filter, and the duplicate active summary.
+- [x] Use compact Settings controls and gray number fields. Keep provider titles and links, put key labels inside inputs and swap Save key for Clear key beside masked saved keys. Check both states.
 
 ### 3. Desktop controls and checks
 

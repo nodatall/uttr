@@ -270,7 +270,7 @@ fn build_menu(app: &AppHandle, state: TrayIconState, key: &MenuKey) -> Menu<taur
     }
 }
 
-fn last_transcript_text(entry: &HistoryEntry) -> Option<&str> {
+pub(crate) fn last_transcript_text(entry: &HistoryEntry) -> Option<&str> {
     let text = entry
         .post_processed_text
         .as_deref()

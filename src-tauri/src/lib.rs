@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 pub use transcription_coordinator::TranscriptionCoordinator;
 
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Listener, Manager, RunEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_log::{Builder as LogBuilder, RotationStrategy, Target, TargetKind};
@@ -132,20 +132,18 @@ fn should_write_file_log(metadata: &log::Metadata<'_>) -> bool {
 
 fn show_main_window(app: &AppHandle) {
     if let Some(main_window) = app.get_webview_window("main") {
-        // First, ensure the window is visible
+        #[cfg(target_os = "macos")]
+        if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
+            log::error!("Failed to set activation policy to Regular: {}", e);
+        }
         if let Err(e) = main_window.show() {
             log::error!("Failed to show window: {}", e);
         }
-        // Then, bring it to the front and give it focus
+        if let Err(e) = main_window.unminimize() {
+            log::error!("Failed to restore window: {}", e);
+        }
         if let Err(e) = main_window.set_focus() {
             log::error!("Failed to focus window: {}", e);
-        }
-        // Optional: On macOS, ensure the app becomes active if it was an accessory
-        #[cfg(target_os = "macos")]
-        {
-            if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
-                log::error!("Failed to set activation policy to Regular: {}", e);
-            }
         }
     } else {
         log::error!("Main window not found.");
@@ -216,8 +214,18 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     }
     let tray = TrayIconBuilder::new()
         .icon(tray::initialize_tray_icon(app_handle))
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(false)
         .icon_as_template(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
         .on_menu_event(|app, event| match event.id.as_ref() {
             "settings" => {
                 show_main_window(app);
@@ -450,6 +458,7 @@ pub fn run() {
         commands::history::get_dictation_history,
         commands::history::get_meeting_history,
         commands::history::get_history_entry,
+        commands::history::copy_latest_transcript,
         commands::history::toggle_history_entry_saved,
         commands::history::get_audio_file_path,
         commands::history::get_meeting_playback,

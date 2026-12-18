@@ -7,6 +7,13 @@
     "quit": "Zamknij",
     "cancel": "Anuluj"
   },
+  "desktop": {
+    "copyLatest": "Kopiuj ostatnią transkrypcję",
+    "copied": "Skopiowano",
+    "copyUnavailable": "Brak tekstu transkrypcji do skopiowania.",
+    "copyFailed": "Nie udało się skopiować ostatniej transkrypcji.",
+    "quitFailed": "Nie udało się zamknąć aplikacji Uttr."
+  },
   "sidebar": {
     "general": "Ogólne",
     "models": "Modele",
