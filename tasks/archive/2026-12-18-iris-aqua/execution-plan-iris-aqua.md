@@ -19,8 +19,8 @@ Models sample: [ui-mockup-iris-aqua.html](ui-mockup-iris-aqua.html) · [Implemen
 
 ### 3. Desktop controls and checks
 
-- [ ] Open Uttr directly on primary tray click. Show Copy latest transcript with its configured shortcut and Quit at top right. Verify the actions and retain access to secondary tray commands.
-- [ ] Compare the six rendered screens with the approved preview. Run frontend, Rust and native build checks and exercise the desktop flow with isolated data where available. Update the design and architecture guides.
+- [x] Open Uttr directly on primary tray click. Show Copy latest transcript with its configured shortcut and Quit at top right. Verify the actions and retain access to secondary tray commands.
+- [x] Compare the six rendered screens with the approved preview. Run frontend, Rust and native build checks and exercise the desktop flow with isolated data where available. Update the design and architecture guides.
 
 Deliver implementation instruction:
 Load `$deliver` and check pending decisions and required reviews. Once implementation is authorized for this revision, complete every checkbox, final review, local commits and finalization using the selected archive or cleanup mode.
