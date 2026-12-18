@@ -268,9 +268,16 @@ impl AudioWriter {
                 1,
             )?)
         };
+        // Linux O_TMPFILE can inherit broader permissions than the named-file fallback.
+        // Restrict the anonymous file before writing any audio to it.
+        let file = tempfile::tempfile()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(Self {
-            // Anonymous and removed on close, including cancellation and errors.
-            file: BufWriter::new(tempfile::tempfile()?),
+            file: BufWriter::new(file),
             input_rate,
             input_count: 0,
             output_count: 0,
