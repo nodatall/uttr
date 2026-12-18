@@ -2111,12 +2111,10 @@ fn close_meeting_audio(runtime: &FullSystemLiveRuntime) -> anyhow::Result<Meetin
         end.saturating_sub(runtime.origin_ns)
             .div_ceil(meeting_speech::SAMPLE_NS)
     });
-    runtime
-        .audio_state
-        .lock()
-        .unwrap()
-        .stage
-        .close(minimum, cutoff)
+    let mut state = runtime.audio_state.lock().unwrap();
+    let mic_gain = state.microphone.playback_gain();
+    let system_gain = state.system.playback_gain();
+    state.stage.close(minimum, cutoff, mic_gain, system_gain)
 }
 
 impl FullSystemLiveRuntime {
@@ -7322,6 +7320,59 @@ mod tests {
             runtime.audio_state.lock().unwrap().stage.read_mix(),
             expected
         );
+    }
+
+    #[test]
+    fn meeting_playback_balances_speech_without_changing_timing_or_transcription() {
+        use super::meeting_speech::SAMPLE_NS;
+        use FullSystemTranscriptionSource::{Microphone, SystemAudio};
+        let runtime = FullSystemLiveRuntime::new();
+        // Same signal, 21 dB apart, with a pause and an overlapping last turn.
+        let turn = |source, start: u64, level| FullSystemTranscriptionSourceSamples {
+            source,
+            capture_ns: start * SAMPLE_NS,
+            samples: (0..16_000)
+                .map(|i| (i as f32 * std::f32::consts::TAU / 40.).sin() * level)
+                .collect(),
+        };
+        let mic = turn(Microphone, 0, 0.02);
+        let remote = turn(SystemAudio, 24_000, 0.2244);
+        let mut overlap = turn(Microphone, 48_000, 0.02);
+        overlap.samples[0] = 0.95;
+        append_full_system_live_audio_delta(
+            &runtime,
+            FullSystemSessionTranscriptionSamples {
+                mixed: None,
+                sources: vec![
+                    remote.clone(),
+                    mic.clone(),
+                    overlap,
+                    turn(SystemAudio, 48_000, 0.2244),
+                ],
+            },
+        )
+        .unwrap();
+        let chunks = take_full_system_live_finalization_chunks(&runtime, None);
+        for original in [mic, remote] {
+            assert!(chunks.iter().any(|c| c.chunk.source_samples[0] == original));
+        }
+        let wav = super::close_meeting_audio(&runtime).unwrap();
+        let samples: Vec<_> = hound::WavReader::open(wav.path())
+            .unwrap()
+            .samples::<i16>()
+            .map(|s| s.unwrap() as f32 / i16::MAX as f32)
+            .collect();
+        assert_eq!(samples.len(), 64_000);
+        assert!(samples[16_000..24_000].iter().all(|&s| s == 0.));
+        let local = super::silent_audio_levels(&samples[..16_000]).unwrap().0;
+        let remote = super::silent_audio_levels(&samples[24_000..40_000])
+            .unwrap()
+            .0;
+        let difference_db = 20. * (local / remote).log10();
+        assert!(difference_db.abs() < 1., "balance: {difference_db} dB");
+        assert!((0.06..0.10).contains(&local));
+        assert!((samples[48_010] - samples[10] - samples[24_010]).abs() < 0.001);
+        assert!((0.8..1.).contains(&samples[48_000]));
     }
 
     #[test]

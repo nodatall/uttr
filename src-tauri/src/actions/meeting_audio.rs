@@ -103,7 +103,7 @@ impl MeetingWav {
                 },
             )
             .unwrap();
-        stage.close(0, None).unwrap()
+        stage.close(0, None, 1., 1.).unwrap()
     }
 
     pub(crate) fn id(&self) -> Uuid {
@@ -179,6 +179,10 @@ impl MeetingWav {
 pub(super) struct AudioStage {
     mix: File,
     samples: u64,
+    // Keep the original mono recovery file usable after a crash. A private,
+    // anonymous mic timeline lets Stop separate the two sources even in overlap.
+    mic_track: File,
+    mic_samples: u64,
     microphone: PhraseQueue,
     system: PhraseQueue,
     storage: Arc<Storage>,
@@ -201,6 +205,8 @@ impl AudioStage {
         let stage = Self {
             mix: storage.file("mixed.f32le")?,
             samples: 0,
+            mic_track: tempfile::tempfile_in(&storage.folder)?,
+            mic_samples: 0,
             microphone: PhraseQueue::new(storage.file("microphone.queue")?),
             system: PhraseQueue::new(storage.file("system.queue")?),
             storage,
@@ -229,24 +235,33 @@ impl AudioStage {
             if end > MAX_SAMPLES {
                 return Err(io::Error::other("Meeting exceeds the WAV size limit"));
             }
-            let offset = SeekFrom::Start(start * 4);
-            self.mix.seek(offset)?;
-            let overlap = self.samples.saturating_sub(start).min(samples.len() as u64) as usize;
-            let mut bytes = vec![0; samples.len() * 4];
-            if overlap != 0 {
-                self.mix.read_exact(&mut bytes[..overlap * 4])?;
-                self.mix.seek(offset)?;
+            Self::add_samples(&mut self.mix, self.samples, start, samples)?;
+            if block.source == Source::Microphone {
+                Self::add_samples(&mut self.mic_track, self.mic_samples, start, samples)?;
+                self.mic_samples = self.mic_samples.max(end);
             }
-            for (out, sample) in bytes.chunks_exact_mut(4).zip(samples) {
-                let previous = f32::from_le_bytes(out[..].try_into().unwrap());
-                out.copy_from_slice(&(previous + sample).clamp(-1., 1.).to_le_bytes());
-            }
-            // Seeking beyond EOF leaves silence without allocating the gap.
-            self.mix.write_all(&bytes)?;
             self.samples = self.samples.max(end);
             start = end;
         }
         Ok(())
+    }
+
+    fn add_samples(file: &mut File, length: u64, start: u64, samples: &[f32]) -> io::Result<()> {
+        // Seeking beyond EOF leaves silence without allocating the gap.
+        let offset = SeekFrom::Start(start * 4);
+        file.seek(offset)?;
+        let overlap = length.saturating_sub(start).min(samples.len() as u64) as usize;
+        let mut bytes = vec![0; samples.len() * 4];
+        if overlap != 0 {
+            file.read_exact(&mut bytes[..overlap * 4])?;
+            file.seek(offset)?;
+        }
+        for (out, sample) in bytes.chunks_exact_mut(4).zip(samples) {
+            let previous = f32::from_le_bytes(out[..].try_into().unwrap());
+            // Retain float headroom until the two gains have been applied.
+            out.copy_from_slice(&(previous + sample).to_le_bytes());
+        }
+        file.write_all(&bytes)
     }
 
     fn queue(&mut self, source: Source) -> &mut PhraseQueue {
@@ -287,12 +302,16 @@ impl AudioStage {
         &mut self,
         minimum: u64,
         cutoff: Option<u64>,
+        mic_gain: f32,
+        system_gain: f32,
     ) -> anyhow::Result<MeetingWav> {
         let samples = self.samples.min(cutoff.unwrap_or(u64::MAX)).max(minimum);
         anyhow::ensure!(samples <= MAX_SAMPLES, "Meeting exceeds the WAV size limit");
         self.mix.set_len(samples * 4)?;
         self.mix.sync_all()?;
         self.mix.rewind()?;
+        self.mic_track.set_len(samples * 4)?;
+        self.mic_track.rewind()?;
         let wav = self.storage.file("audio.wav")?;
         let spec = hound::WavSpec {
             channels: 1,
@@ -302,19 +321,34 @@ impl AudioStage {
         };
         let mut writer = hound::WavWriter::new(BufWriter::new(&wav), spec)?;
         let mut bytes = vec![0; BLOCK * 4];
+        let mut mic_bytes = vec![0; BLOCK * 4];
+        let adjusted = mic_gain != 1. || system_gain != 1.;
         let mut remaining = samples;
         while remaining > 0 {
             let count = remaining.min(BLOCK as u64);
             let block = &mut bytes[..count as usize * 4];
+            let mic_block = &mut mic_bytes[..block.len()];
             self.mix.read_exact(block)?;
-            for raw in block.chunks_exact(4) {
-                let sample = f32::from_le_bytes(raw.try_into().unwrap());
-                writer.write_sample((sample * i16::MAX as f32) as i16)?;
+            self.mic_track.read_exact(mic_block)?;
+            for (raw, mic) in block.chunks_exact(4).zip(mic_block.chunks_exact(4)) {
+                let sum = f32::from_le_bytes(raw.try_into().unwrap());
+                let mic = f32::from_le_bytes(mic.try_into().unwrap());
+                let mut sample = mic * mic_gain + (sum - mic) * system_gain;
+                // Smooth occasional peaks above the speech target without
+                // lowering the rest of the recording for one loud transient.
+                if adjusted && sample.abs() > 0.8 {
+                    let over = sample.abs() - 0.8;
+                    sample = sample.signum() * (0.8 + 0.2 * over / (0.2 + over));
+                }
+                writer.write_sample((sample.clamp(-1., 1.) * i16::MAX as f32) as i16)?;
             }
             remaining -= count;
         }
         writer.finalize()?;
         wav.sync_all()?;
+        // Release scratch space even if a slow summary keeps the stage alive.
+        // Closing the anonymous file also releases it if truncation fails.
+        let _ = self.mic_track.set_len(0);
         #[cfg(unix)]
         File::open(&self.storage.folder)?.sync_all()?;
         Ok(MeetingWav {
@@ -443,7 +477,7 @@ mod tests {
             .unwrap();
         stage.mix(origin, &block(2, vec![0.25; BLOCK + 1])).unwrap();
         stage.mix(origin, &block(BLOCK + 3, vec![-0.25])).unwrap();
-        let wav = stage.close(0, Some((BLOCK + 3) as u64)).unwrap();
+        let wav = stage.close(0, Some((BLOCK + 3) as u64), 1., 1.).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -492,18 +526,18 @@ mod tests {
                 }
                 "close" => {
                     fs::write(folder.join("audio.wav"), b"existing").unwrap();
-                    assert!(stage.close(0, None).is_err());
+                    assert!(stage.close(0, None, 1., 1.).is_err());
                     assert_eq!(fs::read(folder.join("audio.wav")).unwrap(), b"existing");
                 }
                 "publish" => {
-                    let wav = stage.close(0, None).unwrap();
+                    let wav = stage.close(0, None, 1., 1.).unwrap();
                     let destination = root.path().join("existing.wav");
                     fs::write(&destination, b"existing").unwrap();
                     assert!(wav.publish(&destination).is_err());
                     assert_eq!(fs::read(&destination).unwrap(), b"existing");
                     assert_eq!(hound::WavReader::open(wav.path()).unwrap().duration(), 2);
                 }
-                "discard" => stage.close(0, None).unwrap().discard(),
+                "discard" => stage.close(0, None, 1., 1.).unwrap().discard(),
                 "interrupt" => {}
                 _ => unreachable!(),
             }
@@ -533,7 +567,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let _wav = stage.close(0, None).unwrap();
+        let _wav = stage.close(0, None, 1., 1.).unwrap();
         stage.microphone.file.set_len(16).unwrap();
         assert!(stage.pop_ready(Some(Source::Microphone)).is_err());
         for index in 0..3 {

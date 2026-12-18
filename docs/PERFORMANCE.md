@@ -40,6 +40,19 @@ Separately, compare optimized SQLite reads through JSON encoding against `7da54a
 
 In native release WebKit, inject a 300 s mono 16 kHz tone at 440 Hz, one settled transcript and a fixed 1.2 s summary delay. The original Stop action reached advancing playback in 1,597.5 / 1,755 ms. The repeat through the coordinator at `053f477` reached the review control in 112 / 124 ms, Play in 118 / 130 ms and advancement in **401 / 575 ms**, within the one-second target. All 21 recordings including warmup had distinct rows and tone near both ends. Playback was muted. Live capture, screen export, uncertain retention and concurrent quick dictation can change the wait.
 
+## Meeting audio checks
+
+For a macOS regression check, route playback through eqMac and hide its window. Use two simultaneous 16 kHz mono system audio captures with `onScreenWindowsOnly: false`. Exclude `com.bitgapp.eqmac` in only one. Play the same quiet broadband signal once from a separate process. Cross-correlate each capture with the original signal. Find the strongest delayed match 10–150 ms after the direct sound in the control, then measure both captures at that delay. Verify that the direct sound remains at the same level.
+
+Two December 18 checks used a 1.5 s signal. The direct sound changed by less than 0.01 dB in both runs. With the window hidden, limiting app discovery to on-screen windows missed eqMac and left a strong duplicate.
+
+| Delay    | Duplicate relative to direct sound | With eqMac excluded |
+| -------- | ---------------------------------: | ------------------: |
+| 27.06 ms |                           −4.69 dB |           −47.08 dB |
+| 29.94 ms |                           −3.78 dB |           −43.79 dB |
+
+For level balance, run `cargo test --manifest-path src-tauri/Cargo.toml --lib playback_`. A separate check passed identical synthetic speech at −42.78 and −21.78 dBFS through the bundled Silero detector and the WAV writer. The saved turns measured −24.29 and −23.79 dBFS with the original one-second pause intact.
+
 ## Audio memory
 
 Measure peak resident MB with macOS `/usr/bin/time -l` on a fresh debug Rust test process per duration. Feed two 16 kHz sources in 100 ms blocks, stalling speech for the final 20 minutes or the entire shorter run. Import sparse mono 16 kHz WAVs separately.

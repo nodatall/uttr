@@ -168,17 +168,23 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
         Task {
             defer { semaphore.signal() }
             do {
+                // eqMac can keep playing audio with its window hidden. The
+                // on-screen-only list omits it, so the exclusion would be empty.
                 let content = try await SCShareableContent.excludingDesktopWindows(
                     false,
-                    onScreenWindowsOnly: true
+                    onScreenWindowsOnly: false
                 )
                 guard let display = content.displays.first else {
                     return
                 }
 
+                // eqMac plays a processed copy of other apps' audio. Keep the
+                // original output in the meeting and exclude that second pass.
                 let filter = SCContentFilter(
                     display: display,
-                    excludingApplications: [],
+                    excludingApplications: content.applications.filter {
+                        $0.bundleIdentifier == "com.bitgapp.eqmac"
+                    },
                     exceptingWindows: []
                 )
 

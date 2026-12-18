@@ -4,13 +4,15 @@ use super::{
     FullSystemTranscriptionSource as Source, FullSystemTranscriptionSourceSamples as Block,
 };
 use crate::audio_toolkit::{SileroVad, VoiceActivityDetector};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use tauri::Manager;
 
 pub(super) const SAMPLE_NS: u64 = 62_500;
 const FRAME: usize = 480; // 30 ms Silero input
 const LEAD: usize = 8 * FRAME;
 const PAUSE: usize = 15 * FRAME;
+const TARGET_DBFS: f32 = -22.;
+const MAX_BOOST_DB: f32 = 24.;
 pub(super) const LIMIT: usize = 330 * FRAME;
 
 #[derive(Default)]
@@ -20,6 +22,8 @@ pub(super) struct SpeechTrack {
     start_ns: u64,
     analyzed: usize,
     last_voice: Option<usize>,
+    // Half-dB steps below full scale. Keep only counts, never the meeting.
+    speech_levels: BTreeMap<u8, u32>,
 }
 
 impl SpeechTrack {
@@ -50,6 +54,25 @@ impl SpeechTrack {
         (!self.pending.is_empty()).then_some(self.start_ns)
     }
 
+    pub(super) fn playback_gain(&self) -> f32 {
+        let frames: u32 = self.speech_levels.values().sum();
+        // Don't turn a stray click or an unconfirmed input into loud noise.
+        if frames < 10 {
+            return 1.;
+        }
+        // Use the louder third of voiced frames to avoid pauses and isolated
+        // peaks. One fixed gain for the whole source avoids audible pumping.
+        let mut rank = frames / 3;
+        for (&bin, &count) in &self.speech_levels {
+            if rank < count {
+                let gain_db = (TARGET_DBFS + bin as f32 * 0.5).min(MAX_BOOST_DB);
+                return 10_f32.powf(gain_db / 20.);
+            }
+            rank -= count;
+        }
+        1.
+    }
+
     pub(super) fn push(&mut self, block: Block, ready: &mut VecDeque<FullSystemLiveChunk>) {
         if self.end_ns().abs_diff(block.capture_ns) > SAMPLE_NS {
             self.flush(block.source, ready);
@@ -67,6 +90,12 @@ impl SpeechTrack {
                 .unwrap_or_else(|| !is_effectively_silent_full_system_source_audio(frame));
             self.analyzed += FRAME;
             if voice {
+                let power = frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32;
+                let dbfs = 10. * power.log10();
+                if dbfs >= -55. {
+                    let bin = (-2. * dbfs).round() as u8;
+                    *self.speech_levels.entry(bin).or_default() += 1;
+                }
                 self.last_voice = Some(self.analyzed);
             }
             if let Some(last) = self.last_voice {
@@ -128,6 +157,32 @@ impl SpeechTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_ignores_silence_and_brief_noise_and_limits_quiet_speech_boost() {
+        let mut track = SpeechTrack::default();
+        let mut ready = VecDeque::new();
+        let mut samples = vec![0.0001; 100 * FRAME];
+        samples[0] = 1.;
+        track.push(
+            Block {
+                source: Source::Microphone,
+                capture_ns: 0,
+                samples,
+            },
+            &mut ready,
+        );
+        assert_eq!(track.playback_gain(), 1.);
+        track.push(
+            Block {
+                source: Source::Microphone,
+                capture_ns: track.end_ns(),
+                samples: vec![0.004; 30 * FRAME],
+            },
+            &mut ready,
+        );
+        assert!((20. * track.playback_gain().log10() - 24.).abs() < 0.01);
+    }
 
     #[test]
     fn meeting_pause_closes_one_source_while_the_other_continues_and_stop_flushes() {
