@@ -41,6 +41,12 @@
     "subtitle": "Pro začátek vyberte model pro přepis",
     "recommended": "Doporučeno",
     "download": "Stáhnout",
+    "setupTitle": "Nastavení diktování",
+    "setupDescription": "Výchozím modelem na tomto Macu je Cohere. Pro přepis řeči přímo v zařízení stačí model stáhnout jednou.",
+    "downloadAndUse": "Stáhnout a použít {{model}}",
+    "useModel": "Použít {{model}}",
+    "useCloud": "Použít místo toho Groq v cloudu",
+    "installingCohere": "Probíhá instalace Cohere na tento Mac…",
     "downloading": "Stahování...",
     "customModelDescription": "Oficiálně nepodporováno",
     "downloadFailed": "Stahování se nezdařilo. Zkuste to prosím znovu.",
@@ -117,7 +123,9 @@
       "granted": "Uděleno",
       "waiting": "Čekání...",
       "allGranted": "Vše připraveno!",
+      "retry": "Zkusit znovu",
       "errors": {
+        "startupFailed": "Uttr nemohl spustit diktování. Zkontrolujte oprávnění a zkuste to znovu.",
         "checkFailed": "Nepodařilo se zkontrolovat oprávnění. Zkuste to prosím znovu.",
         "requestFailed": "Nepodařilo se požádat o oprávnění. Zkuste to prosím znovu."
       },

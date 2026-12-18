@@ -41,6 +41,12 @@
     "subtitle": "للبدء، اختر نموذج التفريغ الصوتي",
     "recommended": "موصى به",
     "download": "تنزيل",
+    "setupTitle": "إعداد الإملاء",
+    "setupDescription": "Cohere هو النموذج الافتراضي على جهاز Mac هذا. نزّل نموذجًا مرة واحدة لتحويل الكلام إلى نص على جهازك.",
+    "downloadAndUse": "تنزيل {{model}} واستخدامه",
+    "useModel": "استخدام {{model}}",
+    "useCloud": "استخدام Groq عبر السحابة بدلًا من ذلك",
+    "installingCohere": "جارٍ تثبيت Cohere على جهاز Mac هذا…",
     "downloading": "...جاري التنزيل",
     "customModelDescription": "غير مدعوم رسميًا",
     "downloadFailed": "فشل التنزيل. يرجى المحاولة مرة أخرى.",
@@ -117,7 +123,9 @@
       "granted": "تم المنح",
       "waiting": "...في الانتظار",
       "allGranted": "كل شيء جاهز!",
+      "retry": "إعادة المحاولة",
       "errors": {
+        "startupFailed": "تعذّر على Uttr بدء الإملاء. تحقّق من الأذونات وحاول مرة أخرى.",
         "checkFailed": "فشل التحقق من الأذونات. يرجير المحاولة مرة أخرى.",
         "requestFailed": "فشل طلب الإذن. يرجى المحاولة مرة أخرى."
       },

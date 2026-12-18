@@ -41,6 +41,12 @@
     "subtitle": "Để bắt đầu, hãy chọn một mô hình chuyển đổi giọng nói",
     "recommended": "Đề xuất",
     "download": "Tải xuống",
+    "setupTitle": "Thiết lập nhập liệu bằng giọng nói",
+    "setupDescription": "Cohere là mô hình mặc định trên máy Mac này. Bạn chỉ cần tải mô hình một lần để chuyển lời nói thành văn bản ngay trên thiết bị.",
+    "downloadAndUse": "Tải xuống và dùng {{model}}",
+    "useModel": "Dùng {{model}}",
+    "useCloud": "Dùng Groq trên đám mây thay thế",
+    "installingCohere": "Đang cài đặt Cohere trên máy Mac này…",
     "downloading": "Đang tải xuống...",
     "customModelDescription": "Không được hỗ trợ chính thức",
     "downloadFailed": "Tải xuống thất bại. Vui lòng thử lại.",
@@ -117,7 +123,9 @@
       "granted": "Đã cấp",
       "waiting": "Đang chờ...",
       "allGranted": "Hoàn tất!",
+      "retry": "Thử lại",
       "errors": {
+        "startupFailed": "Uttr không thể bắt đầu nhập liệu bằng giọng nói. Hãy kiểm tra quyền truy cập và thử lại.",
         "checkFailed": "Không thể kiểm tra quyền. Vui lòng thử lại.",
         "requestFailed": "Không thể yêu cầu quyền. Vui lòng thử lại."
       },

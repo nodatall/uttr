@@ -41,6 +41,12 @@
     "subtitle": "開始するには、文字起こしモデルを選択してください",
     "recommended": "おすすめ",
     "download": "ダウンロード",
+    "setupTitle": "音声入力を設定",
+    "setupDescription": "このMacのデフォルトモデルはCohereです。モデルを一度ダウンロードすると、デバイス上で音声を文字に変換できます。",
+    "downloadAndUse": "{{model}}をダウンロードして使用",
+    "useModel": "{{model}}を使用",
+    "useCloud": "代わりにクラウドでGroqを使用",
+    "installingCohere": "このMacにCohereをインストール中…",
     "downloading": "ダウンロード中...",
     "customModelDescription": "公式サポート対象外",
     "downloadFailed": "ダウンロードに失敗しました。もう一度お試しください。",
@@ -117,7 +123,9 @@
       "granted": "許可済み",
       "waiting": "待機中...",
       "allGranted": "準備完了！",
+      "retry": "もう一度試す",
       "errors": {
+        "startupFailed": "Uttrで音声入力を開始できませんでした。権限を確認して、もう一度お試しください。",
         "checkFailed": "権限の確認に失敗しました。もう一度お試しください。",
         "requestFailed": "権限のリクエストに失敗しました。もう一度お試しください。"
       },

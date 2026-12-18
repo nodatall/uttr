@@ -41,6 +41,12 @@
     "subtitle": "Per cominciare, scegli un modello di riconoscimento vocale",
     "recommended": "Raccomandato",
     "download": "Scaricare",
+    "setupTitle": "Configura la dettatura",
+    "setupDescription": "Cohere è il modello predefinito su questo Mac. Scarica un modello una sola volta per trascrivere la voce sul tuo dispositivo.",
+    "downloadAndUse": "Scarica e usa {{model}}",
+    "useModel": "Usa {{model}}",
+    "useCloud": "Usa invece Groq nel cloud",
+    "installingCohere": "Installazione di Cohere su questo Mac…",
     "downloading": "Download in corso...",
     "customModelDescription": "Non ufficialmente supportato",
     "downloadFailed": "Download fallito. Riprova.",
@@ -117,7 +123,9 @@
       "granted": "Concesso",
       "waiting": "In attesa...",
       "allGranted": "Tutto pronto!",
+      "retry": "Riprova",
       "errors": {
+        "startupFailed": "Uttr non ha potuto avviare la dettatura. Controlla le autorizzazioni e riprova.",
         "checkFailed": "Impossibile verificare i permessi. Riprova.",
         "requestFailed": "Impossibile richiedere il permesso. Riprova."
       },

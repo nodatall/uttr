@@ -41,6 +41,12 @@
     "subtitle": "Aby rozpocząć, wybierz model transkrypcji",
     "recommended": "Polecane",
     "download": "Pobierz",
+    "setupTitle": "Skonfiguruj dyktowanie",
+    "setupDescription": "Domyślnym modelem na tym Macu jest Cohere. Pobierz model raz, aby zamieniać mowę na tekst na swoim urządzeniu.",
+    "downloadAndUse": "Pobierz i użyj modelu {{model}}",
+    "useModel": "Użyj modelu {{model}}",
+    "useCloud": "Użyj zamiast tego Groq w chmurze",
+    "installingCohere": "Instalowanie Cohere na tym Macu…",
     "downloading": "Pobieranie...",
     "customModelDescription": "Nieoficjalnie wspierane",
     "downloadFailed": "Pobieranie nie powiodło się. Spróbuj ponownie.",
@@ -117,7 +123,9 @@
       "granted": "Przyznano",
       "waiting": "Oczekiwanie...",
       "allGranted": "Wszystko gotowe!",
+      "retry": "Spróbuj ponownie",
       "errors": {
+        "startupFailed": "Aplikacja Uttr nie mogła uruchomić dyktowania. Sprawdź uprawnienia i spróbuj ponownie.",
         "checkFailed": "Nie udało się sprawdzić uprawnień. Spróbuj ponownie.",
         "requestFailed": "Nie udało się poprosić o uprawnienie. Spróbuj ponownie."
       },

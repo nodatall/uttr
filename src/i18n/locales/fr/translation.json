@@ -41,6 +41,12 @@
     "subtitle": "Pour commencer, choisissez un modèle de transcription",
     "recommended": "Recommandé",
     "download": "Télécharger",
+    "setupTitle": "Configurer la dictée",
+    "setupDescription": "Cohere est le modèle par défaut sur ce Mac. Téléchargez un modèle une seule fois pour transcrire la parole sur votre appareil.",
+    "downloadAndUse": "Télécharger et utiliser {{model}}",
+    "useModel": "Utiliser {{model}}",
+    "useCloud": "Utiliser plutôt Groq dans le cloud",
+    "installingCohere": "Installation de Cohere sur ce Mac…",
     "downloading": "Téléchargement...",
     "customModelDescription": "Non officiellement pris en charge",
     "downloadFailed": "Échec du téléchargement. Veuillez réessayer.",
@@ -117,7 +123,9 @@
       "granted": "Accordé",
       "waiting": "En attente...",
       "allGranted": "Tout est prêt !",
+      "retry": "Réessayer",
       "errors": {
+        "startupFailed": "Uttr n’a pas pu démarrer la dictée. Vérifiez vos autorisations et réessayez.",
         "checkFailed": "Échec de la vérification des autorisations. Veuillez réessayer.",
         "requestFailed": "Échec de la demande d'autorisation. Veuillez réessayer."
       },

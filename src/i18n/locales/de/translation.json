@@ -41,6 +41,12 @@
     "subtitle": "Wähle ein Transkriptionsmodell, um loszulegen",
     "recommended": "Empfohlen",
     "download": "Herunterladen",
+    "setupTitle": "Diktierfunktion einrichten",
+    "setupDescription": "Auf diesem Mac ist Cohere voreingestellt. Lade einmalig ein Modell herunter, um Sprache direkt auf deinem Gerät in Text umzuwandeln.",
+    "downloadAndUse": "{{model}} herunterladen und verwenden",
+    "useModel": "{{model}} verwenden",
+    "useCloud": "Stattdessen Groq in der Cloud nutzen",
+    "installingCohere": "Cohere wird auf diesem Mac installiert…",
     "downloading": "Wird heruntergeladen...",
     "customModelDescription": "Nicht offiziell unterstützt",
     "downloadFailed": "Download fehlgeschlagen. Bitte erneut versuchen.",
@@ -117,7 +123,9 @@
       "granted": "Erteilt",
       "waiting": "Warten...",
       "allGranted": "Alles bereit!",
+      "retry": "Erneut versuchen",
       "errors": {
+        "startupFailed": "Uttr konnte die Diktierfunktion nicht starten. Prüfe die Berechtigungen und versuche es erneut.",
         "checkFailed": "Berechtigungsprüfung fehlgeschlagen. Bitte erneut versuchen.",
         "requestFailed": "Berechtigungsanfrage fehlgeschlagen. Bitte erneut versuchen."
       },
