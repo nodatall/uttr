@@ -19,14 +19,14 @@ Actions cannot fully exercise.
 
 Options:
   --install                  Refresh root and marketing-site dependencies first.
-  --full-native-transcribe   Run the invasive native transcription smoke test.
-  --skip-transcribe          Skip the transcription smoke preflight.
+  --full-native-transcribe   Opt in to desktop control on a dedicated Mac session.
+  --skip-transcribe          Skip the offline speech check.
   --skip-evals               Skip the optional LLM eval hook.
   -h, --help                 Show this help.
 
 Default transcription behavior:
-  Runs the release transcription smoke preflight only:
-    bun run test:e2e:release-transcribe -- --preflight-only --no-screenshots
+  On macOS, transcribe generated speech with installed local Cohere and run
+  the Rust lifecycle checks without starting Uttr or sending any input.
 
 The full native transcription smoke test launches Uttr, opens TextEdit, sends
 shortcuts, waits for pasted text, and requires local macOS automation access.
@@ -96,7 +96,7 @@ if [[ "$OSTYPE" == darwin* || "$OSTYPE" == linux* ]] && command -v python3 >/dev
 fi
 run_shell_step "Rust tests" "cd src-tauri && cargo test"
 if [[ "$OSTYPE" == darwin* ]]; then
-  run_step "Transcription evidence cleanup tests" node --test scripts/smoke-artifacts.test.mjs
+  run_step "Transcription isolation and cleanup tests" node --test scripts/smoke-artifacts.test.mjs
 fi
 run_step "Playwright E2E" bun run test:playwright
 run_shell_step "Marketing site lint" "npm --prefix marketing-site run lint"
@@ -105,9 +105,11 @@ run_shell_step "Marketing site build" "npm --prefix marketing-site run build"
 
 if [[ "${SKIP_TRANSCRIBE}" == "0" ]]; then
   if [[ "${FULL_NATIVE_TRANSCRIBE}" == "1" ]]; then
-    run_step "Native transcription smoke" bun run test:e2e:release-transcribe
+    run_step "Interactive native transcription smoke" bun run test:e2e:release-transcribe -- --interactive
+  elif [[ "$OSTYPE" == darwin* ]]; then
+    run_step "Background transcription smoke" bun run test:e2e:release-transcribe
   else
-    run_step "Transcription smoke preflight" bun run test:e2e:release-transcribe -- --preflight-only --no-screenshots
+    echo "Skipping macOS speech generation on this platform."
   fi
 else
   echo ""
