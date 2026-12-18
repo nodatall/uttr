@@ -141,28 +141,36 @@ fn show_tray_settings(app: &AppHandle) {
     show_main_window(app);
 }
 
-fn should_dismiss(visible: bool, minimized: bool, closing: bool, on_active_space: bool) -> bool {
-    visible && !minimized && !closing && on_active_space
+fn should_dismiss(visible: bool, minimized: bool, closing: bool, on_current_desktop: bool) -> bool {
+    visible && !minimized && !closing && on_current_desktop
 }
 
 fn toggle_tray_window(app: &AppHandle) {
+    handle_tray_window(app, true);
+}
+
+fn handle_tray_window(app: &AppHandle, toggle: bool) {
     let Some(window) = app.get_webview_window("main") else {
         log::error!("Main window not found.");
         return;
     };
     #[cfg(target_os = "macos")]
-    let (closing, on_active_space) = (
+    let (closing, on_current_desktop) = (
         macos_window::is_closing(),
-        macos_window::native(&window).is_some_and(|native| native.isOnActiveSpace()),
+        macos_window::native(&window).is_some_and(|native| {
+            !macos_window::move_to_tray_display(&native) && native.isOnActiveSpace()
+        }),
     );
     #[cfg(not(target_os = "macos"))]
-    let (closing, on_active_space) = (false, true);
-    if should_dismiss(
-        window.is_visible().unwrap_or(false),
-        window.is_minimized().unwrap_or(false),
-        closing,
-        on_active_space,
-    ) {
+    let (closing, on_current_desktop) = (false, true);
+    if toggle
+        && should_dismiss(
+            window.is_visible().unwrap_or(false),
+            window.is_minimized().unwrap_or(false),
+            closing,
+            on_current_desktop,
+        )
+    {
         // Share CloseRequested with Escape and the native close button.
         if let Err(e) = window.close() {
             log::error!("Failed to close Uttr from the tray: {e}");
@@ -298,7 +306,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
         .icon_as_template(false)
         .on_tray_icon_event(tray::handle_click)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "settings" => show_tray_settings(app),
+            "settings" => handle_tray_window(app, false),
             "check_updates" => {
                 let settings = settings::get_settings(app);
                 if settings.update_checks_enabled {

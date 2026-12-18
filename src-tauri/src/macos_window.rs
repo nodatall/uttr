@@ -1,11 +1,13 @@
 //! AppKit effects for Uttr's single main window. All calls run on the UI thread.
 use block2::RcBlock;
 use std::{cell::RefCell, rc::Rc};
-use tauri_nspanel::objc2::{rc::Retained, MainThreadMarker};
+use tauri_nspanel::objc2::{rc::Retained, MainThreadMarker, MainThreadOnly};
 use tauri_nspanel::objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSWindow, NSWindowButton,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSEvent, NSScreen, NSWindow, NSWindowButton,
     NSWindowCollectionBehavior as Behavior, NSWorkspace,
 };
+
+use tauri_nspanel::{NSPoint, NSRect, NSSize};
 
 const FADE_SECONDS: f64 = 0.12;
 
@@ -20,6 +22,45 @@ pub fn native(window: &tauri::WebviewWindow) -> Option<Retained<NSWindow>> {
     let ptr = window.ns_window().ok()?;
     // Tauri lends us the NSWindow. Retain it through the animation.
     unsafe { Retained::retain(ptr.cast::<NSWindow>()) }
+}
+
+// AppKit points keep mixed-scale displays in one coordinate system. Include
+// the top edge of the menu bar even when another display sits directly above it.
+fn contains_click(frame: NSRect, point: NSPoint) -> bool {
+    point.x >= frame.origin.x
+        && point.x < frame.origin.x + frame.size.width
+        && point.y > frame.origin.y
+        && point.y <= frame.origin.y + frame.size.height
+}
+
+fn centered_origin(area: NSRect, size: NSSize) -> NSPoint {
+    let dx = area.size.width - size.width;
+    let dy = area.size.height - size.height;
+    // Keep the title bar reachable even if the window exceeds the work area.
+    NSPoint::new(
+        area.origin.x + dx.max(0.0) / 2.0,
+        area.origin.y + dy - dy.max(0.0) / 2.0,
+    )
+}
+
+/// Return whether this tray action moved the window to a different display.
+pub fn move_to_tray_display(window: &NSWindow) -> bool {
+    let click = NSEvent::mouseLocation();
+    // The menu bar is inside frame(), but outside visibleFrame().
+    let Some(target) = NSScreen::screens(window.mtm())
+        .iter()
+        .find(|screen| contains_click(screen.frame(), click))
+    else {
+        return false;
+    };
+    if window
+        .screen()
+        .is_some_and(|screen| screen.frame() == target.frame())
+    {
+        return false;
+    }
+    window.setFrameOrigin(centered_origin(target.visibleFrame(), window.frame().size));
+    true
 }
 
 fn active_space_behavior(mut behavior: Behavior) -> Behavior {
@@ -126,4 +167,28 @@ fn main_window_moves_to_one_active_space_and_preserves_other_flags() {
     let expected = Behavior::Managed | Behavior::MoveToActiveSpace | Behavior::FullScreenAuxiliary;
     assert_eq!(active_space_behavior(original), expected);
     assert_eq!(active_space_behavior(expected), expected);
+}
+
+#[test]
+fn tray_hit_includes_menu_bar_on_left_and_stacked_displays() {
+    let left = NSRect::new(NSPoint::new(-1440., 0.), NSSize::new(1440., 900.));
+    let above = NSRect::new(NSPoint::new(-1440., 900.), left.size);
+    let top = NSPoint::new(-200., 900.);
+    assert!(contains_click(left, top));
+    assert!(!contains_click(above, top));
+    assert!(contains_click(above, NSPoint::new(-200., 1788.)));
+    assert!(!contains_click(left, NSPoint::new(0., 890.)));
+}
+
+#[test]
+fn tray_centers_in_work_area_and_preserves_title_bar_on_small_displays() {
+    let area = NSRect::new(NSPoint::new(-1440., 40.), NSSize::new(1440., 840.));
+    assert_eq!(
+        centered_origin(area, NSSize::new(920., 760.)),
+        NSPoint::new(-1180., 80.)
+    );
+    assert_eq!(
+        centered_origin(area, NSSize::new(1500., 900.)),
+        NSPoint::new(-1440., -20.)
+    );
 }
