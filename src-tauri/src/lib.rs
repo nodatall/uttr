@@ -141,8 +141,8 @@ fn show_tray_settings(app: &AppHandle) {
     show_main_window(app);
 }
 
-fn should_dismiss(visible: bool, minimized: bool, closing: bool) -> bool {
-    visible && !minimized && !closing
+fn should_dismiss(visible: bool, minimized: bool, closing: bool, on_active_space: bool) -> bool {
+    visible && !minimized && !closing && on_active_space
 }
 
 fn toggle_tray_window(app: &AppHandle) {
@@ -151,13 +151,17 @@ fn toggle_tray_window(app: &AppHandle) {
         return;
     };
     #[cfg(target_os = "macos")]
-    let closing = macos_window::is_closing();
+    let (closing, on_active_space) = (
+        macos_window::is_closing(),
+        macos_window::native(&window).is_some_and(|native| native.isOnActiveSpace()),
+    );
     #[cfg(not(target_os = "macos"))]
-    let closing = false;
+    let (closing, on_active_space) = (false, true);
     if should_dismiss(
         window.is_visible().unwrap_or(false),
         window.is_minimized().unwrap_or(false),
         closing,
+        on_active_space,
     ) {
         // Share CloseRequested with Escape and the native close button.
         if let Err(e) = window.close() {
@@ -603,7 +607,7 @@ pub fn run() {
                 .as_ref()
                 .and_then(macos_window::native)
             {
-                macos_window::configure_buttons(&native);
+                macos_window::configure(&native);
             }
             initialize_core_logic(&app_handle);
             initialize_release_smoke_input(&app_handle);
@@ -650,9 +654,10 @@ pub fn run() {
 }
 
 #[test]
-fn tray_only_dismisses_an_open_window() {
-    assert!(should_dismiss(true, false, false));
-    assert!(!should_dismiss(false, false, false));
-    assert!(!should_dismiss(true, true, false));
-    assert!(!should_dismiss(true, false, true));
+fn tray_only_dismisses_an_open_window_on_the_active_space() {
+    assert!(should_dismiss(true, false, false, true));
+    assert!(!should_dismiss(false, false, false, true));
+    assert!(!should_dismiss(true, true, false, true));
+    assert!(!should_dismiss(true, false, true, true));
+    assert!(!should_dismiss(true, false, false, false));
 }

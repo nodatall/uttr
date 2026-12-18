@@ -3,7 +3,8 @@ use block2::RcBlock;
 use std::{cell::RefCell, rc::Rc};
 use tauri_nspanel::objc2::{rc::Retained, MainThreadMarker};
 use tauri_nspanel::objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSWindow, NSWindowButton, NSWorkspace,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSWindow, NSWindowButton,
+    NSWindowCollectionBehavior as Behavior, NSWorkspace,
 };
 
 const FADE_SECONDS: f64 = 0.12;
@@ -21,7 +22,16 @@ pub fn native(window: &tauri::WebviewWindow) -> Option<Retained<NSWindow>> {
     unsafe { Retained::retain(ptr.cast::<NSWindow>()) }
 }
 
-pub fn configure_buttons(window: &NSWindow) {
+fn active_space_behavior(mut behavior: Behavior) -> Behavior {
+    // AppKit treats these as mutually exclusive with the two flags below.
+    behavior.remove(
+        Behavior::CanJoinAllSpaces | Behavior::FullScreenPrimary | Behavior::FullScreenNone,
+    );
+    behavior | Behavior::MoveToActiveSpace | Behavior::FullScreenAuxiliary
+}
+
+pub fn configure(window: &NSWindow) {
+    window.setCollectionBehavior(active_space_behavior(window.collectionBehavior()));
     for kind in [
         NSWindowButton::MiniaturizeButton,
         NSWindowButton::ZoomButton,
@@ -108,4 +118,12 @@ fn only_open_restore_and_reversal_fade_in_when_motion_is_allowed() {
     assert!(!should_fade_in(false, false, false, true));
     assert!(!should_fade_in(true, true, false, true));
     assert!(!should_fade_in(true, false, true, true));
+}
+
+#[test]
+fn main_window_moves_to_one_active_space_and_preserves_other_flags() {
+    let original = Behavior::Managed | Behavior::CanJoinAllSpaces | Behavior::FullScreenPrimary;
+    let expected = Behavior::Managed | Behavior::MoveToActiveSpace | Behavior::FullScreenAuxiliary;
+    assert_eq!(active_space_behavior(original), expected);
+    assert_eq!(active_space_behavior(expected), expected);
 }

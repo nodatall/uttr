@@ -118,7 +118,7 @@ Do not nest cards inside cards. A settings group may contain rows; a modal may c
 
 ## Navigation
 
-A primary tray click opens Settings at the top when the window is hidden or minimized. A second click closes the visible window. A secondary click opens the menu. Escape closes the window after any open dialog, dropdown or shortcut editor has handled Escape first.
+A primary tray click opens Settings at the top when the window is hidden, minimized or on another Space. On macOS, reopen it on the active Space of its display. A second click closes the window when it is visible on that Space. A secondary click opens the menu. Escape closes the window after any open dialog, dropdown or shortcut editor has handled Escape first.
 
 On macOS, keep only the red close button. Fade the main window in and out over 120 ms. Reopening during a fade-out cancels the pending close. Skip animations for Reduce Motion and avoid replaying the fade on ordinary focus changes.
 
