@@ -846,6 +846,17 @@ impl HandyKeysState {
                         },
                     );
                     pending_modifier_only_presses.remove(binding_id);
+                    // The audio debounce protects the last syllable. The pill
+                    // can start fading on this physical release.
+                    if binding_id == "transcribe"
+                        && active_push_to_talk.contains_key(binding_id)
+                        && app
+                            .try_state::<Arc<AudioRecordingManager>>()
+                            .and_then(|manager| manager.current_recording_started_at(binding_id))
+                            .is_some()
+                    {
+                        crate::overlay::release_dictation_overlay(app);
+                    }
                     warn!(
                         "[ask-hotkey] pending_release binding={} hotkey={} force={} debounce_ms={}",
                         binding_id,

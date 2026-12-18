@@ -46,9 +46,13 @@ impl Operation {
         }
     }
 
-    fn fn_hold_on_release(&self, hotkey: &str, observed: Option<Duration>) -> Option<Duration> {
+    fn matches_push_to_talk_release(&self, hotkey: &str) -> bool {
         // A delayed hardware release can arrive after a signal or toggle starts a new operation.
-        observed.filter(|_| self.push_to_talk_shortcut.as_deref() == Some(hotkey))
+        self.push_to_talk_shortcut.as_deref() == Some(hotkey)
+    }
+
+    fn fn_hold_on_release(&self, hotkey: &str, observed: Option<Duration>) -> Option<Duration> {
+        observed.filter(|_| self.matches_push_to_talk_release(hotkey))
     }
 
     fn matches(&self, binding_id: &str, operation_id: OperationId) -> bool {
@@ -1449,6 +1453,9 @@ fn stop_tracked_dictation(
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return;
     };
+    if operation.matches_push_to_talk_release(hotkey_string) {
+        crate::overlay::release_dictation_overlay(app);
+    }
     action.stop(
         app,
         binding_id,
@@ -1711,6 +1718,9 @@ fn stop(
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return;
     };
+    if operation.matches_push_to_talk_release(hotkey_string) {
+        crate::overlay::release_dictation_overlay(app);
+    }
     action.stop(
         app,
         binding_id,
@@ -2205,6 +2215,10 @@ mod tests {
             ("option+fn", true, None),
         ] {
             let operation = Operation::new("transcribe", source, push_to_talk);
+            assert_eq!(
+                operation.matches_push_to_talk_release("fn"),
+                expected.is_some()
+            );
             assert_eq!(operation.fn_hold_on_release("fn", hold), expected);
         }
         assert_eq!(

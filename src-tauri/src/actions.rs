@@ -1285,8 +1285,11 @@ async fn show_deferred_overlay_state(
 }
 
 fn spawn_deferred_overlay_state(app: &AppHandle, state: DeferredOverlayState) {
-    let ah = app.clone();
     let overlay_epoch = utils::current_overlay_session_epoch();
+    if utils::dictation_overlay_released(overlay_epoch) {
+        return;
+    }
+    let ah = app.clone();
     tauri::async_runtime::spawn(async move {
         show_deferred_overlay_state(&ah, state, overlay_epoch).await;
     });
@@ -1306,7 +1309,8 @@ async fn show_no_input_overlay_feedback(
         return;
     }
 
-    if include_processing {
+    let released = utils::dictation_overlay_released(overlay_epoch);
+    if include_processing && !released {
         show_processing_overlay(app);
         tokio::time::sleep(Duration::from_millis(PROCESSING_FEEDBACK_MS)).await;
         if utils::current_overlay_session_epoch() != overlay_epoch {
@@ -1314,7 +1318,7 @@ async fn show_no_input_overlay_feedback(
         }
     }
 
-    utils::emit_overlay_alert(app, "no_input");
+    utils::show_no_input_overlay(app, overlay_epoch);
     tokio::time::sleep(Duration::from_millis(ALERT_VISIBLE_MS)).await;
     if utils::current_overlay_session_epoch() != overlay_epoch {
         return;

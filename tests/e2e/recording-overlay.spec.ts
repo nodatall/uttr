@@ -74,6 +74,7 @@ test.beforeEach(async ({ page }) => {
       });
     };
     host.__overlayListeners = listeners;
+    host.__paintedPresentations = [];
     host.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
       unregisterListener: (_event: string, id: number) => listeners.delete(id),
     };
@@ -89,6 +90,19 @@ test.beforeEach(async ({ page }) => {
       },
       unregisterCallback: (id: number) => callbacks.delete(id),
       invoke: async (command: string, args: any) => {
+        if (
+          command === "plugin:event|emit_to" &&
+          args.target.label === "recording_overlay"
+        ) {
+          if (args.event === "overlay-painted") {
+            host.__paintedPresentations.push(args.payload);
+          } else if (args.event === "overlay-recover") {
+            host.__emitOverlayEvent("show-overlay", {
+              state: "recording",
+              presentation: 3,
+            });
+          }
+        }
         if (command === "plugin:event|listen") {
           if (
             args.event === "mic-level" &&
@@ -117,7 +131,7 @@ test.beforeEach(async ({ page }) => {
   await expect(page.locator(".recording-overlay")).toHaveCSS("opacity", "0");
 });
 
-function sampleEntrance(page: Page, state: "recording" | "fn-preview") {
+function sampleFade(page: Page, state: "recording" | "fn-preview" | "hide") {
   return page.locator(".recording-overlay").evaluate(async (element, state) => {
     // Pause at the midpoint before a slow test runner can miss the short fade.
     await new Promise<void>((resolve) => {
@@ -126,7 +140,10 @@ function sampleEntrance(page: Page, state: "recording" | "fn-preview") {
         resolve();
       });
       observer.observe(element, { attributeFilter: ["class"] });
-      (window as any).__emitOverlayEvent("show-overlay", state);
+      (window as any).__emitOverlayEvent(
+        state === "hide" ? "hide-overlay" : "show-overlay",
+        state === "hide" ? true : state,
+      );
     });
     const [fade] = element.getAnimations();
     const duration = Number(fade?.effect?.getTiming().duration ?? 0);
@@ -134,7 +151,11 @@ function sampleEntrance(page: Page, state: "recording" | "fn-preview") {
       fade.pause();
       fade.currentTime = duration / 2;
     }
-    return { duration, opacity: getComputedStyle(element).opacity };
+    return {
+      duration,
+      delay: fade?.effect?.getTiming().delay ?? 0,
+      opacity: getComputedStyle(element).opacity,
+    };
   }, state);
 }
 
@@ -147,7 +168,7 @@ for (const state of ["fn-preview", "recording"] as const) {
       content: "html { background: #16181e !important; }",
     });
     const overlay = page.locator(".recording-overlay");
-    const { duration, opacity } = await sampleEntrance(page, state);
+    const { duration, opacity } = await sampleFade(page, state);
     expect(duration).toBe(90);
     expect(Number(opacity)).toBeGreaterThan(0);
     expect(Number(opacity)).toBeLessThan(1);
@@ -162,11 +183,99 @@ for (const state of ["fn-preview", "recording"] as const) {
   });
 }
 
+test("macOS reveals only the fresh frame and keeps it through Fn confirmation", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  const painted = () =>
+    page.evaluate(() => (window as any).__paintedPresentations);
+  const show = (state: string, presentation: number) =>
+    emitOverlayEvent(page, "show-overlay", { state, presentation });
+  const overlay = page.locator(".recording-overlay");
+
+  await show("fn-preview", 1);
+  await expect(overlay).toHaveClass(/fn-preview/);
+  await page.clock.runFor(16);
+  expect(await painted()).toEqual([]);
+  await emitOverlayEvent(page, "hide-overlay");
+  await expect(overlay).not.toHaveClass(/fade-in/);
+
+  await show("fn-preview", 2);
+  await expect(overlay).toHaveClass(/fade-in/);
+  await page.clock.runFor(16);
+  expect(await painted()).toEqual([]);
+  await show("recording", 2);
+  await expect(overlay).not.toHaveClass(/fn-preview/);
+  await page.clock.runFor(16);
+  expect(await painted()).toEqual([2]);
+  await show("recording", 2);
+  await page.clock.runFor(100);
+  expect(await painted()).toEqual([2]);
+});
+
+test("release fades immediately and late levels cannot reopen the pill", async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 172, height: 42 });
+  await page.addStyleTag({
+    content: "html { background: #16181e !important; }",
+  });
+  const overlay = page.locator(".recording-overlay");
+  await emitOverlayEvent(page, "show-overlay", "recording");
+  await expect(overlay).toHaveCSS("opacity", "1");
+  await emitOverlayEvent(page, "mic-level", Array(16).fill(0.08));
+  await expect.poll(() => waveformInk(page)).toBeGreaterThan(100000);
+  const { duration, delay, opacity } = await sampleFade(page, "hide");
+  expect(delay).toBe(0);
+  expect(duration).toBe(135);
+  expect(Number(opacity)).toBeGreaterThan(0);
+  expect(Number(opacity)).toBeLessThan(1);
+  const frozen = await waveformInk(page);
+  expect(frozen).toBeGreaterThan(0);
+  await emitOverlayEvent(page, "mic-level", Array(16).fill(0.08));
+  await expect(overlay).not.toHaveClass(/fade-in/);
+  await page.screenshot({ path: testInfo.outputPath("release.png") });
+  expect(await waveformInk(page)).toBe(frozen);
+  await overlay.evaluate((element) => element.getAnimations()[0].play());
+  await expect(overlay).toHaveCSS("opacity", "0");
+  await emitOverlayEvent(page, "show-overlay", {
+    state: "no_input",
+    presentation: 2,
+  });
+  await expect(overlay.locator(".overlay-alert-title")).toBeVisible();
+  await expect(overlay).toHaveCSS("opacity", "1");
+});
+
+test("a fresh press during fade-out restores a clean waveform", async ({
+  page,
+}) => {
+  const overlay = page.locator(".recording-overlay");
+  await emitOverlayEvent(page, "show-overlay", "recording");
+  await expect(overlay).toHaveCSS("opacity", "1");
+  await emitOverlayEvent(page, "mic-level", Array(16).fill(0.08));
+  await expect.poll(() => waveformInk(page)).toBeGreaterThan(0);
+  await sampleFade(page, "hide");
+  await emitOverlayEvent(page, "show-overlay", "fn-preview");
+  await expect(overlay).toHaveCSS("opacity", "1");
+  expect(await waveformInk(page)).toBe(0);
+});
+
 test("reduced motion skips the recording fade", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
-  expect(await sampleEntrance(page, "fn-preview")).toEqual({
+  expect(await sampleFade(page, "fn-preview")).toEqual({
     duration: 0,
+    delay: 0,
     opacity: "1",
+  });
+  await emitOverlayEvent(page, "show-overlay", "recording");
+  await expect(page.locator(".recording-overlay")).not.toHaveClass(
+    /fn-preview/,
+  );
+  expect(await sampleFade(page, "hide")).toEqual({
+    duration: 0,
+    delay: 0,
+    opacity: "0",
   });
 });
 
@@ -174,6 +283,9 @@ test("a targeted level recovers a missed recording show", async ({ page }) => {
   await emitOverlayEvent(page, "mic-level", Array(16).fill(0.08));
   await expect(page.locator(".recording-overlay")).toHaveCSS("opacity", "1");
   await expect.poll(() => waveformInk(page)).toBeGreaterThan(0);
+  expect(
+    await page.evaluate(() => (window as any).__paintedPresentations),
+  ).toEqual([3]);
 });
 
 test("background mic levels cannot start the fade in a hidden window", async ({

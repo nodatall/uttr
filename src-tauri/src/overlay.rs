@@ -16,7 +16,7 @@ use tauri::{PhysicalPosition, PhysicalSize};
 use tauri::WebviewWindowBuilder;
 
 #[cfg(target_os = "macos")]
-use tauri::WebviewUrl;
+use tauri::{Listener, WebviewUrl};
 
 #[cfg(target_os = "macos")]
 use tauri_nspanel::{tauri_panel, CollectionBehavior, ManagerExt as _, PanelBuilder, PanelLevel};
@@ -57,6 +57,10 @@ const ASK_SELECTION_BOTTOM_FLIP_ZONE_RATIO: f64 = 0.30;
 static MEETING_WAVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDING_WAVE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static OVERLAY_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
+static RELEASED_DICTATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+// Fn preview and recording have different session epochs but share one visible panel.
+#[cfg(target_os = "macos")]
+static OVERLAY_PRESENTATION: AtomicU64 = AtomicU64::new(0);
 static ASK_SELECTION_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
 static ASK_SELECTION_LAST_PAYLOAD: Mutex<Option<AskSelectionPayload>> = Mutex::new(None);
 
@@ -457,6 +461,8 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
         .corner_radius(0.0)
         .with_window(|w| {
             w.decorations(false)
+                .visible(false)
+                .focused(false)
                 .transparent(true)
                 .background_color(tauri::window::Color(0, 0, 0, 0))
                 .always_on_top(true)
@@ -472,7 +478,28 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
         .build()
     {
         Ok(panel) => {
-            let _ = panel.hide();
+            if let Some(window) = app_handle.get_webview_window(OVERLAY_LABEL_BASE) {
+                let recovery_window = window.clone();
+                window.listen("overlay-recover", move |_| {
+                    if waveform_active(Waveform::Dictation) {
+                        emit_macos_overlay_state(&recovery_window, "recording");
+                    }
+                });
+                let app = app_handle.clone();
+                window.listen("overlay-painted", move |event| {
+                    let Ok(presentation) = event.payload().parse::<u64>() else {
+                        return;
+                    };
+                    let panel = panel.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if OVERLAY_PRESENTATION.load(Ordering::Relaxed) == presentation
+                            && panel.is_visible()
+                        {
+                            panel.set_alpha_value(1.0);
+                        }
+                    });
+                });
+            }
             debug!(
                 "[overlay] macos created label={} (hidden)",
                 OVERLAY_LABEL_BASE
@@ -584,45 +611,36 @@ fn apply_overlay_dimensions(app_handle: &AppHandle, width: f64, height: f64) {
     }
 }
 
-fn apply_overlay_z_order_for_state(overlay_window: &tauri::webview::WebviewWindow, _state: &str) {
-    let should_float = true;
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = overlay_window.set_always_on_top(should_float);
-        if let Ok(panel) = overlay_window
-            .app_handle()
-            .get_webview_panel(OVERLAY_LABEL_BASE)
-        {
-            let level = if should_float {
-                PanelLevel::Status
-            } else {
-                PanelLevel::Normal
-            };
-            panel.set_level(level.value());
-        }
-        return;
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = overlay_window.set_always_on_top(should_float);
-    }
-}
-
 fn overlay_session_epoch_is_current(epoch: u64) -> bool {
     OVERLAY_SESSION_EPOCH.load(Ordering::Relaxed) == epoch
 }
 
 #[cfg(target_os = "macos")]
+fn emit_macos_overlay_state(window: &tauri::WebviewWindow, state: &str) {
+    let _ = window.emit(
+        "show-overlay",
+        serde_json::json!({
+            "state": state,
+            "presentation": OVERLAY_PRESENTATION.load(Ordering::Relaxed),
+        }),
+    );
+}
+
+#[cfg(target_os = "macos")]
 fn show_macos_overlay(window: &tauri::WebviewWindow, state: &str, epoch: u64) {
-    apply_overlay_z_order_for_state(window, state);
-    let _ = window.show();
     if let Ok(panel) = window.app_handle().get_webview_panel(OVERLAY_LABEL_BASE) {
-        panel.order_front_regardless();
+        if !panel.is_visible() {
+            // The old backing surface can survive orderOut, even after a long idle.
+            // Keep it transparent until WebKit has painted the new bar.
+            OVERLAY_PRESENTATION.fetch_add(1, Ordering::Relaxed);
+            panel.set_alpha_value(0.0);
+            panel.order_front_regardless();
+        }
+    } else {
+        let _ = window.show();
     }
+    emit_macos_overlay_state(window, state);
     set_overlay_wave(state, epoch);
-    let _ = window.emit("show-overlay", state);
 }
 
 #[cfg(target_os = "macos")]
@@ -765,13 +783,13 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str, width: f64, height: f
             std::thread::sleep(std::time::Duration::from_millis(90));
             if overlay_session_epoch_is_current(show_epoch) {
                 if let Some(window) = app_for_show.get_webview_window(OVERLAY_LABEL_BASE) {
-                    let _ = window.emit("show-overlay", &state_for_retry);
+                    emit_macos_overlay_state(&window, &state_for_retry);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(180));
             if overlay_session_epoch_is_current(show_epoch) {
                 if let Some(window) = app_for_show.get_webview_window(OVERLAY_LABEL_BASE) {
-                    let _ = window.emit("show-overlay", &state_for_retry);
+                    emit_macos_overlay_state(&window, &state_for_retry);
                 }
             }
         });
@@ -781,7 +799,7 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str, width: f64, height: f
     #[cfg(not(target_os = "macos"))]
     {
         if let Some(overlay_window) = app_handle.get_webview_window(OVERLAY_LABEL_BASE) {
-            apply_overlay_z_order_for_state(&overlay_window, state);
+            let _ = overlay_window.set_always_on_top(true);
             let _ = overlay_window.show();
 
             // On Windows, aggressively re-assert "topmost" in the native Z-order after showing
@@ -909,6 +927,23 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing", OVERLAY_WIDTH, OVERLAY_HEIGHT);
 }
 
+pub(crate) fn show_no_input_overlay(app_handle: &AppHandle, epoch: u64) {
+    // A released panel needs to be shown again, and its alert needs its own hide.
+    if RELEASED_DICTATION_EPOCH
+        .compare_exchange(epoch, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        emit_overlay_alert(app_handle, "no_input");
+        return;
+    }
+    show_overlay_state(
+        app_handle,
+        "no_input",
+        OVERLAY_ALERT_WIDTH,
+        OVERLAY_ALERT_HEIGHT,
+    );
+}
+
 pub fn emit_overlay_alert(app_handle: &AppHandle, kind: &str) {
     RECORDING_WAVE_EPOCH.store(0, Ordering::Relaxed);
     apply_overlay_dimensions(app_handle, OVERLAY_ALERT_WIDTH, OVERLAY_ALERT_HEIGHT);
@@ -978,45 +1013,58 @@ pub fn update_overlay_position(app_handle: &AppHandle) {
     }
 }
 
-/// Hides the recording overlay window with fade-out animation
+pub(crate) fn dictation_overlay_released(epoch: u64) -> bool {
+    RELEASED_DICTATION_EPOCH.load(Ordering::Relaxed) == epoch
+}
+
+/// Key-up and the debounced stop can both reach here. Invalidate recording
+/// retries and levels immediately, without waiting for audio or recognition.
+pub(crate) fn release_dictation_overlay(app_handle: &AppHandle) {
+    fade_out_overlay(app_handle, true);
+}
+
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
-    let hide_epoch = OVERLAY_SESSION_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
-    #[cfg(target_os = "macos")]
-    {
-        let app = app_handle.clone();
-        let _ = app_handle.run_on_main_thread(move || {
-            if !overlay_session_epoch_is_current(hide_epoch) {
-                return;
-            }
-            if let Some(overlay_window) = app.get_webview_window(OVERLAY_LABEL_BASE) {
-                let _ = overlay_window.emit("hide-overlay", ());
-                let window_clone = overlay_window.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    if OVERLAY_SESSION_EPOCH.load(Ordering::Relaxed) == hide_epoch {
-                        let _ = window_clone.hide();
+    fade_out_overlay(app_handle, false);
+}
+
+fn begin_overlay_hide(released: bool) -> Option<u64> {
+    let epoch = current_overlay_session_epoch();
+    if dictation_overlay_released(epoch) {
+        return None;
+    }
+    let hide_epoch = epoch + 1;
+    OVERLAY_SESSION_EPOCH
+        .compare_exchange(epoch, hide_epoch, Ordering::Relaxed, Ordering::Relaxed)
+        .ok()?;
+    if released {
+        RELEASED_DICTATION_EPOCH.store(hide_epoch, Ordering::Relaxed);
+    }
+    Some(hide_epoch)
+}
+
+fn fade_out_overlay(app_handle: &AppHandle, released: bool) {
+    let Some(hide_epoch) = begin_overlay_hide(released) else {
+        return;
+    };
+    let app = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        if !overlay_session_epoch_is_current(hide_epoch) {
+            return;
+        }
+        if let Some(window) = app.get_webview_window(OVERLAY_LABEL_BASE) {
+            let _ = window.emit("hide-overlay", released);
+            std::thread::spawn(move || {
+                // Allow the 135 ms release fade and one frame for the webview to paint.
+                let delay_ms = if released { 155 } else { 300 };
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                let _ = app.run_on_main_thread(move || {
+                    if overlay_session_epoch_is_current(hide_epoch) {
+                        let _ = window.hide();
                     }
                 });
-            }
-        });
-        return;
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(overlay_window) = app_handle.get_webview_window(OVERLAY_LABEL_BASE) {
-            // Emit event to trigger fade-out animation
-            let _ = overlay_window.emit("hide-overlay", ());
-            // Hide the window after a short delay to allow animation to complete
-            let window_clone = overlay_window.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                if OVERLAY_SESSION_EPOCH.load(Ordering::Relaxed) == hide_epoch {
-                    let _ = window_clone.hide();
-                }
             });
         }
-    }
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -1373,14 +1421,18 @@ mod tests {
     }
 
     #[test]
-    fn stale_overlay_session_epoch_is_rejected() {
-        let epoch = current_overlay_session_epoch();
-        assert!(overlay_session_epoch_is_current(epoch));
+    fn release_invalidates_retries_once_and_a_new_press_invalidates_the_hide() {
+        let recording = current_overlay_session_epoch();
+        let released = super::begin_overlay_hide(true).unwrap();
+        assert!(!overlay_session_epoch_is_current(recording));
+        assert!(super::dictation_overlay_released(released));
+        assert_eq!(super::begin_overlay_hide(true), None); // Debounced release.
+        assert_eq!(super::begin_overlay_hide(false), None); // Recognition finished.
+        assert!(overlay_session_epoch_is_current(released));
 
         cancel_pending_overlay_transitions();
-
-        assert!(!overlay_session_epoch_is_current(epoch));
-        assert!(overlay_session_epoch_is_current(
+        assert!(!overlay_session_epoch_is_current(released));
+        assert!(!super::dictation_overlay_released(
             current_overlay_session_epoch()
         ));
     }

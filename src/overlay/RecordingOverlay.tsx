@@ -1,6 +1,6 @@
-import { listen } from "@tauri-apps/api/event";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import "./RecordingOverlay.css";
 import i18n, { syncPanelLanguage } from "@/i18n";
 import { getLanguageDirection } from "@/lib/utils/rtl";
@@ -10,10 +10,11 @@ type OverlayState =
   | "fn-preview"
   | "warming"
   | "recording"
-  | "trial_ended"
+  | OverlayAlertKind
   | "transcribing"
   | "processing";
 type OverlayAlertKind = "no_input" | "trial_ended";
+type OverlayShow = OverlayState | { state: OverlayState; presentation: number };
 
 const INPUT_ATTACK_SMOOTHING_KEEP = 0.18;
 const INPUT_ATTACK_SMOOTHING_NEW = 0.82;
@@ -72,6 +73,8 @@ const startOverlayDrag = (event: React.MouseEvent<HTMLDivElement>) => {
 const useRecordingOverlayController = () => {
   // The native window preloads while hidden. Fade in on the first show event.
   const [isVisible, setIsVisible] = useState(false);
+  const [releaseFade, setReleaseFade] = useState(false);
+  const [presentation, setPresentation] = useState<number | null>(null);
   const [state, setState] = useState<OverlayState>("recording");
   const [overlayAlert, setOverlayAlert] = useState<OverlayAlertKind | null>(
     null,
@@ -99,6 +102,7 @@ const useRecordingOverlayController = () => {
   const shouldShowWarmingPane = isWarmingState && !shouldShowOverlayAlert;
 
   const setOverlayVisibility = (visible: boolean) => {
+    if (visible && !isVisibleRef.current) disposeSiriWave();
     isVisibleRef.current = visible;
     setIsVisible(visible);
   };
@@ -199,7 +203,8 @@ const useRecordingOverlayController = () => {
 
   const syncSiriWaveForOverlay = () => {
     if (!isVisibleRef.current) {
-      disposeSiriWave();
+      // Freeze the last frame so the waveform fades with the pill.
+      siriWaveRef.current?.stop();
       return;
     }
 
@@ -257,6 +262,19 @@ const useRecordingOverlayController = () => {
     }
   };
 
+  useLayoutEffect(() => {
+    if (!isVisible || presentation === null) return;
+
+    // WebKit can retain the last frame while the panel is hidden. Allow one
+    // paint after React commits before macOS reveals this presentation.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        void emitTo("recording_overlay", "overlay-painted", presentation);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [isVisible, presentation]);
+
   useEffect(() => {
     let isDisposed = false;
     const unlistenFns: Array<() => void> = [];
@@ -264,8 +282,12 @@ const useRecordingOverlayController = () => {
     const setupEventListeners = async () => {
       const [unlistenShow, unlistenHide, unlistenAlert, unlistenLevel] =
         await Promise.all([
-          listen("show-overlay", async (event) => {
-            const overlayState = event.payload as OverlayState;
+          listen<OverlayShow>("show-overlay", ({ payload }) => {
+            const overlayState =
+              typeof payload === "string" ? payload : payload.state;
+            if (typeof payload !== "string") {
+              setPresentation(payload.presentation);
+            }
             const firstShow = !isVisibleRef.current;
             const isNewState =
               firstShow || overlayStateRef.current !== overlayState;
@@ -276,7 +298,9 @@ const useRecordingOverlayController = () => {
             if (isNewState) {
               smoothedLevelsRef.current = Array(16).fill(0);
               setAlertKind(
-                overlayState === "trial_ended" ? "trial_ended" : null,
+                overlayState === "trial_ended" || overlayState === "no_input"
+                  ? overlayState
+                  : null,
               );
               resetSpeechTracking();
             }
@@ -286,8 +310,10 @@ const useRecordingOverlayController = () => {
             // becoming visible on the hotkey path.
             if (firstShow) void syncPanelLanguage();
           }),
-          listen("hide-overlay", () => {
+          listen<boolean>("hide-overlay", ({ payload }) => {
             lastHideAtRef.current = Date.now();
+            setReleaseFade(payload === true);
+            setPresentation(null);
             setAlertKind(null);
             resetSpeechTracking();
             setOverlayVisibility(false);
@@ -313,6 +339,8 @@ const useRecordingOverlayController = () => {
                 setOverlayVisibility(true);
                 setOverlayMode("recording");
                 syncSiriWaveForOverlay();
+                // A late-loading panel also missed the macOS presentation ID.
+                void emitTo("recording_overlay", "overlay-recover");
               }
 
               if (
@@ -528,6 +556,7 @@ const useRecordingOverlayController = () => {
     direction,
     isFnPreview,
     isVisible,
+    releaseFade,
     isRecordingState,
     isProcessingState,
     shouldShowOverlayAlert,
@@ -545,6 +574,7 @@ const RecordingOverlay: React.FC = () => {
     direction,
     isFnPreview,
     isVisible,
+    releaseFade,
     isRecordingState,
     isProcessingState,
     shouldShowOverlayAlert,
@@ -559,7 +589,7 @@ const RecordingOverlay: React.FC = () => {
   return (
     <div
       dir={direction}
-      className={`recording-overlay ${isVisible ? "fade-in" : ""} ${isFnPreview ? "fn-preview" : ""}`}
+      className={`recording-overlay ${isVisible ? "fade-in" : releaseFade ? "release" : ""} ${isFnPreview ? "fn-preview" : ""}`}
       data-tauri-drag-region
       role="presentation"
       onMouseDown={startOverlayDrag}

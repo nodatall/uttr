@@ -168,6 +168,8 @@ The recording overlay should feel immediate and lightweight. It may use the app 
 
 Start the recording bar's 90 ms fade-in as soon as the shortcut is pressed. Skip the fade for reduced motion. Moving from Fn preview to recording and receiving repeated native show events must keep the bar visible without restarting the fade or interrupting the waveform.
 
+On push-to-talk release, start a 135 ms fade-out immediately. Skip it for reduced motion. Keep the bar hidden while dictation and cleanup finish, but still show actionable alerts.
+
 Animate only active waveforms. Clear stale levels between recordings and keep the meeting waveform independent of quick dictation.
 
 When a temporary Groq fallback starts local recognition, show a separate notice without taking focus, even if the app and recording bar are hidden. Explain the provider's rate limit or the 30-second connection delay and that text cleanup is unchanged. Show the rate limit notice once per cooldown. Keep the selected model visible in settings.
