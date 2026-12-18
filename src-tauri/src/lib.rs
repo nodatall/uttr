@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 pub use transcription_coordinator::TranscriptionCoordinator;
 
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Listener, Manager, RunEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_log::{Builder as LogBuilder, RotationStrategy, Target, TargetKind};
@@ -131,6 +131,7 @@ fn should_write_file_log(metadata: &log::Metadata<'_>) -> bool {
 }
 
 fn show_tray_settings(app: &AppHandle) {
+    log::debug!("Tray requested Settings");
     // Route before revealing the window. Ordinary focus changes keep the current page.
     if let Err(e) = app.emit_to("main", "show-settings", ()) {
         log::error!("Failed to request Settings from the tray: {}", e);
@@ -260,16 +261,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
         .icon(tray::initialize_tray_icon(app_handle))
         .show_menu_on_left_click(false)
         .icon_as_template(false)
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_tray_settings(tray.app_handle());
-            }
-        })
+        .on_tray_icon_event(tray::handle_click)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "settings" => show_tray_settings(app),
             "check_updates" => {
@@ -306,6 +298,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
         })
         .build(app_handle)
         .unwrap();
+    #[cfg(target_os = "macos")]
+    tray::connect_status_button(&tray);
     app_handle.manage(tray);
 
     // Initialize tray menu with idle state

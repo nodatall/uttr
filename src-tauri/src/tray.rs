@@ -1,3 +1,6 @@
+#[cfg(target_os = "macos")]
+mod macos;
+
 use crate::managers::history::{HistoryEntry, HistoryManager};
 use crate::settings;
 use crate::tray_i18n::get_tray_translations;
@@ -6,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIcon;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 use tauri::{AppHandle, Manager, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,6 +127,66 @@ pub fn initialize_tray_icon(app: &AppHandle) -> Image<'static> {
     icon
 }
 
+pub fn handle_click(tray: &TrayIcon, event: TrayIconEvent) {
+    if let TrayIconEvent::Click {
+        button,
+        button_state,
+        ..
+    } = event
+    {
+        match (button, button_state) {
+            (MouseButton::Left, MouseButtonState::Up) => {
+                crate::show_tray_settings(tray.app_handle())
+            }
+            #[cfg(target_os = "macos")]
+            (MouseButton::Right, MouseButtonState::Down) => show_menu(tray.app_handle()),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn connect_status_button(tray: &TrayIcon) {
+    let app = tray.app_handle().clone();
+    if let Err(e) = tray.with_inner_tray_icon(move |icon| {
+        if let Some(item) = icon.ns_status_item() {
+            macos::bind(&item, move |action| match action {
+                macos::Action::Settings => crate::show_tray_settings(&app),
+                macos::Action::Menu => show_menu(&app),
+            });
+        }
+    }) {
+        error!("Failed to connect the macOS tray button: {e}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn show_menu(app: &AppHandle) {
+    log::debug!("Tray secondary click requested the menu");
+    let state = app.state::<TrayState>();
+    // AppKit runs a nested event loop while tracking a menu. Release the cache first.
+    let menu = {
+        let cache = state.cache.lock().unwrap();
+        cache.current_menu.and_then(|i| cache.menus[i].clone())
+    };
+    if let (Some(menu), Some(window)) = (menu, app.get_webview_window("main")) {
+        if let Err(e) = window.popup_menu(&menu) {
+            error!("Failed to open tray menu: {e}");
+        }
+    }
+    // tray-icon highlights the button on right mouse down without clearing it on release.
+    let _ = app.state::<TrayIcon>().with_inner_tray_icon(|icon| {
+        if let (Some(item), Some(mtm)) = (
+            icon.ns_status_item(),
+            tauri_nspanel::objc2::MainThreadMarker::new(),
+        ) {
+            if let Some(button) = item.button(mtm) {
+                button.highlight(false);
+            }
+        }
+    });
+}
+
 pub fn change_tray_icon(app: &AppHandle, icon: TrayIconState) {
     *app.state::<TrayState>().requested.lock().unwrap() = icon;
     render_tray(app, false);
@@ -170,7 +233,9 @@ fn render_tray(app: &AppHandle, refresh_settings: bool) {
         if cache.current_menu != Some(index) {
             let menu = cache.menus[index]
                 .get_or_insert_with(|| build_menu(&handle, requested, cache.key.as_ref().unwrap()));
-            if tray.set_menu(Some(menu.clone())).is_ok() {
+            // A menu attached to NSStatusItem can consume both mouse buttons
+            // before tray-icon sees the event. Only pop it up on right-click.
+            if cfg!(target_os = "macos") || tray.set_menu(Some(menu.clone())).is_ok() {
                 cache.current_menu = Some(index);
             }
         }
@@ -283,6 +348,10 @@ pub fn set_tray_visibility(app: &AppHandle, visible: bool) {
     if let Err(e) = tray.set_visible(visible) {
         error!("Failed to set tray visibility: {}", e);
     } else {
+        #[cfg(target_os = "macos")]
+        if visible {
+            connect_status_button(&tray);
+        }
         info!("Tray visibility set to: {}", visible);
     }
 }
