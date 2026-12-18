@@ -31,6 +31,13 @@ export const Dropdown: React.FC<DropdownProps> = ({
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (!isOpen) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setIsOpen(false);
+      }
+    };
     const handleClickOutside = (event: MouseEvent) => {
       if (
         dropdownRef.current &&
@@ -40,8 +47,12 @@ export const Dropdown: React.FC<DropdownProps> = ({
       }
     };
     document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [isOpen]);
 
   const selectedOption = options.find(
     (option) => option.value === selectedValue,
@@ -59,10 +70,11 @@ export const Dropdown: React.FC<DropdownProps> = ({
   };
 
   return (
-    <div className={`relative ${className}`} ref={dropdownRef}>
+    <div className={`relative min-w-0 ${className}`} ref={dropdownRef}>
       <button
         type="button"
-        className={`min-w-[200px] rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5 text-start text-sm font-medium flex items-center justify-between transition-all duration-150 ${
+        aria-expanded={isOpen}
+        className={`dropdown-trigger min-w-[200px] rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5 text-start text-sm font-medium flex items-center justify-between transition-all duration-150 ${
           disabled
             ? "opacity-50 cursor-not-allowed"
             : "cursor-pointer hover:bg-white/[0.06] hover:border-white/16"

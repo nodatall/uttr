@@ -77,7 +77,30 @@ and build intermediates. The next compile takes longer. The check skips busy
 Cargo builds and custom target paths. It leaves executables, bundles and
 release builds in place. Direct Cargo commands do not run this check.
 
-The release transcription smoke test removes its isolated home after each run.
+### Background transcription checks
+
+Run `bun run test:e2e:release-transcribe` while Uttr is open. The default
+check renders a phrase to a file, runs Uttr's installed Cohere Transcribe 2
+worker offline, checks the words and exercises Rust tests for dictation,
+overlay, history, tray and clipboard behavior. It needs Apple Silicon, a
+local Cohere installation and cached Cargo dependencies. It leaves the
+running app, microphone, keyboard, clipboard and desktop alone. Use
+`bun run test:playwright` for rendered UI checks with synthetic data.
+
+Local CI and `release:local` run both checks on macOS. Missing
+models and failed checks never trigger desktop automation. For local CI
+without Cohere, `--skip-transcribe` skips the speech check. The release
+command requires the check to pass.
+
+Real OS shortcuts, cross-app paste, window focus and permissions need a
+dedicated test desktop or explicit consent for that session. Only there,
+run `bun run test:e2e:release-transcribe -- --interactive` or use
+`ci:local --full-native-transcribe`. This starts Uttr, opens TextEdit,
+types through global shortcuts and captures the desktop. It can use a
+configured cloud provider. Use `UTTR_RELEASE_SMOKE_MODEL_DIR` to select
+local Parakeet. The `--no-screenshots` option still allows focus and input.
+
+The interactive test removes its isolated home after each run.
 It retains the latest three runs with screenshots or failures, including their
 logs, under `agent-scratch/release-transcribe-smoke`. The next smoke run
 removes abandoned profiles. Pass `--keep-artifacts` to retain a specific

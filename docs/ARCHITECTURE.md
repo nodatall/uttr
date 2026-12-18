@@ -14,6 +14,13 @@ This document records the repo boundaries that are easy to blur during desktop f
 - `src-tauri/src/scribe_live/` owns ElevenLabs and Soniox streaming for standalone dictation. The shortcut listener confirms a continuous plain Fn push-to-talk hold before its operation can send audio. The recorder supplies audio by sample position, and the dictation action owns cancellation, final speech checks, history, and paste.
 - `tray.rs` caches icons and shares the Cancel menu across recording and transcription. Accepted Stop wakes the incremental worker in `managers/transcription.rs`. Reusing a single completed 10-second opening still requires 15 seconds of total audio. A shorter tail can lose or duplicate words.
 
+## Main Window And Tray
+
+- Both the AppKit status button and Tauri tray view call `toggle_tray_window`. A primary click closes a window visible on the clicked display’s active Space or sends `show-settings` to the main webview before restoring it. `App.tsx` selects Settings and scrolls to the top. Ordinary focus changes preserve the current page. On macOS, match the pointer against the full screen frame and center the window in the visible frame only when changing displays. The main window uses `MoveToActiveSpace` and checks `isOnActiveSpace` before toggling. Leave the macOS status item’s menu detached. Only secondary clicks open the cached menu, including Cancel during recording or transcription. Its Open Uttr command always opens Settings.
+- Escape in the main webview, the native close button and the tray toggle share `CloseRequested`. On macOS, `macos_window.rs` fades the window out before hiding it. A new show request cancels the pending close. Closing exits Uttr if the tray is disabled. Quit in the tray menu requests exit code 0.
+- The macOS main window overlays its native title bar. `DesktopTitleBar.tsx` leaves room for the red close button and marks the full title bar as draggable. Only the main window has permission to initiate a drag.
+- The tray menu shows the configured `copy_last_transcript` shortcut. The menu and global shortcut paste into the focused app. An empty or audio-only entry leaves the clipboard alone.
+
 ## Startup And Speech Routing
 
 - The main window shares one initial settings read across input and language setup. Key status reads run independently. Separate panels request only the app language, and the sound picker checks custom sounds when mounted.
@@ -59,6 +66,7 @@ Skip unchanged attempts, including at Stop. A failed or malformed reply preserve
 ## History And File Imports
 
 - `managers/history.rs` orders both lists by descending timestamp, then ascending ID. A partial index serves the newest 20 dictations including starred rows, with full processed text or the raw fallback. Meetings use a timestamp and ID cursor, 20 previews per page and up to 400 characters each. Fetch full details by ID on open or copy. Automatic cleanup excludes meetings.
+- Meeting row and detail copy use full raw text. Verify the row identity and include the local video path only when saved playback supplies it. Missing raw text or a stale row must leave the clipboard untouched.
 - `useSavedMeeting.ts` refreshes the selected row and playback on matching History updates and rejects stale reads. `HomeWorkspace.tsx` mounts the player before the remaining transcript groups. `activeTurns.ts` indexes overlapping turns so playback and seeks update only changed highlights.
 - `audio_toolkit/audio/import.rs` decodes file transcription input through one resampler into an anonymous temporary file. Validate the 512 MiB and two-hour limits before upload. `commands/transcription.rs` reads one route-sized range at a time and stitches in order. Exclude the two-second overlap before rounding each chunk's unique seconds up for billing. Closing the file releases staging on success, cancellation or error. File history keeps text and the source path.
 - Disk use grows with duration even when PCM memory is bounded. A 16 kHz mono float stream takes 230.4 MB per hour. Imports can stage 460.8 MB. Meetings need room for both speech backlogs, up to 460.8 MB per hour for the mix and temporary microphone track, a 115.2 MB per hour WAV and any screen capture and export files.

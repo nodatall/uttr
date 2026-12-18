@@ -55,6 +55,7 @@ export const Alert: React.FC<AlertProps> = ({
 
   return (
     <div
+      data-alert={variant}
       className={`flex items-start gap-3 p-4 ${styles.container} ${contained ? "" : "rounded-lg"} ${className}`}
     >
       <Icon className={`w-5 h-5 shrink-0 mt-0.5 ${styles.icon}`} />

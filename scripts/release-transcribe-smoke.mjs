@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
 import net from "node:net";
 import {
@@ -54,6 +54,7 @@ const transcriptionTimeoutMs = Number(
 const keepArtifacts = Boolean(args["keep-artifacts"]);
 const screenshotsEnabled = !Boolean(args["no-screenshots"]);
 const preflightOnly = Boolean(args["preflight-only"]);
+const interactive = args.interactive === true;
 const smokeDocumentMarker = `uttr-release-smoke-${Date.now()}`;
 
 let tauriProcess = null;
@@ -82,12 +83,22 @@ async function main() {
     );
   }
 
-  if (!Number.isFinite(recordSeconds) || recordSeconds < 2) {
+  if (interactive && (!Number.isFinite(recordSeconds) || recordSeconds < 2)) {
     throw new Error("--record-seconds must be at least 2.");
   }
 
-  const provider = resolveProvider();
+  if (!phrase.trim() || !expectedTokens.length) {
+    throw new Error("Provide a phrase and at least one expected token.");
+  }
   scratchDir = await createSmokeRun(artifactRoot, keepArtifacts);
+  const smokeAudioPath = path.join(scratchDir, "release-smoke-phrase.wav");
+  if (!interactive) {
+    await runBackgroundSmoke(smokeAudioPath);
+    await cleanup(true);
+    return;
+  }
+
+  const provider = resolveProvider();
   const homeDir = path.join(scratchDir, "home");
   const appDataDir = path.join(
     homeDir,
@@ -99,7 +110,6 @@ async function main() {
   const stdoutPath = path.join(scratchDir, "tauri-dev.stdout.log");
   const stderrPath = path.join(scratchDir, "tauri-dev.stderr.log");
   const logPath = path.join(logDir, "uttr.log");
-  const smokeAudioPath = path.join(scratchDir, "release-smoke-phrase.wav");
 
   await mkdir(appDataDir, { recursive: true });
   await mkdir(logDir, { recursive: true });
@@ -229,9 +239,6 @@ async function main() {
   await captureScreenshot("04-settings", { expectedFrontmost: "uttr" });
   await openHistoryInUttr();
   await captureScreenshot("05-history", { expectedFrontmost: "uttr" });
-  await closeTextEditDocumentsContaining(pastedText);
-  await closeEmptyTextEditDocuments();
-  await quitTextEditIfNoDocuments();
 
   console.log(`Pasted text: ${pastedText.trim()}`);
   if (screenshotsEnabled) {
@@ -251,6 +258,7 @@ function parseArgs(rawArgs) {
     }
     const key = arg.slice(2);
     if (
+      key === "interactive" ||
       key === "keep-artifacts" ||
       key === "preflight-only" ||
       key === "no-screenshots"
@@ -271,29 +279,151 @@ function parseArgs(rawArgs) {
 function printHelp() {
   console.log(`Usage: node scripts/release-transcribe-smoke.mjs [options]
 
-Runs the local native Uttr transcription smoke test against an isolated app
-profile. The test opens TextEdit, triggers the release smoke transcription
-toggle, records generated smoke audio through the app's microphone path, waits
-for transcription, and verifies pasted text.
+By default, transcribes generated speech offline with the installed Cohere
+worker and runs Rust tests for shortcut, overlay, history and paste behavior.
+No app launch, profile copy, microphone, desktop capture or system input.
+Use --interactive only on a dedicated desktop. It starts Uttr, takes focus,
+opens TextEdit, sends shortcuts, pastes text and captures the desktop.
 
 Options:
   --phrase <text>                 Phrase to render into generated smoke audio.
-  --tokens <a,b,c>                Comma-separated tokens expected in pasted text.
-  --record-seconds <seconds>      Recording duration. Default: 5.
-  --preflight-only                Verify provider/settings setup without launching Uttr.
-  --no-screenshots                Skip desktop screenshot evidence capture.
+  --tokens <a,b,c>                Comma-separated tokens expected in the transcript.
+  --preflight-only                Check setup and generate audio without running inference.
+  --interactive                   Opt in to the foreground macOS test.
+  --record-seconds <seconds>      Interactive recording duration. Default: 5.
+  --no-screenshots                Suppress screenshots in interactive mode only.
   --keep-artifacts                Keep this run outside automatic cleanup.
 
-Provider setup:
-  By default, the smoke test copies your current Uttr app profile, including
+Interactive provider setup:
+  Only --interactive copies your current Uttr app profile, including
   stored provider settings and encrypted BYOK files, into an isolated test
   profile. The real profile is not modified.
 
-Explicit provider overrides:
+Interactive provider overrides:
   UTTR_OPENAI_API_KEY or OPENAI_API_KEY
   UTTR_GROQ_API_KEY or GROQ_API_KEY
   UTTR_RELEASE_SMOKE_MODEL_DIR=/path/to/parakeet-tdt-0.6b-v3-int8
 `);
+}
+
+async function runBackgroundSmoke(audioPath) {
+  console.log(
+    "Background smoke: offline Cohere Transcribe 2, generated audio only.",
+  );
+  const app = currentAppDataDir();
+  const managed = path.join(app, "models/cohere-transcribe-2.0-8bit-mlx");
+  // Match the managed and original installations accepted by cohere/install.rs.
+  const installations = [
+    [
+      path.join(managed, "python/bin/python3.11"),
+      path.join(managed, "weights"),
+    ],
+    [
+      path.join(app, "runtimes/cohere-mlx-0.6.12/bin/python"),
+      path.join(app, "models/cohere-transcribe-2.0-8bit"),
+    ],
+  ];
+  const fileExists = async (file) =>
+    (await stat(file).catch(() => null))?.isFile();
+  let installation;
+  for (const [python, weights] of installations) {
+    if (
+      (await fileExists(python)) &&
+      (await fileExists(path.join(weights, "model.safetensors")))
+    ) {
+      installation = { python, weights };
+      break;
+    }
+  }
+  if (!installation) {
+    throw new Error(
+      "Background inference needs Cohere Transcribe 2 installed in Uttr on Apple Silicon. No desktop or cloud fallback.",
+    );
+  }
+  await prepareSmokeAudio(audioPath, phrase);
+  if (preflightOnly) {
+    console.log(
+      "Background preflight passed. No inference or desktop interaction.",
+    );
+    return;
+  }
+
+  // Use the same isolated Python and pipe protocol as managers/cohere.rs.
+  const env = {
+    PATH: "/usr/bin:/bin",
+    HOME: scratchDir,
+    TMPDIR: scratchDir,
+    HF_HUB_OFFLINE: "1",
+    TRANSFORMERS_OFFLINE: "1",
+    HF_HUB_DISABLE_TELEMETRY: "1",
+  };
+  const pcm = execFileSync(
+    installation.python,
+    [
+      "-I",
+      "-B",
+      "-c",
+      `import sys, wave, numpy as np
+with wave.open(sys.argv[1], "rb") as wav:
+    assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
+    samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+    sys.stdout.buffer.write(samples.astype("<f4") / np.float32(32768))`,
+      audioPath,
+    ],
+    { env, timeout: 15000 },
+  );
+  const header =
+    JSON.stringify({ samples: pcm.length / 4, language: "auto" }) + "\n";
+  const worker = path.join(repoRoot, "src-tauri/src/managers/cohere_worker.py");
+  const output = execFileSync(
+    installation.python,
+    ["-I", "-u", "-B", worker, installation.weights],
+    {
+      env,
+      timeout: transcriptionTimeoutMs,
+      killSignal: "SIGKILL",
+      input: Buffer.concat([Buffer.from(header), pcm]),
+      encoding: "utf8",
+    },
+  );
+  const [ready, result] = output
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  if (
+    !ready.ready ||
+    !result?.text ||
+    !containsExpectedTokens(result.text, expectedTokens)
+  ) {
+    throw new Error("Offline transcript did not contain the expected words.");
+  }
+  console.log("Cohere recognized the expected words.");
+  const results = await execFileText(
+    "cargo",
+    [
+      "test",
+      "--locked",
+      "--offline",
+      "--lib",
+      "--",
+      "shortcut::handy_keys::tests::",
+      "transcription_coordinator::tests::",
+      "managers::transcription::tests::local_chunk",
+      "overlay::tests::",
+      "clipboard::tests::",
+      "managers::history::tests::",
+      "tray::tests::",
+      "cancellation_after_standard_dictation_save_rolls_back_before_paste_commit",
+    ],
+    { cwd: path.join(repoRoot, "src-tauri") },
+  );
+  if (!/test result: ok\. [1-9]\d* passed/.test(results)) {
+    throw new Error("No background Rust tests ran.");
+  }
+  console.log(results.trim().split("\n").at(-1));
+  console.log(
+    "Background smoke passed. OS hotkeys, window focus and cross-app paste were not exercised.",
+  );
 }
 
 function resolveProvider() {
@@ -1104,31 +1234,6 @@ async function waitForFrontmostApplication(expectedName, timeoutMs) {
   throw new Error(`Timed out waiting for ${expectedName} to be frontmost.`);
 }
 
-async function closeTextEditDocumentsContaining(text) {
-  const needle = String(text).trim();
-  if (!needle) {
-    return;
-  }
-
-  const result = await osascript([
-    'tell application "TextEdit"',
-    "set closedCount to 0",
-    "repeat with docRef in documents",
-    "try",
-    `if text of docRef contains ${appleScriptString(needle)} then`,
-    "close docRef saving no",
-    "set closedCount to closedCount + 1",
-    "end if",
-    "end try",
-    "end repeat",
-    "return closedCount",
-    "end tell",
-  ]);
-  const closedCount = Number(result.trim());
-  console.log(`Closed ${closedCount} matching TextEdit smoke document(s).`);
-  return Number.isFinite(closedCount) ? closedCount : 0;
-}
-
 function appleScriptString(value) {
   return `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
@@ -1215,17 +1320,8 @@ async function canListenOnLocalhost(port) {
 }
 
 async function cleanup(success) {
-  if (!preflightOnly) {
+  if (interactive && smokeDocumentCreated) {
     await closeSmokeTextEditDocument().catch(() => {});
-    if (!success && smokeDocumentCreated) {
-      await closeEmptyFrontTextEditDocument().catch(() => {});
-      await closeTextEditDocumentsContaining(phrase).catch(() => {});
-      await closeTextEditDocumentsContaining(smokeDocumentMarker).catch(
-        () => {},
-      );
-    }
-    await closeEmptyTextEditDocuments().catch(() => {});
-    await quitTextEditIfNoDocuments().catch(() => {});
   }
 
   if (tauriProcess) {
@@ -1278,33 +1374,21 @@ async function scrubSensitiveProfileArtifacts() {
   }
 }
 
-async function closeEmptyFrontTextEditDocument() {
-  await osascript([
-    'tell application "TextEdit"',
-    "if exists front document then",
-    'if text of front document is "" then close front document saving no',
-    "end if",
-    "end tell",
-  ]);
-}
-
 async function closeSmokeTextEditDocument() {
-  if (!smokeDocumentPath && !smokeDocumentName) {
+  if (!smokeDocumentPath) {
     return;
   }
 
   const result = await osascript([
     'tell application "TextEdit"',
     "set closedCount to 0",
-    `set targetPath to ${appleScriptString(smokeDocumentPath || "")}`,
-    `set targetName to ${appleScriptString(smokeDocumentName || "")}`,
+    `set targetPath to ${appleScriptString(smokeDocumentPath)}`,
     "repeat with docRef in documents",
     "set shouldClose to false",
     "try",
     "set docPath to POSIX path of (file of docRef as alias)",
     "if docPath is targetPath then set shouldClose to true",
     "end try",
-    'if (shouldClose is false) and (targetName is not "") and (name of docRef is targetName) then set shouldClose to true',
     "if shouldClose then",
     "close docRef saving no",
     "set closedCount to closedCount + 1",
@@ -1317,43 +1401,6 @@ async function closeSmokeTextEditDocument() {
   console.log(
     `Closed ${Number.isFinite(closedCount) ? closedCount : 0} TextEdit smoke target document(s).`,
   );
-}
-
-async function closeEmptyTextEditDocuments() {
-  if (!smokeDocumentCreated) {
-    return;
-  }
-
-  const result = await osascript([
-    'tell application "TextEdit"',
-    "set closedCount to 0",
-    "repeat with docRef in documents",
-    "try",
-    'if text of docRef is "" then',
-    "close docRef saving no",
-    "set closedCount to closedCount + 1",
-    "end if",
-    "end try",
-    "end repeat",
-    "return closedCount",
-    "end tell",
-  ]);
-  const closedCount = Number(result.trim());
-  console.log(
-    `Closed ${Number.isFinite(closedCount) ? closedCount : 0} empty TextEdit document(s).`,
-  );
-}
-
-async function quitTextEditIfNoDocuments() {
-  if (!smokeDocumentCreated) {
-    return;
-  }
-
-  await osascript([
-    'tell application "TextEdit"',
-    "if (count of documents) is 0 then quit",
-    "end tell",
-  ]);
 }
 
 function sleep(ms) {

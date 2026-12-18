@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
+  copyFile,
   mkdtemp,
   mkdir,
   realpath,
@@ -75,3 +77,99 @@ test("refuse a symlinked evidence root", async (t) => {
   await symlink(path.dirname(root), root, "dir");
   await assert.rejects(createSmokeRun(root, false), /redirected/);
 });
+
+test(
+  "default speech checks never reach the desktop, even on failure",
+  {
+    skip: process.platform !== "darwin",
+  },
+  async (t) => {
+    const root = await scratch(t);
+    const scripts = path.join(root, "scripts");
+    const model = path.join(
+      root,
+      "Library/Application Support/com.pais.uttr/models/cohere-transcribe-2.0-8bit-mlx",
+    );
+    for (const dir of [
+      scripts,
+      path.join(root, "src-tauri"),
+      path.join(model, "python/bin"),
+      path.join(model, "weights"),
+    ]) {
+      await mkdir(dir, { recursive: true });
+    }
+    for (const file of [
+      "release-transcribe-smoke.mjs",
+      "smoke-artifacts.mjs",
+    ]) {
+      await copyFile(new URL(file, import.meta.url), path.join(scripts, file));
+    }
+    const executable = (file, body) =>
+      writeFile(file, "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
+    // A private PATH prevents the test itself from reaching any desktop tool.
+    const log = path.join(root, "calls");
+    for (const tool of [
+      "osascript",
+      "open",
+      "swift",
+      "screencapture",
+      "bun",
+      "say",
+      "afconvert",
+      "cargo",
+    ]) {
+      await executable(
+        path.join(scripts, tool),
+        `echo ${tool} >> "$CALLS"
+      case "${tool}" in
+        say|afconvert) exit 0 ;;
+        cargo) echo 'test result: ok. 40 passed' ;;
+        *) exit 99 ;;
+      esac`,
+      );
+    }
+    await executable(
+      path.join(model, "python/bin/python3.11"),
+      `
+    test -z "$GROQ_API_KEY" && test "$HF_HUB_OFFLINE" = 1 || exit 98
+    if test "$2" = "-B"; then printf 'data'
+    else echo '{"ready":true}'; echo '{"text":"Release smoke test."}'; fi`,
+    );
+    await writeFile(path.join(model, "weights/model.safetensors"), "fixture");
+    const run = (...args) =>
+      spawnSync(
+        process.execPath,
+        [path.join(scripts, "release-transcribe-smoke.mjs"), ...args],
+        {
+          env: {
+            PATH: scripts,
+            HOME: root,
+            CALLS: log,
+            GROQ_API_KEY: "synthetic",
+          },
+          encoding: "utf8",
+          timeout: 10000,
+        },
+      );
+    const success = run();
+    assert.equal(success.status, 0, success.stderr);
+    assert.match(success.stdout, /Background smoke passed/);
+    const mismatch = run("--tokens", "missing");
+    assert.equal(mismatch.status, 1);
+    assert.match(mismatch.stderr, /expected words/);
+    assert.equal(run("--preflight-only").status, 0);
+    await rm(path.join(model, "weights/model.safetensors"));
+    const unavailable = run();
+    assert.equal(unavailable.status, 1);
+    assert.match(unavailable.stderr, /needs Cohere/);
+    assert.deepEqual((await readFile(log, "utf8")).trim().split("\n"), [
+      "say",
+      "afconvert",
+      "cargo",
+      "say",
+      "afconvert",
+      "say",
+      "afconvert",
+    ]);
+  },
+);

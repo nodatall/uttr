@@ -15,6 +15,8 @@ mod groq_client;
 mod helpers;
 mod input;
 mod llm_client;
+#[cfg(target_os = "macos")]
+mod macos_window;
 mod managers;
 mod meeting_displays;
 mod meeting_feed;
@@ -130,22 +132,106 @@ fn should_write_file_log(metadata: &log::Metadata<'_>) -> bool {
     true
 }
 
+fn show_tray_settings(app: &AppHandle) {
+    log::debug!("Tray requested Settings");
+    // Route before revealing the window. Ordinary focus changes keep the current page.
+    if let Err(e) = app.emit_to("main", "show-settings", ()) {
+        log::error!("Failed to request Settings from the tray: {}", e);
+    }
+    show_main_window(app);
+}
+
+fn should_dismiss(visible: bool, minimized: bool, closing: bool, on_current_desktop: bool) -> bool {
+    visible && !minimized && !closing && on_current_desktop
+}
+
+fn toggle_tray_window(app: &AppHandle) {
+    handle_tray_window(app, true);
+}
+
+fn handle_tray_window(app: &AppHandle, toggle: bool) {
+    let Some(window) = app.get_webview_window("main") else {
+        log::error!("Main window not found.");
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    let (closing, on_current_desktop) = (
+        macos_window::is_closing(),
+        macos_window::native(&window).is_some_and(|native| {
+            !macos_window::move_to_tray_display(&native) && native.isOnActiveSpace()
+        }),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (closing, on_current_desktop) = (false, true);
+    if toggle
+        && should_dismiss(
+            window.is_visible().unwrap_or(false),
+            window.is_minimized().unwrap_or(false),
+            closing,
+            on_current_desktop,
+        )
+    {
+        // Share CloseRequested with Escape and the native close button.
+        if let Err(e) = window.close() {
+            log::error!("Failed to close Uttr from the tray: {e}");
+        }
+    } else {
+        show_tray_settings(app);
+    }
+}
+
+fn dismiss_main_window(window: &tauri::Window) {
+    let app = window.app_handle();
+    let quit = !get_settings(app).show_tray_icon;
+    let main = window.clone();
+    let finish = move || {
+        if quit {
+            main.app_handle().exit(0);
+            return;
+        }
+        if let Err(e) = main.hide() {
+            log::error!("Failed to hide main window: {e}");
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(e) = main
+            .app_handle()
+            .set_activation_policy(tauri::ActivationPolicy::Accessory)
+        {
+            log::error!("Failed to set activation policy to Accessory: {e}");
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(native) = app
+        .get_webview_window("main")
+        .as_ref()
+        .and_then(macos_window::native)
+    {
+        return macos_window::dismiss(native, finish);
+    }
+    finish();
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(main_window) = app.get_webview_window("main") {
-        // First, ensure the window is visible
+        #[cfg(target_os = "macos")]
+        let fade = macos_window::native(&main_window).and_then(macos_window::prepare_show);
+        #[cfg(target_os = "macos")]
+        if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
+            log::error!("Failed to set activation policy to Regular: {}", e);
+        }
         if let Err(e) = main_window.show() {
             log::error!("Failed to show window: {}", e);
         }
-        // Then, bring it to the front and give it focus
+        if let Err(e) = main_window.unminimize() {
+            log::error!("Failed to restore window: {}", e);
+        }
         if let Err(e) = main_window.set_focus() {
             log::error!("Failed to focus window: {}", e);
         }
-        // Optional: On macOS, ensure the app becomes active if it was an accessory
         #[cfg(target_os = "macos")]
-        {
-            if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
-                log::error!("Failed to set activation policy to Regular: {}", e);
-            }
+        if let Some(fade_in) = fade {
+            fade_in();
         }
     } else {
         log::error!("Main window not found.");
@@ -216,12 +302,11 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     }
     let tray = TrayIconBuilder::new()
         .icon(tray::initialize_tray_icon(app_handle))
-        .show_menu_on_left_click(true)
+        .show_menu_on_left_click(false)
         .icon_as_template(false)
+        .on_tray_icon_event(tray::handle_click)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "settings" => {
-                show_main_window(app);
-            }
+            "settings" => handle_tray_window(app, false),
             "check_updates" => {
                 let settings = settings::get_settings(app);
                 if settings.update_checks_enabled {
@@ -256,6 +341,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
         })
         .build(app_handle)
         .unwrap();
+    #[cfg(target_os = "macos")]
+    tray::connect_status_button(&tray);
     app_handle.manage(tray);
 
     // Initialize tray menu with idle state
@@ -522,38 +609,28 @@ pub fn run() {
             FILE_LOG_LEVEL.store(file_log_level.to_level_filter() as u8, Ordering::Relaxed);
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
 
+            #[cfg(target_os = "macos")]
+            if let Some(native) = app_handle
+                .get_webview_window("main")
+                .as_ref()
+                .and_then(macos_window::native)
+            {
+                macos_window::configure(&native);
+            }
             initialize_core_logic(&app_handle);
             initialize_release_smoke_input(&app_handle);
 
             // Show main window only if not starting hidden
             if !settings.start_hidden {
-                if let Some(main_window) = app_handle.get_webview_window("main") {
-                    main_window.show().unwrap();
-                    main_window.set_focus().unwrap();
-                }
+                show_main_window(&app_handle);
             }
 
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::CloseRequested { api, .. } => {
-                let settings = get_settings(&window.app_handle());
-                // If tray icon is hidden, quit the app
-                if !settings.show_tray_icon {
-                    window.app_handle().exit(0);
-                    return;
-                }
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                 api.prevent_close();
-                let _res = window.hide();
-                #[cfg(target_os = "macos")]
-                {
-                    let res = window
-                        .app_handle()
-                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
-                    if let Err(e) = res {
-                        log::error!("Failed to set activation policy: {}", e);
-                    }
-                }
+                dismiss_main_window(window);
             }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 log::info!("Theme changed to: {:?}", theme);
@@ -582,4 +659,13 @@ pub fn run() {
             }
         }
     });
+}
+
+#[test]
+fn tray_only_dismisses_an_open_window_on_the_active_space() {
+    assert!(should_dismiss(true, false, false, true));
+    assert!(!should_dismiss(false, false, false, true));
+    assert!(!should_dismiss(true, true, false, true));
+    assert!(!should_dismiss(true, false, true, true));
+    assert!(!should_dismiss(true, false, false, false));
 }

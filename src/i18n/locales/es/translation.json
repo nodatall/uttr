@@ -184,7 +184,7 @@
         "allLanguages": "Todos los idiomas"
       },
       "noModelsMatch": "Ningún modelo coincide con este filtro.",
-      "yourModels": "Modelos descargados",
+      "yourModels": "Modelos locales",
       "availableModels": "Disponibles para descargar",
       "eyebrow": "Biblioteca de modelos",
       "groq": {

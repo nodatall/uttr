@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { AudioPlayer } from "../../ui/AudioPlayer";
 import { Button } from "../../ui/Button";
-import { Copy, Star, Check, Trash2, FolderOpen, Video } from "lucide-react";
+import { Copy, Check, Trash2, FolderOpen, Video } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { readFile } from "@tauri-apps/plugin-fs";
@@ -13,13 +13,13 @@ import {
   type MeetingPage,
 } from "@/bindings";
 import { MeetingProgress } from "./MeetingProgress";
+import { meetingCopyLabel, meetingCopyText } from "./meetingCopy";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { toast } from "sonner";
 import { formatDateTime } from "@/utils/dateFormat";
 import { useOsType } from "@/hooks/useOsType";
 import { logFrontendStartup } from "@/lib/startupLog";
 
-const MAX_VISIBLE_HISTORY = 20;
 interface OpenRecordingsButtonProps {
   onClick: () => void;
   label: string;
@@ -52,15 +52,6 @@ const formatHistoryPreviewText = (text: string): string => {
     .trim();
 
   return preview || text.replace(/\s+/g, " ").trim();
-};
-
-const toggleSaved = async (id: number) => {
-  try {
-    await commands.toggleHistoryEntrySaved(id);
-    // No need to reload here - the event listener will handle it
-  } catch (error) {
-    console.error("Failed to toggle saved status:", error);
-  }
 };
 
 const openRecordingsFolder = async () => {
@@ -198,16 +189,25 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
     const token = ++action.current;
     let text = entry.display_text;
     if (entry.meeting) {
-      const result = await commands.getHistoryEntry(entry.id);
+      const [result, playback] = await Promise.all([
+        commands.getHistoryEntry(entry.id),
+        entry.meeting.video === "ready"
+          ? commands.getMeetingPlayback(entry.id)
+          : null,
+      ]);
       if (token !== action.current) return false;
       if (
         result.status === "error" ||
         !result.data ||
         result.data.id !== entry.id ||
+        result.data.recording_source !== "full_system_audio" ||
         result.data.file_name !== entry.file_name
       )
         throw new Error();
-      text = result.data.post_processed_text || result.data.transcription_text;
+      text = meetingCopyText(
+        result.data.transcription_text,
+        playback?.video_path,
+      );
     }
     if (!text) return false;
     await writeText(text);
@@ -282,20 +282,16 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
       <div className={containerClass}>
         <div className="space-y-2">
           {!compact && (
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
-                  {titleLabel}
-                </h2>
-              </div>
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <h1 className="page-title">{titleLabel}</h1>
               <OpenRecordingsButton
                 onClick={openRecordingsFolder}
                 label={t("settings.history.openFolder")}
               />
             </div>
           )}
-          <div className="overflow-visible rounded-[18px] border border-white/7 bg-white/[0.02]">
-            <div className="px-4 py-6 text-center text-text/50">
+          <div className="panel">
+            <div className="px-4 py-6 text-center text-mid-gray">
               {loading ? t("settings.history.loading") : emptyLabel}
             </div>
           </div>
@@ -308,18 +304,7 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
     <div className={containerClass}>
       {!compact && (
         <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="space-y-2">
-            <h1 className="text-[28px] font-semibold tracking-tight text-text">
-              {titleLabel}
-            </h1>
-            {!meetingsAreActive && (
-              <p className="text-sm text-text/50">
-                {t("settings.history.showingLatest", {
-                  count: MAX_VISIBLE_HISTORY,
-                })}
-              </p>
-            )}
-          </div>
+          <h1 className="page-title">{titleLabel}</h1>
           <OpenRecordingsButton
             onClick={openRecordingsFolder}
             label={t("settings.history.openFolder")}
@@ -327,14 +312,13 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
         </div>
       )}
       <div className="space-y-2">
-        <div className="overflow-visible rounded-[18px] border border-white/7 bg-white/[0.02]">
+        <div className="panel">
           <div className="divide-y divide-white/6">
             {visibleEntries.map((entry, index) => (
               <HistoryEntryComponent
                 key={entry.id}
                 entry={entry}
                 highlighted={entry.id === highlightedEntryId}
-                onToggleSaved={() => toggleSaved(entry.id)}
                 onCopyText={() => copyEntry(entry)}
                 onOpenSessionEntry={
                   onOpenSessionEntry &&
@@ -377,7 +361,6 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
 interface HistoryEntryProps {
   entry: HistoryPreview;
   highlighted: boolean;
-  onToggleSaved: () => void;
   onCopyText: () => Promise<boolean>;
   onOpenSessionEntry?: () => void;
   getAudioUrl: (fileName: string) => Promise<string | null>;
@@ -387,7 +370,6 @@ interface HistoryEntryProps {
 const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   entry,
   highlighted,
-  onToggleSaved,
   onCopyText,
   onOpenSessionEntry,
   getAudioUrl,
@@ -397,6 +379,10 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
   const [showCopied, setShowCopied] = useState(false);
   const displayText = entry.display_text.trim();
   const isSession = !!entry.meeting;
+  const hasVideo = entry.meeting?.video === "ready";
+  const copyLabel = isSession
+    ? meetingCopyLabel(t, hasVideo)
+    : t("settings.history.copyToClipboard");
   const videoLabel = t("settings.history.videoAvailable", {
     defaultValue: "Video available",
   });
@@ -443,15 +429,15 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
       data-history-entry-id={entry.id}
       className={`group flex flex-col gap-3 px-4 py-4 transition-colors ${
         highlighted
-          ? "bg-logo-primary/8 shadow-[inset_0_0_0_1px_rgba(103,215,163,0.18)]"
+          ? "bg-logo-primary/8 inset-ring inset-ring-logo-primary/20"
           : ""
       }`}
     >
-      <div className="flex items-start justify-between gap-4">
-        <div className="space-y-2">
-          <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-text/86">
+      <div className="flex items-start justify-between gap-4 max-[580px]:flex-col max-[580px]:gap-1.5">
+        <div className="min-w-0 space-y-2">
+          <p className="flex flex-wrap items-center gap-2 text-[13px] leading-5 font-medium tabular-nums">
             {formattedDate}
-            {entry.meeting?.video === "ready" && (
+            {hasVideo && (
               <span role="img" aria-label={videoLabel} title={videoLabel}>
                 <Video className="h-4 w-4 text-logo-primary" />
               </span>
@@ -459,7 +445,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
             <MeetingProgress status={entry.meeting} />
           </p>
           {!previewText ? (
-            <p className="text-[15px] leading-7 text-text/74">
+            <p className="text-sm leading-[22px] text-(--soft-text) wrap-anywhere">
               {t("settings.history.failedDictation", {
                 defaultValue: "Transcription failed. Play the recording below.",
               })}
@@ -468,7 +454,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
             <button
               type="button"
               onClick={handlePrimaryClick}
-              className={`w-full text-left text-[15px] leading-7 text-text/74 transition-colors hover:text-text ${
+              className={`w-full text-start text-sm leading-[22px] text-(--soft-text) wrap-anywhere transition-colors hover:text-logo-primary ${
                 isSession ? "cursor-pointer" : "cursor-copy"
               }`}
               title={
@@ -489,13 +475,13 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
             </button>
           )}
         </div>
-        <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+        <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 max-[580px]:opacity-100">
           <button
             type="button"
             onClick={handleCopyText}
-            disabled={!displayText}
-            className="disabled:opacity-40 rounded-lg p-2 text-text/42 transition-colors hover:bg-white/[0.04] hover:text-text"
-            title={t("settings.history.copyToClipboard")}
+            disabled={!isSession && !displayText}
+            className="disabled:opacity-40 rounded-lg p-2 text-mid-gray transition-colors hover:bg-white/[0.04] hover:text-text"
+            title={copyLabel}
           >
             {showCopied ? (
               <Check width={16} height={16} />
@@ -505,28 +491,8 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
           </button>
           <button
             type="button"
-            onClick={onToggleSaved}
-            className={`rounded-lg p-2 transition-colors cursor-pointer ${
-              entry.saved
-                ? "text-logo-primary hover:bg-logo-primary/10"
-                : "text-text/42 hover:bg-white/[0.04] hover:text-text"
-            }`}
-            title={
-              entry.saved
-                ? t("settings.history.unsave")
-                : t("settings.history.save")
-            }
-          >
-            <Star
-              width={16}
-              height={16}
-              fill={entry.saved ? "currentColor" : "none"}
-            />
-          </button>
-          <button
-            type="button"
             onClick={deleteAudio}
-            className="rounded-lg p-2 text-text/42 transition-colors cursor-pointer hover:bg-white/[0.04] hover:text-text"
+            className="rounded-lg p-2 text-mid-gray transition-colors cursor-pointer hover:bg-white/[0.04] hover:text-text"
             title={t("settings.history.delete")}
           >
             <Trash2 width={16} height={16} />
@@ -536,7 +502,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
       {(!entry.meeting || entry.meeting.audio === "ready") && (
         <AudioPlayer
           onLoadRequest={handleLoadAudio}
-          className="w-full border-t border-white/6 pt-3"
+          className="w-full pt-0.5"
         />
       )}
     </div>

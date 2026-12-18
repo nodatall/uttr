@@ -56,6 +56,7 @@ const useGlobalShortcutInputController = ({
       if (cleanup) return;
       if (e.repeat) return; // ignore auto-repeat
       if (e.key === "Escape") {
+        e.preventDefault();
         // Cancel recording and restore original binding
         if (editingShortcutId && originalBindingRef.current) {
           try {
@@ -183,15 +184,15 @@ const useGlobalShortcutInputController = ({
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("keyup", handleKeyUp);
-    window.addEventListener("click", handleClickOutside);
+    window.addEventListener("click", handleClickOutside, true);
 
     return () => {
       cleanup = true;
-      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("keyup", handleKeyUp);
-      window.removeEventListener("click", handleClickOutside);
+      window.removeEventListener("click", handleClickOutside, true);
     };
   }, [recordedKeys, editingShortcutId, bindings, updateBinding, osType, t]);
 
@@ -264,7 +265,7 @@ export const GlobalShortcutInput: React.FC<GlobalShortcutInputProps> = ({
     if (variant === "inline") {
       return (
         <div
-          className={`flex w-full flex-col gap-3 rounded-xl border border-white/7 bg-white/[0.02] px-3 py-3 sm:flex-row sm:items-center sm:justify-between ${
+          className={`flex w-full flex-col gap-3 rounded-xl border border-transparent bg-(--surface) px-3 py-3 sm:flex-row sm:items-center sm:justify-between ${
             disabled ? "opacity-50" : ""
           }`}
         >
@@ -342,7 +343,7 @@ export const GlobalShortcutInput: React.FC<GlobalShortcutInputProps> = ({
           className={`rounded-md border px-2 py-1 text-sm font-semibold ${
             disabled
               ? "cursor-not-allowed border-mid-gray/40 bg-mid-gray/5 text-text/40"
-              : "cursor-pointer border-mid-gray/80 bg-mid-gray/10 hover:border-logo-primary hover:bg-logo-primary/10"
+              : "cursor-pointer border-(--rule) bg-(--control) hover:border-logo-primary hover:bg-logo-primary/10"
           }`}
           disabled={disabled}
           onClick={() => {

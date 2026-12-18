@@ -132,9 +132,9 @@ export const MeetingScreen: React.FC<MeetingScreenProps> = ({
           event.preventDefault();
           dismiss();
         }}
-        className="m-auto max-h-[calc(100dvh-32px)] w-[min(760px,calc(100vw-32px))] rounded-[18px] border border-white/12 bg-[#131a23] p-5 text-text backdrop:bg-black/55"
+        className="m-auto max-h-[calc(100dvh-32px)] w-[min(760px,calc(100vw-32px))] rounded-2xl border border-(--rule) bg-(--surface) p-5 text-text backdrop:bg-black/55"
       >
-        <h2 id="choose-monitor" className="text-xl font-semibold">
+        <h2 id="choose-monitor" className="page-title">
           {t("workspace.home.chooseMonitor", {
             defaultValue: "Choose a monitor",
           })}

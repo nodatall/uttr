@@ -1,4 +1,5 @@
 import React, { useReducer, useEffect, useRef, useCallback } from "react";
+import { RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -269,24 +270,39 @@ const UpdateChecker: React.FC<UpdateCheckerProps> = ({ className = "" }) => {
   const isUpdateClickable =
     !isUpdateDisabled && (updateAvailable || (!isChecking && !showUpToDate));
 
+  const status = (
+    <>
+      {updateChecksEnabled && (
+        <RefreshCw
+          aria-hidden
+          size={14}
+          className={
+            isChecking
+              ? "motion-safe:animate-spin"
+              : "group-hover:text-logo-primary"
+          }
+        />
+      )}
+      {getUpdateStatusText()}
+    </>
+  );
+  const rowStyle =
+    "flex items-center gap-2 rounded-lg px-[11px] py-1.5 text-start tabular-nums";
+
   return (
-    <div className={`flex items-center gap-3 ${className}`}>
+    <div className={className}>
       {isUpdateClickable ? (
         <button
           type="button"
           onClick={getUpdateStatusAction()}
           disabled={isUpdateDisabled}
-          className={`transition-colors disabled:opacity-50 tabular-nums ${
-            updateAvailable
-              ? "text-logo-primary hover:text-logo-primary/80 font-medium"
-              : "text-text/60 hover:text-text/80"
-          }`}
+          className={`group w-full transition-colors hover:bg-(--control) hover:text-text ${rowStyle} ${updateAvailable ? "font-medium text-logo-primary" : ""}`}
         >
-          {getUpdateStatusText()}
+          {status}
         </button>
       ) : (
-        <span className="text-text/60 tabular-nums">
-          {getUpdateStatusText()}
+        <span className={`${rowStyle} text-[12px] [&>svg]:shrink-0`}>
+          {status}
         </span>
       )}
 

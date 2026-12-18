@@ -12,28 +12,24 @@ const providers = [
     name: "Groq Cloud",
     providerName: "Groq",
     keysUrl: "https://console.groq.com/keys",
-    placeholder: "gsk_...",
   },
   {
     id: "openai",
     name: "OpenAI",
     providerName: "OpenAI",
     keysUrl: "https://platform.openai.com/api-keys",
-    placeholder: "sk-...",
   },
   {
     id: "elevenlabs",
     name: "ElevenLabs",
     providerName: "ElevenLabs",
     keysUrl: "https://elevenlabs.io/app/developers/api-keys",
-    placeholder: "ElevenLabs API key",
   },
   {
     id: "soniox",
     name: "Soniox",
     providerName: "Soniox",
     keysUrl: "https://console.soniox.com/",
-    placeholder: "Soniox API key",
   },
 ] as const;
 
@@ -42,13 +38,15 @@ const ProviderKeyField = ({
   name,
   providerName,
   keysUrl,
-  placeholder,
 }: (typeof providers)[number]) => {
   const { t } = useTranslation();
   const { postProcessApiKeyStatuses, updatePostProcessApiKey, isUpdating } =
     useSettings();
   const [draft, setDraft] = useState("");
   const saved = postProcessApiKeyStatuses[id] ?? false;
+  const label = t(`settings.apiKeys.${id}.keyLabel`, {
+    defaultValue: `${providerName} API key`,
+  });
   const updating = isUpdating(`post_process_api_key:${id}`);
 
   const updateKey = async (value: string) => {
@@ -69,12 +67,9 @@ const ProviderKeyField = ({
   return (
     <section
       aria-labelledby={`title-${id}`}
-      className="rounded-[20px] border border-white/8 bg-[rgba(255,255,255,0.026)] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]"
+      className="panel px-[18px] py-[15px] max-[420px]:px-3 max-[420px]:py-[13px]"
     >
-      <h2
-        id={`title-${id}`}
-        className="text-xl font-semibold tracking-tight text-text"
-      >
+      <h2 id={`title-${id}`} className="text-xs font-medium">
         {t(`settings.apiKeys.${id}.title`, {
           defaultValue: name,
         })}
@@ -84,69 +79,35 @@ const ProviderKeyField = ({
         onClick={() => {
           void openUrl(keysUrl);
         }}
-        className="mt-1 cursor-pointer text-sm text-text/48 transition-colors hover:text-text/72"
+        className="mt-1 block text-start text-[12px] leading-[17px] text-(--soft-text) transition-colors hover:text-logo-primary wrap-anywhere"
       >
         {keysUrl}
       </button>
 
-      <div className="mt-5 space-y-4">
-        <div className="space-y-2.5">
-          <label
-            htmlFor={`api-key-${id}`}
-            className="text-xs font-medium uppercase tracking-[0.18em] text-text/72"
-          >
-            {t(`settings.apiKeys.${id}.keyLabel`, {
-              defaultValue: `${providerName} API key`,
-            })}
-          </label>
-          <Input
-            id={`api-key-${id}`}
-            autoComplete="off"
-            type="password"
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            placeholder={
-              saved
-                ? t(`settings.apiKeys.${id}.stored`, {
-                    defaultValue: "Saved key",
-                  })
-                : t(`settings.apiKeys.${id}.placeholder`, {
-                    defaultValue: placeholder,
-                  })
-            }
-            disabled={updating}
-            className="w-full"
-          />
-        </div>
-
-        <div className="flex flex-wrap gap-2 pt-1">
-          <Button
-            type="button"
-            variant="primary-soft"
-            size="sm"
-            onClick={() => {
-              void updateKey(draft.trim());
-            }}
-            disabled={updating || saved || draft.trim().length === 0}
-          >
-            {t("settings.apiKeys.save", { defaultValue: "Save key" })}
-          </Button>
-          {saved && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                void updateKey("");
-              }}
-              disabled={updating}
-            >
-              {t("settings.apiKeys.clear", {
-                defaultValue: "Clear key",
-              })}
-            </Button>
-          )}
-        </div>
+      <div className="provider-key-row">
+        <Input
+          id={`api-key-${id}`}
+          aria-label={label}
+          aria-description={saved ? t("settings.byok.secretStored") : undefined}
+          autoComplete="off"
+          type="password"
+          value={saved ? "" : draft}
+          onChange={(event) => setDraft(event.target.value)}
+          placeholder={saved ? "••••••••••••••••" : label}
+          readOnly={saved}
+          disabled={updating}
+          className="min-w-0 placeholder:text-mid-gray read-only:placeholder:text-text max-[420px]:px-2"
+        />
+        <Button
+          variant="primary-soft"
+          size="sm"
+          onClick={() => void updateKey(saved ? "" : draft.trim())}
+          disabled={updating || (!saved && !draft.trim())}
+        >
+          {saved
+            ? t("settings.apiKeys.clear", { defaultValue: "Clear key" })
+            : t("settings.apiKeys.save", { defaultValue: "Save key" })}
+        </Button>
       </div>
     </section>
   );
@@ -162,12 +123,10 @@ export const ApiKeysSettings: React.FC = () => {
   }, [installAccess, refreshInstallAccess]);
 
   return (
-    <div className="mx-auto w-full max-w-3xl space-y-6">
-      <div>
-        <h1 className="text-[28px] font-semibold tracking-tight text-text">
-          {t("settings.apiKeys.title", { defaultValue: "API Keys" })}
-        </h1>
-      </div>
+    <div className="mx-auto grid w-full max-w-3xl gap-3.5">
+      <h1 className="mb-2.5 text-sm font-medium">
+        {t("settings.apiKeys.title", { defaultValue: "API Keys" })}
+      </h1>
       {providers.map((provider) => (
         <ProviderKeyField key={provider.id} {...provider} />
       ))}

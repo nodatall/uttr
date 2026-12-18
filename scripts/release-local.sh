@@ -9,16 +9,11 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   cat <<'EOF'
 Usage: bun run release:local
 
-Runs the local native transcription smoke test, then triggers:
+Runs the background transcription and headless browser tests, then triggers:
   gh workflow run release.yml --ref main
 
-The smoke test requires macOS and local automation permission. By default it
-copies the current Uttr app profile into an isolated smoke profile, including
-the configured transcription model and encrypted BYOK files. Optional provider
-overrides:
-  - UTTR_OPENAI_API_KEY or OPENAI_API_KEY
-  - UTTR_GROQ_API_KEY or GROQ_API_KEY
-  - UTTR_RELEASE_SMOKE_MODEL_DIR pointing to a local Parakeet v3 model directory
+The smoke test needs an installed local Cohere model on Apple Silicon.
+It uses generated speech and Rust tests. It never starts desktop automation.
 EOF
   exit 0
 fi
@@ -82,6 +77,7 @@ console.log(`Release version: ${packageVersion}`);
 NODE
 
 bun run test:e2e:release-transcribe
+bun run test:playwright --workers=3 --reporter=line --output=test-results/release-local
 
 git fetch origin main
 post_smoke_main="$(git rev-parse main)"

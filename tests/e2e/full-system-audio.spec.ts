@@ -29,7 +29,7 @@ type FullSystemAudioTestState = {
     selected_output_device: string;
     push_to_talk: boolean;
     onboarding_completed: boolean;
-    keyboard_implementation: "tauri";
+    keyboard_implementation: "tauri" | "handy_keys";
     post_process_enabled: boolean;
     byok_enabled: boolean;
     debug_mode: boolean;
@@ -130,6 +130,7 @@ type FullSystemAudioTestState = {
 declare global {
   interface Window {
     __testState: FullSystemAudioTestState;
+    __showSettings: () => void;
     __historyUpdated: (id: number) => void;
     __meetingReleased: (operationId: number) => void;
     __holdHistoryDetail?: boolean;
@@ -255,6 +256,14 @@ const createTestState = (
       },
 });
 
+function clipboardWrites(page: Page) {
+  return page.evaluate(() =>
+    window.__testState.invokedCommands
+      .filter((c) => c.cmd === "plugin:clipboard-manager|write_text")
+      .map((c) => c.args.text),
+  );
+}
+
 function meetingAudioUrl() {
   const wav = Buffer.alloc(44 + 8000 * 10, 128);
   wav.write("RIFF");
@@ -305,6 +314,7 @@ async function installBrowserMocks(
     };
 
     window.__testState = testState;
+    window.__showSettings = () => dispatchTauriEvent("show-settings", null);
     window.__historyUpdated = (id) => dispatchTauriEvent("history-updated", id);
     window.__meetingReleased = (id) =>
       dispatchTauriEvent("meeting-released", id);
@@ -411,6 +421,8 @@ async function installBrowserMocks(
             eventListeners.delete(Number(args.eventId));
             return null;
           case "plugin:clipboard-manager|write_text":
+          case "plugin:window|close":
+          case "plugin:process|exit":
             return null;
           case "get_current_model": {
             const saved =
@@ -764,6 +776,8 @@ async function installBrowserMocks(
             return { success: true, error: null };
           case "reset_binding":
             return { success: true, error: null };
+          case "start_handy_keys_recording":
+          case "stop_handy_keys_recording":
           case "suspend_binding":
           case "resume_binding":
           case "initialize_input":
@@ -844,6 +858,110 @@ async function installBrowserMocks(
     };
   }, state);
 }
+
+test("the tray show-settings event opens Settings at the top without hijacking focus changes", async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 920, height: 760 });
+  await installBrowserMocks(page, createTestState(true, true));
+  await page.goto("/");
+  const settings = page.getByRole("button", { name: "Settings", exact: true });
+  const files = page.getByRole("button", { name: "Files", exact: true });
+  await files.click();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(files).toHaveAttribute("aria-current", "page");
+
+  await page.evaluate(() => window.__showSettings());
+  await expect(settings).toHaveAttribute("aria-current", "page");
+  const main = page.getByRole("main");
+  await expect(main.getByText("Push To Talk", { exact: true })).toBeVisible();
+  await main.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  expect(await main.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  await page.evaluate(() => window.__showSettings());
+  await expect(main).toHaveJSProperty("scrollTop", 0);
+  await page.screenshot({ path: testInfo.outputPath("tray-settings.png") });
+});
+
+test("Escape dismisses the open dropdown before closing the main window", async ({
+  page,
+}) => {
+  await installBrowserMocks(page, createTestState(true, true));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dropdown = page.locator(".dropdown-trigger").first();
+  await dropdown.click();
+  await expect(dropdown).toHaveAttribute("aria-expanded", "true");
+  const windowActions = () =>
+    page.evaluate(() =>
+      window.__testState.invokedCommands.filter(({ cmd }) =>
+        ["plugin:window|close", "plugin:process|exit"].includes(cmd),
+      ),
+    );
+  await page.keyboard.press("Escape");
+  await expect(dropdown).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Shift+Escape");
+  expect(await windowActions()).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect
+    .poll(windowActions)
+    .toEqual([{ cmd: "plugin:window|close", args: { label: "main" } }]);
+});
+
+for (const keyboard of ["tauri", "handy_keys"] as const) {
+  test(`Escape cancels ${keyboard} shortcut editing without closing Uttr`, async ({
+    page,
+  }) => {
+    const state = createTestState(true, true);
+    state.settings.keyboard_implementation = keyboard;
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const shortcut = page.getByRole("main").getByRole("button", {
+      name: "Ctrl + Space",
+      exact: true,
+    });
+    await shortcut.click();
+    await expect(
+      page.getByText("Press keys...", { exact: true }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(shortcut).toBeVisible();
+    expect(
+      await page.evaluate(() =>
+        window.__testState.invokedCommands.some(
+          ({ cmd }) => cmd === "plugin:window|close",
+        ),
+      ),
+    ).toBe(false);
+  });
+}
+
+test("desktop title bar keeps only the Uttr brand and the drag region", async ({
+  page,
+}, testInfo) => {
+  const state = createTestState(true, true);
+  state.settings.bindings = {
+    ...bindings,
+    copy_last_transcript: {
+      ...bindings.copy_last_transcript,
+      current_binding: "command+fn",
+    },
+  };
+  await page.setViewportSize({ width: 920, height: 760 });
+  await installBrowserMocks(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const header = page.getByRole("banner");
+  await expect(header).toHaveAttribute("data-tauri-drag-region", "true");
+  await expect(header).toHaveCSS("padding-left", "52px");
+  await expect(header).toHaveText("Uttr");
+  await expect(header.locator("button, kbd")).toHaveCount(0);
+  await expect(page.getByText("Copy Last Transcript Shortcut")).toBeVisible();
+  await page.screenshot({
+    animations: "disabled",
+    path: testInfo.outputPath("desktop-titlebar.png"),
+  });
+});
 
 test.describe("input startup", () => {
   const calls = (page: Page) =>
@@ -948,7 +1066,7 @@ test.describe("input startup", () => {
     state.useSettingsIpc = true;
     state.cohereDownload = "missing";
     await installBrowserMocks(page, state);
-    await page.setViewportSize({ width: 1200, height: 1000 });
+    await page.setViewportSize({ width: 920, height: 760 });
     await page.goto("/");
     await ready(page);
     await page.getByRole("button", { name: "Models", exact: true }).click();
@@ -956,7 +1074,18 @@ test.describe("input startup", () => {
       page.getByRole("button", { name: "API Keys", exact: true }),
     ).toHaveCount(0);
     const cohere = page.getByRole("button", { name: /Cohere Transcribe 2/ });
-    await expect(cohere).toContainText("Recommended");
+    await expect(page.getByRole("heading", { level: 2 })).toHaveText([
+      "Local Models",
+      "Available to Download",
+      "Cloud Models",
+    ]);
+    await expect(cohere).toContainText("Download");
+    await expect(cohere).toContainText("2.5 GB");
+    await expect(cohere).not.toContainText(
+      /Recommended|Low latency|High accuracy/,
+    );
+    await expect(page.getByText("All Languages")).toHaveCount(0);
+    await expect(page.getByText("Active", { exact: true })).toHaveCount(1);
     await page.screenshot({ path: testInfo.outputPath("cohere-download.png") });
     await cohere.click();
     await expect(page.getByText("Downloading 42%")).toBeVisible();
@@ -1168,7 +1297,7 @@ test.describe("full-system audio settings", () => {
         const state = createTestState(false, true);
         state.settings.debug_mode = true;
         state.useSettingsIpc = true;
-        await page.setViewportSize({ width: 1510, height: 1115 });
+        await page.setViewportSize({ width: 920, height: 760 });
         await installBrowserMocks(page, state);
         await page.goto("/");
         const models = page.getByRole("button", {
@@ -1204,10 +1333,20 @@ test.describe("full-system audio settings", () => {
         await keys.click();
         const field = page.getByRole("region", { name: provider });
         const input = field.getByLabel(provider + " API key");
+        const save = field.getByRole("button", { name: "Save key" });
+        const clear = field.getByRole("button", { name: "Clear key" });
+        await expect(input).toHaveAttribute(
+          "placeholder",
+          provider + " API key",
+        );
+        await expect(save).toBeDisabled();
         await input.fill("synthetic-browser-test");
-        await field.getByRole("button", { name: "Save key" }).click();
+        await save.click();
         await expect(input).toHaveValue("");
-        await expect(input).toHaveAttribute("placeholder", "Saved key");
+        await expect(input).toHaveAttribute("placeholder", /^•+$/);
+        await expect(input).not.toBeEditable();
+        await expect(clear).toBeEnabled();
+        await expect(save).toHaveCount(0);
         await field.scrollIntoViewIfNeeded();
         await page.screenshot({
           path: testInfo.outputPath(provider + "-key-saved.png"),
@@ -1217,11 +1356,17 @@ test.describe("full-system audio settings", () => {
 
         await live.click();
         await keys.click();
-        await field.getByRole("button", { name: "Clear key" }).click();
+        await clear.click();
         await expect(input).toHaveAttribute(
           "placeholder",
           provider + " API key",
         );
+        await expect(input).toBeEditable();
+        await expect(save).toBeDisabled();
+        await expect(clear).toHaveCount(0);
+        await page.screenshot({
+          path: testInfo.outputPath(provider + "-key-cleared.png"),
+        });
         await models.click();
         await expect(live).toContainText("Active");
         await page.reload();
@@ -2070,6 +2215,13 @@ test.describe("full-system audio settings", () => {
     });
 
     await page.keyboard.press("Escape");
+    expect(
+      await page.evaluate(() =>
+        window.__testState.invokedCommands.some(
+          ({ cmd }) => cmd === "plugin:window|close",
+        ),
+      ),
+    ).toBe(false);
     await expect(dialog).toBeHidden();
   });
 
@@ -2130,51 +2282,80 @@ test.describe("full-system audio settings", () => {
     await expect(workspace.getByText("Earlier captured point.")).toBeVisible();
   });
 
-  test("opens a saved meeting from Meetings history with its summary", async ({
-    page,
-  }) => {
-    const state = createTestState(false, true);
-    state.historyEntries = [
-      {
-        id: 7,
-        file_name: "session.wav",
-        timestamp: 1_717_200_000,
-        saved: false,
-        title: "Session",
-        transcription_text:
-          "raw session words about bitcoin confidence returning over time.",
-        post_processed_text:
-          "Session summary: confidence improved as participants discussed recurring accumulation.",
-        post_process_prompt: "Live session summary via OpenAI after 1 chunk(s)",
-        recording_source: "full_system_audio",
-      },
-    ];
-    await installBrowserMocks(page, state);
+  for (const video of [null, "/tests/e2e/fixtures/meeting.webm"]) {
+    test(`opens a saved meeting from Meetings history with its summary and copies the raw transcript ${video ? "with video" : "without video"}`, async ({
+      page,
+    }, testInfo) => {
+      const state = createTestState(false, true);
+      const raw = "Review ".repeat(80) + "\n\nFinal decision.";
+      const expected = video ? `${raw}\n\nVideo: ${video}` : raw;
+      const label = video
+        ? "Copy raw transcript and video path"
+        : "Copy raw transcript";
+      state.historyEntries = [
+        {
+          id: 7,
+          file_name: "session.wav",
+          timestamp: 1_717_200_000,
+          saved: true,
+          title: "Session",
+          has_video: !!video,
+          transcription_text: `  ${raw}\n`,
+          post_processed_text:
+            "Session summary: confidence improved as participants discussed recurring accumulation.",
+          post_process_prompt:
+            "Live session summary via OpenAI after 1 chunk(s)",
+          recording_source: "full_system_audio",
+        },
+      ];
+      state.meetingPlayback = {
+        7: { video_path: video, audio_path: meetingAudioUrl(), turns: [] },
+      };
+      await installBrowserMocks(page, state);
 
-    await page.goto("/");
-    await page.getByRole("button", { name: /^History$/i }).click();
-    await page
-      .getByRole("button", { name: /Session summary: confidence improved/i })
-      .click();
-
-    const workspace = page.getByTestId("home-workspace");
-    await expect(
-      workspace.getByRole("paragraph").filter({
-        hasText:
-          "Session summary: confidence improved as participants discussed recurring accumulation.",
-      }),
-    ).toBeVisible();
-    await expect(workspace.getByText("raw session words")).toHaveCount(0);
-
-    await workspace.getByRole("button", { name: /Raw transcript/i }).click();
-    await expect(
-      page
-        .getByRole("dialog", { name: /Raw transcript/i })
-        .getByText(
-          "raw session words about bitcoin confidence returning over time.",
+      await page.goto("/");
+      await page.getByRole("button", { name: /^History$/i }).click();
+      const row = page.locator('[data-history-entry-id="7"]');
+      await row.hover();
+      await expect(row.getByTitle("Remove from saved")).toHaveCount(0);
+      await expect(row.getByTitle("Delete entry")).toBeEnabled();
+      const copy = row.getByTitle(label, { exact: true });
+      await expect(copy).toBeEnabled();
+      expect(
+        await page.evaluate(() =>
+          window.__testState.invokedCommands.some(
+            (c) => c.cmd === "get_meeting_playback",
+          ),
         ),
-    ).toBeVisible();
-  });
+      ).toBe(false);
+      await page.screenshot({
+        animations: "disabled",
+        path: testInfo.outputPath("meeting-actions.png"),
+      });
+      await copy.click();
+      await expect.poll(() => clipboardWrites(page)).toEqual([expected]);
+      await page
+        .getByRole("button", { name: /Session summary: confidence improved/i })
+        .click();
+
+      const workspace = page.getByTestId("home-workspace");
+      await expect(
+        workspace.getByRole("paragraph").filter({
+          hasText:
+            "Session summary: confidence improved as participants discussed recurring accumulation.",
+        }),
+      ).toBeVisible();
+      await expect(workspace.getByText(/Final decision/)).toHaveCount(0);
+
+      await workspace.getByRole("button", { name: /Raw transcript/i }).click();
+      const dialog = page.getByRole("dialog", { name: /Raw transcript/i });
+      await expect(dialog.getByText(/Final decision/)).toBeVisible();
+      await dialog.getByTitle(label, { exact: true }).click();
+      await expect
+        .poll(() => clipboardWrites(page))
+        .toEqual([expected, expected]);
+    });
+  }
 
   test("seeks the saved meeting video from speech and opens a silent recording", async ({
     page,
@@ -2275,15 +2456,8 @@ test.describe("full-system audio settings", () => {
     await dialog
       .getByRole("button", { name: "Copy raw transcript and video path" })
       .click();
-    const copied = await page.evaluate(() => {
-      const mock = (
-        window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
-      ).__UTTR_E2E__;
-      return mock.invokedCommands.find(
-        ({ cmd }) => cmd === "plugin:clipboard-manager|write_text",
-      )?.args.text;
-    });
-    expect(copied).toBe(`${meeting.transcription_text}\n\nVideo: ${video}`);
+    const copied = `${meeting.transcription_text}\n\nVideo: ${video}`;
+    await expect.poll(() => clipboardWrites(page)).toEqual([copied]);
     const player = dialog.locator("video");
     const frameColor = () =>
       player.evaluate((media: HTMLVideoElement) => {
@@ -2318,6 +2492,12 @@ test.describe("full-system audio settings", () => {
     await expect(dialog.getByText("Untimed closing note.")).toBeVisible();
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Back to history" }).click();
+    await page
+      .locator('[data-history-entry-id="8"]')
+      .getByTitle("Copy raw transcript and video path")
+      .click();
+    await expect(page.getByText("Could not copy text.")).toBeVisible();
+    expect(await clipboardWrites(page)).toEqual([copied]);
     await page.getByRole("button", { name: "Meeting recording" }).click();
     await page.getByRole("button", { name: "Watch recording" }).click();
     await expect(player).toHaveAttribute("src", video + "?silent");
@@ -2368,8 +2548,8 @@ test.describe("full-system audio settings", () => {
         timestamp: 1_717_196_400,
         saved: false,
         title: "Dictation",
-        transcription_text: "normal dictation transcript",
-        post_processed_text: null,
+        transcription_text: "uncleaned dictation",
+        post_processed_text: "normal dictation transcript",
         post_process_prompt: null,
         recording_source: "dictation",
       },
@@ -2432,6 +2612,21 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
     await expect(page.getByText("normal dictation transcript")).toBeVisible();
     await expect(page.getByText(/Meeting summary/)).toHaveCount(0);
+    await expect(page.getByText(/Showing latest/)).toHaveCount(0);
+    await expect(page.getByTitle("Save transcription")).toHaveCount(0);
+    const dictation = page.locator('[data-history-entry-id="8"]');
+    await dictation.hover();
+    await expect(dictation.getByTitle("Delete entry")).toBeEnabled();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("dictation-actions.png"),
+    });
+    await dictation
+      .getByRole("button", { name: "Copy transcription to clipboard" })
+      .click();
+    await expect
+      .poll(() => clipboardWrites(page))
+      .toEqual(["normal dictation transcript"]);
     const failed = page.locator('[data-history-entry-id="9"]');
     await expect(failed).toContainText(
       "Transcription failed. Play the recording below.",
@@ -2439,7 +2634,6 @@ test.describe("full-system audio settings", () => {
     await expect(
       failed.getByTitle("Copy transcription to clipboard"),
     ).toBeDisabled();
-    await expect(failed.getByTitle("Save transcription")).toBeEnabled();
     await expect(failed.getByTitle("Delete entry")).toBeEnabled();
     await failed.getByRole("button", { name: "Play" }).click();
     await expect(failed.getByRole("button", { name: "Pause" })).toBeVisible();
@@ -2450,6 +2644,9 @@ test.describe("full-system audio settings", () => {
     await page.screenshot({
       path: testInfo.outputPath("failed-dictation.png"),
     });
+    await dictation.getByTitle("Delete entry").press("Enter");
+    await expect(dictation).toHaveCount(0);
+    await expect(failed.getByTitle("Delete entry")).toBeFocused();
   });
 
   test("active turns match a full scan for overlaps, gaps, boundaries and backward seeks", () => {
@@ -2613,6 +2810,40 @@ test.describe("full-system audio settings", () => {
     await expect(page.getByText("No meetings yet.")).toBeVisible();
   });
 
+  for (const [reason, change] of [
+    ["summary without speech", { transcription_text: "  \n " }],
+    ["replaced recording", { file_name: "replacement.wav" }],
+    ["different source", { recording_source: "dictation" }],
+  ] as const) {
+    test(`rejects meeting copy for a ${reason}`, async ({ page }) => {
+      const state = createTestState(false, true);
+      state.historyEntries = [
+        {
+          id: 1,
+          file_name: "meeting.wav",
+          timestamp: 1717200000,
+          saved: false,
+          title: "Meeting",
+          transcription_text: "Original",
+          post_processed_text: "Summary",
+          post_process_prompt: null,
+          recording_source: "full_system_audio",
+        },
+      ];
+      await installBrowserMocks(page, state);
+      await page.goto("/");
+      await page.getByRole("button", { name: "History", exact: true }).click();
+      const copy = page.getByTitle("Copy raw transcript");
+      await expect(copy).toBeEnabled();
+      await page.evaluate((change) => {
+        Object.assign(window.__testState.historyEntries[0], change);
+      }, change);
+      await copy.click();
+      await expect(page.getByText("Could not copy text.")).toBeVisible();
+      expect(await clipboardWrites(page)).toEqual([]);
+    });
+  }
+
   test("copies full text beyond the preview and rejects late details after deletion", async ({
     page,
   }) => {
@@ -2639,13 +2870,8 @@ test.describe("full-system audio settings", () => {
     const row = page.locator('[data-history-entry-id="1"]');
     await expect(row).toBeVisible();
     await expect(row).not.toContainText("Complete.");
-    const copies = () =>
-      page.evaluate(() =>
-        window.__testState.invokedCommands
-          .filter((c) => c.cmd === "plugin:clipboard-manager|write_text")
-          .map((c) => c.args.text),
-      );
-    const copy = row.getByTitle("Copy transcription to clipboard");
+    const copies = () => clipboardWrites(page);
+    const copy = row.getByTitle("Copy raw transcript");
     await copy.press("Enter");
     await expect.poll(copies).toEqual([text]);
     await page.evaluate(() => {

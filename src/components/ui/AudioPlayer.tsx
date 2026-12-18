@@ -295,18 +295,18 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
         type="button"
         onClick={togglePlay}
         disabled={isLoading}
-        className="cursor-pointer rounded-full border border-white/8 bg-white/[0.04] p-2 text-text/72 transition-colors hover:text-text disabled:opacity-50"
+        className="cursor-pointer rounded-full border border-(--rule) bg-(--control) p-1.5 text-(--soft-text) transition-colors hover:text-logo-primary disabled:opacity-50"
         aria-label={isPlaying ? "Pause" : "Play"}
       >
         {isPlaying ? (
-          <Pause width={18} height={18} fill="currentColor" />
+          <Pause width={15} height={15} fill="currentColor" />
         ) : (
-          <Play width={18} height={18} fill="currentColor" />
+          <Play width={15} height={15} fill="currentColor" />
         )}
       </button>
 
-      <div className="flex-1 flex items-center gap-2">
-        <span className="min-w-[30px] text-xs tabular-nums text-text/44">
+      <div className="min-w-0 flex-1 flex items-center gap-2">
+        <span className="min-w-[30px] text-xs tabular-nums text-mid-gray">
           {formatTime(currentTime)}
         </span>
 
@@ -320,13 +320,13 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           onChange={handleSeek}
           onMouseDown={handleSliderMouseDown}
           onTouchStart={handleSliderTouchStart}
-          className={`flex-1 h-1.5 appearance-none rounded-lg cursor-pointer bg-white/[0.08] focus:outline-none focus:ring-1 focus:ring-logo-primary/30 ${progressPercent >= 99.5 ? "[&::-webkit-slider-thumb]:translate-x-0.5 [&::-moz-range-thumb]:translate-x-0.5" : ""}`}
+          className={`min-w-0 flex-1 h-1.5 appearance-none rounded-lg cursor-pointer bg-white/[0.08] focus:outline-none focus:ring-1 focus:ring-logo-primary/30 ${progressPercent >= 99.5 ? "[&::-webkit-slider-thumb]:translate-x-0.5 [&::-moz-range-thumb]:translate-x-0.5" : ""}`}
           style={{
-            background: `linear-gradient(to right, rgba(103,215,163,0.92) 0%, rgba(103,215,163,0.92) ${progressPercent}%, rgba(255,255,255,0.08) ${progressPercent}%, rgba(255,255,255,0.08) 100%)`,
+            background: `linear-gradient(to right, var(--color-logo-primary) 0%, var(--color-logo-primary) ${progressPercent}%, rgba(255,255,255,0.08) ${progressPercent}%, rgba(255,255,255,0.08) 100%)`,
           }}
         />
 
-        <span className="min-w-[30px] text-xs tabular-nums text-text/44">
+        <span className="min-w-[30px] text-xs tabular-nums text-mid-gray">
           {formatTime(duration)}
         </span>
       </div>

@@ -468,13 +468,6 @@ const FileTranscriptionHistoryList: React.FC<
   FileTranscriptionHistoryListProps
 > = ({ history, onCopyTranscript }) => {
   const { t } = useTranslation();
-  const latestEntry = history[0];
-  const latestTranscriptText =
-    latestEntry?.post_processed_text || latestEntry?.transcription_text;
-  const latestEntryKey = latestEntry
-    ? `${latestEntry.source_path ?? latestEntry.file_name}-${latestTranscriptText}`
-    : null;
-
   if (history.length === 0) {
     return null;
   }
@@ -482,12 +475,12 @@ const FileTranscriptionHistoryList: React.FC<
   return (
     <div className="space-y-3">
       <div className="space-y-1">
-        <p className="text-xs uppercase tracking-[0.16em] text-text/35">
+        <p className="section-title">
           {t("settings.fileTranscription.historyLabel", {
             defaultValue: "Recent file transcriptions",
           })}
         </p>
-        <p className="text-sm text-text/55">
+        <p className="text-sm text-mid-gray">
           {t("settings.fileTranscription.historyDescription", {
             defaultValue:
               "Uttr keeps the five most recent file transcriptions from this screen.",
@@ -501,36 +494,26 @@ const FileTranscriptionHistoryList: React.FC<
         const entryKey = `${entry.source_path ?? entry.file_name}-${transcriptText}`;
 
         return (
-          <div
-            key={entryKey}
-            className="rounded-[18px] border border-white/7 bg-white/[0.02] p-4"
-          >
+          <div key={entryKey} className="panel p-4">
             <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
               <div>
-                <p className="text-xs uppercase tracking-[0.16em] text-text/35">
+                <p className="section-title">
                   {t("settings.fileTranscription.fileNameLabel", {
                     defaultValue: "File",
                   })}
                 </p>
-                <p className="mt-1 text-sm font-medium text-text">
+                <p className="mt-1 text-sm font-medium text-text wrap-anywhere">
                   {entry.file_name}
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                {entryKey === latestEntryKey && (
-                  <span className="rounded-full border border-logo-primary/20 bg-logo-primary/10 px-3 py-1 text-xs font-medium text-logo-primary">
-                    {t("settings.fileTranscription.latestBadge", {
-                      defaultValue: "Latest",
-                    })}
-                  </span>
-                )}
                 <Button
                   type="button"
                   variant="secondary"
                   onClick={() => {
                     onCopyTranscript(transcriptText);
                   }}
-                  className="flex items-center gap-2 rounded-full"
+                  className="flex items-center gap-2"
                 >
                   <Copy className="h-4 w-4" />
                   <span>
@@ -579,12 +562,12 @@ export const FileTranscriptionSettings: React.FC = () => {
     <div className="mx-auto w-full max-w-3xl space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="space-y-2">
-          <h1 className="text-[28px] font-semibold tracking-tight text-text">
+          <h1 className="page-title">
             {t("settings.fileTranscription.title", {
               defaultValue: "File Transcription",
             })}
           </h1>
-          <p className="max-w-2xl text-sm text-text/50">
+          <p className="max-w-2xl text-sm text-mid-gray">
             {premiumLocked
               ? lockedMessage
               : t("settings.fileTranscription.description", {
@@ -608,7 +591,7 @@ export const FileTranscriptionSettings: React.FC = () => {
                 !infoMessage &&
                 history.length === 0)
             }
-            className="flex items-center gap-2 rounded-full"
+            className="flex items-center gap-2"
           >
             <Trash2 className="h-4 w-4" />
             <span>
@@ -624,7 +607,7 @@ export const FileTranscriptionSettings: React.FC = () => {
               void chooseAudioFile();
             }}
             disabled={isProcessing || premiumLocked || !accessLoaded}
-            className="flex items-center gap-2 rounded-full"
+            className="flex items-center gap-2"
           >
             <Upload className="h-4 w-4" />
             <span>
@@ -640,7 +623,7 @@ export const FileTranscriptionSettings: React.FC = () => {
               onClick={() => {
                 void cancelTranscription();
               }}
-              className="flex items-center gap-2 rounded-full"
+              className="flex items-center gap-2"
             >
               <Ban className="h-4 w-4" />
               <span>
@@ -657,7 +640,7 @@ export const FileTranscriptionSettings: React.FC = () => {
                 void startTranscription();
               }}
               disabled={!selectedFilePath || premiumLocked || !accessLoaded}
-              className="flex items-center gap-2 rounded-full"
+              className="flex items-center gap-2"
             >
               <Play className="h-4 w-4" />
               <span>
@@ -671,19 +654,16 @@ export const FileTranscriptionSettings: React.FC = () => {
       </div>
 
       {premiumLocked && (
-        <Alert
-          variant="info"
-          className="rounded-[18px] border border-blue-400/15"
-        >
+        <Alert variant="info" className="border border-(--rule)">
           {lockedMessage}
         </Alert>
       )}
 
       <div
-        className={`rounded-[22px] border px-6 py-7 transition-all ${
+        className={`rounded-2xl border px-6 py-7 transition-colors ${
           isDragActive
-            ? "border-logo-primary/60 bg-logo-primary/10 shadow-[0_0_0_1px_rgba(103,215,163,0.2)]"
-            : "border-white/8 bg-white/[0.02]"
+            ? "border-logo-primary bg-logo-primary/10"
+            : "border-transparent bg-(--surface)"
         } ${premiumLocked ? "pointer-events-none opacity-55 saturate-50" : ""}`}
       >
         <div className="flex flex-col items-center gap-4 text-center">
@@ -693,7 +673,7 @@ export const FileTranscriptionSettings: React.FC = () => {
             ) : isDragActive ? (
               <CheckCircle2 className="h-7 w-7 text-logo-primary" />
             ) : (
-              <FileAudio className="h-7 w-7 text-text/70" />
+              <FileAudio className="h-7 w-7 text-(--soft-text)" />
             )}
           </div>
           <div className="space-y-1">
@@ -715,7 +695,7 @@ export const FileTranscriptionSettings: React.FC = () => {
                         defaultValue: "Drag and drop one audio file here",
                       })}
             </p>
-            <p className="text-sm text-text/50">
+            <p className="text-sm text-mid-gray">
               {selectedFileName && !isProcessing
                 ? t("settings.fileTranscription.manualStartHint", {
                     defaultValue:
@@ -736,7 +716,7 @@ export const FileTranscriptionSettings: React.FC = () => {
               void chooseAudioFile();
             }}
             disabled={isProcessing || premiumLocked || !accessLoaded}
-            className="flex items-center gap-2 rounded-full"
+            className="flex items-center gap-2"
           >
             <AudioLines className="h-4 w-4" />
             <span>
@@ -749,11 +729,11 @@ export const FileTranscriptionSettings: React.FC = () => {
       </div>
 
       {isProcessing && progress && (
-        <div className="rounded-[18px] border border-white/7 bg-white/[0.02] p-4">
+        <div className="panel p-4">
           <div className="flex items-center justify-between gap-4">
             <div>
               <p className="text-sm font-medium text-text">{progress.stage}</p>
-              <p className="mt-1 text-xs text-text/45">
+              <p className="mt-1 text-xs text-mid-gray">
                 {progress.current_chunk && progress.total_chunks
                   ? t("settings.fileTranscription.progressChunks", {
                       defaultValue: "Chunk {{current}} of {{total}}",
@@ -781,26 +761,26 @@ export const FileTranscriptionSettings: React.FC = () => {
       )}
 
       {selectedFileName && (
-        <div className="rounded-[18px] border border-white/7 bg-white/[0.02] px-4 py-3">
+        <div className="panel px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className="text-xs uppercase tracking-[0.16em] text-text/35">
+              <p className="section-title">
                 {t("settings.fileTranscription.currentFileLabel", {
                   defaultValue: "Current file",
                 })}
               </p>
-              <p className="mt-1 text-sm font-medium text-text">
+              <p className="mt-1 text-sm font-medium text-text wrap-anywhere">
                 {selectedFileName}
               </p>
             </div>
             {isProcessing ? (
-              <span className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-medium text-text/70">
+              <span className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-medium text-(--soft-text)">
                 {t("settings.fileTranscription.inProgressBadge", {
                   defaultValue: "In progress",
                 })}
               </span>
             ) : selectedFilePath ? (
-              <span className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-medium text-text/70">
+              <span className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-medium text-(--soft-text)">
                 {t("settings.fileTranscription.readyBadge", {
                   defaultValue: "Ready",
                 })}

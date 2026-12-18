@@ -57,9 +57,9 @@ export const ManageSubscriptionButton: React.FC = () => {
       type="button"
       onClick={() => void openAccount()}
       disabled={isOpening}
-      className="group w-full rounded-xl border border-white/10 bg-white/[0.035] px-3 py-2.5 text-left transition hover:border-white/18 hover:bg-white/[0.055] disabled:cursor-wait disabled:opacity-60"
+      className="rounded-lg px-[11px] py-2 text-start transition-colors hover:bg-(--control) disabled:cursor-wait disabled:opacity-60"
     >
-      <span className="block text-sm font-semibold text-text">
+      <span className="block text-sm font-medium tracking-[-0.012em] text-text">
         {isOpening
           ? t("sidebar.manageSubscriptionOpening", {
               defaultValue: "Opening...",
@@ -72,7 +72,7 @@ export const ManageSubscriptionButton: React.FC = () => {
                 defaultValue: "Manage subscription",
               })}
       </span>
-      <span className="mt-0.5 block text-xs leading-4 text-text/52">
+      <span className="mt-1 block text-[12px] leading-[17px] text-mid-gray">
         {managementMode === "payment-update"
           ? t("sidebar.manageSubscriptionPaymentCaption", {
               defaultValue: "Billing, invoices, payment method",

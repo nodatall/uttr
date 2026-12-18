@@ -7,11 +7,15 @@ import {
   useRef,
   type FC,
 } from "react";
+import { flushSync } from "react-dom";
 import { Toaster, toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./App.css";
+import "./Desktop.css";
 import { useInputStartup } from "./components/onboarding/useInputStartup";
+import { DesktopTitleBar } from "./components/DesktopTitleBar";
 import { Sidebar } from "./components/Sidebar";
 import type { SidebarSection } from "./components/sidebarSections";
 import { ApiKeysSettings } from "./components/settings/api-keys/ApiKeysSettings";
@@ -429,10 +433,52 @@ function App() {
 
   const { step: onboardingStep, retry } = useInputStartup();
 
+  const mainRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const unlisten = listen(
+      "show-settings",
+      () => {
+        flushSync(() => selectSection("settings"));
+        mainRef.current?.scrollTo(0, 0);
+      },
+      { target: "main" },
+    );
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [selectSection]);
+
+  useEffect(() => {
+    if (onboardingStep !== "done") return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.repeat ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        document.querySelector('dialog[open], [role="dialog"]')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      void getCurrentWindow().close().catch(console.error);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onboardingStep]);
+
   // Still checking onboarding status
   if (onboardingStep === null) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[linear-gradient(180deg,rgba(10,15,25,0.985),rgba(6,10,18,0.96))] text-text">
+      <div
+        data-tauri-drag-region
+        className="flex h-screen items-center justify-center bg-[linear-gradient(180deg,rgba(10,15,25,0.985),rgba(6,10,18,0.96))] text-text"
+      >
         <RoseThreeLoader
           className="h-28 w-28 text-logo-primary drop-shadow-[0_0_28px_rgba(103,215,163,0.28)]"
           ariaLabel="Loading settings"
@@ -452,7 +498,7 @@ function App() {
   return (
     <div
       dir={direction}
-      className="relative h-screen overflow-hidden select-none cursor-default bg-[linear-gradient(180deg,rgba(10,15,25,0.985),rgba(6,10,18,0.96))] text-text"
+      className="desktop-window relative flex h-screen flex-col overflow-hidden bg-background text-text select-none cursor-default"
     >
       <Toaster
         theme="system"
@@ -466,25 +512,25 @@ function App() {
           },
         }}
       />
-      <div className="flex h-full flex-col overflow-hidden bg-[linear-gradient(180deg,rgba(10,15,25,0.985),rgba(6,10,18,0.96))]">
-        <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 pt-1 sm:p-4 sm:pt-1 md:flex-row md:gap-4 md:p-5 md:pt-1">
-          <Sidebar
-            activeSection={currentSection}
-            onSectionChange={selectSection}
-          />
-          <div className="min-w-0 flex-1 overflow-hidden rounded-[20px] border border-white/6 bg-[rgba(5,10,18,0.56)] shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
-            <div className="flex h-full flex-col overflow-x-hidden overflow-y-auto uttr-scrollbar">
-              <div className="flex flex-col items-center gap-5 px-4 py-5 sm:px-5 sm:py-6 md:gap-6 md:px-6 md:py-7">
-                <SettingsContent
-                  section={currentSection}
-                  historyFocusRequest={historyFocusRequest}
-                  sessionWindowState={sessionWindowState}
-                  sessionClock={sessionClock}
-                />
-              </div>
-            </div>
+      <DesktopTitleBar />
+      <div className="desktop-layout flex min-h-0 flex-1 max-[760px]:flex-col">
+        <Sidebar
+          activeSection={currentSection}
+          onSectionChange={selectSection}
+        />
+        <main
+          ref={mainRef}
+          className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto uttr-scrollbar"
+        >
+          <div className="px-[30px] pt-7 pb-9 max-[880px]:p-6 max-[760px]:p-5 max-[580px]:px-4">
+            <SettingsContent
+              section={currentSection}
+              historyFocusRequest={historyFocusRequest}
+              sessionWindowState={sessionWindowState}
+              sessionClock={sessionClock}
+            />
           </div>
-        </div>
+        </main>
       </div>
     </div>
   );

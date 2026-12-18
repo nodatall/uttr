@@ -1,26 +1,16 @@
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { FC, MouseEvent } from "react";
+import { platform } from "@tauri-apps/plugin-os";
+import type { FC } from "react";
 
 interface WindowDragRegionProps {
   className?: string;
 }
-
-const handleWindowDragMouseDown = (event: MouseEvent<HTMLDivElement>) => {
-  if (event.button !== 0) return;
-  void getCurrentWindow()
-    .startDragging()
-    .catch((error) => {
-      console.warn("Window drag failed:", error);
-    });
-};
 
 const WindowDragRegion: FC<WindowDragRegionProps> = ({ className }) => {
   return (
     <div
       data-tauri-drag-region
       aria-hidden="true"
-      onMouseDown={handleWindowDragMouseDown}
-      className={`h-[14px] shrink-0 cursor-move bg-background ${className ?? ""}`}
+      className={`shrink-0 cursor-move bg-background ${platform() === "macos" ? "h-[54px]" : "h-[14px]"} ${className ?? ""}`}
     />
   );
 };

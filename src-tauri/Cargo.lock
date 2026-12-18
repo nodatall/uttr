@@ -2856,11 +2856,12 @@ dependencies = [
 
 [[package]]
 name = "handy"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.22.1",
+ "block2 0.6.2",
  "chrono",
  "cpal",
  "enigo",
