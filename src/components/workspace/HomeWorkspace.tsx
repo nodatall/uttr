@@ -33,6 +33,10 @@ import type {
   MeetingPlayback,
 } from "@/bindings";
 import { MeetingProgress } from "@/components/settings/history/MeetingProgress";
+import {
+  meetingCopyLabel,
+  meetingCopyText,
+} from "@/components/settings/history/meetingCopy";
 import { indexTurns } from "./activeTurns";
 import { useSavedMeeting } from "./useSavedMeeting";
 import { MeetingScreen, type ScreenChoice } from "./MeetingScreen";
@@ -1263,13 +1267,7 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
   );
 
   const videoPath = playback?.video_path;
-  const copyLabel = videoPath
-    ? t("workspace.home.copyRawTranscriptWithVideoPath", {
-        defaultValue: "Copy raw transcript and video path",
-      })
-    : t("workspace.home.copyRawTranscript", {
-        defaultValue: "Copy raw transcript",
-      });
+  const copyLabel = meetingCopyLabel(t, !!videoPath);
 
   const copyRawTranscript = useCallback(async () => {
     if (!rawTranscript) {
@@ -1277,9 +1275,7 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
     }
 
     try {
-      await writeText(
-        videoPath ? `${rawTranscript}\n\nVideo: ${videoPath}` : rawTranscript,
-      );
+      await writeText(meetingCopyText(rawTranscript, videoPath));
       setCopied(true);
       if (copiedResetTimerRef.current) {
         clearTimeout(copiedResetTimerRef.current);

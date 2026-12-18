@@ -255,6 +255,14 @@ const createTestState = (
       },
 });
 
+function clipboardWrites(page: Page) {
+  return page.evaluate(() =>
+    window.__testState.invokedCommands
+      .filter((c) => c.cmd === "plugin:clipboard-manager|write_text")
+      .map((c) => c.args.text),
+  );
+}
+
 function meetingAudioUrl() {
   const wav = Buffer.alloc(44 + 8000 * 10, 128);
   wav.write("RIFF");
@@ -2130,51 +2138,80 @@ test.describe("full-system audio settings", () => {
     await expect(workspace.getByText("Earlier captured point.")).toBeVisible();
   });
 
-  test("opens a saved meeting from Meetings history with its summary", async ({
-    page,
-  }) => {
-    const state = createTestState(false, true);
-    state.historyEntries = [
-      {
-        id: 7,
-        file_name: "session.wav",
-        timestamp: 1_717_200_000,
-        saved: false,
-        title: "Session",
-        transcription_text:
-          "raw session words about bitcoin confidence returning over time.",
-        post_processed_text:
-          "Session summary: confidence improved as participants discussed recurring accumulation.",
-        post_process_prompt: "Live session summary via OpenAI after 1 chunk(s)",
-        recording_source: "full_system_audio",
-      },
-    ];
-    await installBrowserMocks(page, state);
+  for (const video of [null, "/tests/e2e/fixtures/meeting.webm"]) {
+    test(`opens a saved meeting from Meetings history with its summary and copies the raw transcript ${video ? "with video" : "without video"}`, async ({
+      page,
+    }, testInfo) => {
+      const state = createTestState(false, true);
+      const raw = "Review ".repeat(80) + "\n\nFinal decision.";
+      const expected = video ? `${raw}\n\nVideo: ${video}` : raw;
+      const label = video
+        ? "Copy raw transcript and video path"
+        : "Copy raw transcript";
+      state.historyEntries = [
+        {
+          id: 7,
+          file_name: "session.wav",
+          timestamp: 1_717_200_000,
+          saved: true,
+          title: "Session",
+          has_video: !!video,
+          transcription_text: `  ${raw}\n`,
+          post_processed_text:
+            "Session summary: confidence improved as participants discussed recurring accumulation.",
+          post_process_prompt:
+            "Live session summary via OpenAI after 1 chunk(s)",
+          recording_source: "full_system_audio",
+        },
+      ];
+      state.meetingPlayback = {
+        7: { video_path: video, audio_path: meetingAudioUrl(), turns: [] },
+      };
+      await installBrowserMocks(page, state);
 
-    await page.goto("/");
-    await page.getByRole("button", { name: /^History$/i }).click();
-    await page
-      .getByRole("button", { name: /Session summary: confidence improved/i })
-      .click();
-
-    const workspace = page.getByTestId("home-workspace");
-    await expect(
-      workspace.getByRole("paragraph").filter({
-        hasText:
-          "Session summary: confidence improved as participants discussed recurring accumulation.",
-      }),
-    ).toBeVisible();
-    await expect(workspace.getByText("raw session words")).toHaveCount(0);
-
-    await workspace.getByRole("button", { name: /Raw transcript/i }).click();
-    await expect(
-      page
-        .getByRole("dialog", { name: /Raw transcript/i })
-        .getByText(
-          "raw session words about bitcoin confidence returning over time.",
+      await page.goto("/");
+      await page.getByRole("button", { name: /^History$/i }).click();
+      const row = page.locator('[data-history-entry-id="7"]');
+      await row.hover();
+      await expect(row.getByTitle("Remove from saved")).toHaveCount(0);
+      await expect(row.getByTitle("Delete entry")).toBeEnabled();
+      const copy = row.getByTitle(label, { exact: true });
+      await expect(copy).toBeEnabled();
+      expect(
+        await page.evaluate(() =>
+          window.__testState.invokedCommands.some(
+            (c) => c.cmd === "get_meeting_playback",
+          ),
         ),
-    ).toBeVisible();
-  });
+      ).toBe(false);
+      await page.screenshot({
+        animations: "disabled",
+        path: testInfo.outputPath("meeting-actions.png"),
+      });
+      await copy.click();
+      await expect.poll(() => clipboardWrites(page)).toEqual([expected]);
+      await page
+        .getByRole("button", { name: /Session summary: confidence improved/i })
+        .click();
+
+      const workspace = page.getByTestId("home-workspace");
+      await expect(
+        workspace.getByRole("paragraph").filter({
+          hasText:
+            "Session summary: confidence improved as participants discussed recurring accumulation.",
+        }),
+      ).toBeVisible();
+      await expect(workspace.getByText(/Final decision/)).toHaveCount(0);
+
+      await workspace.getByRole("button", { name: /Raw transcript/i }).click();
+      const dialog = page.getByRole("dialog", { name: /Raw transcript/i });
+      await expect(dialog.getByText(/Final decision/)).toBeVisible();
+      await dialog.getByTitle(label, { exact: true }).click();
+      await expect
+        .poll(() => clipboardWrites(page))
+        .toEqual([expected, expected]);
+    });
+  }
 
   test("seeks the saved meeting video from speech and opens a silent recording", async ({
     page,
@@ -2275,15 +2312,8 @@ test.describe("full-system audio settings", () => {
     await dialog
       .getByRole("button", { name: "Copy raw transcript and video path" })
       .click();
-    const copied = await page.evaluate(() => {
-      const mock = (
-        window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
-      ).__UTTR_E2E__;
-      return mock.invokedCommands.find(
-        ({ cmd }) => cmd === "plugin:clipboard-manager|write_text",
-      )?.args.text;
-    });
-    expect(copied).toBe(`${meeting.transcription_text}\n\nVideo: ${video}`);
+    const copied = `${meeting.transcription_text}\n\nVideo: ${video}`;
+    await expect.poll(() => clipboardWrites(page)).toEqual([copied]);
     const player = dialog.locator("video");
     const frameColor = () =>
       player.evaluate((media: HTMLVideoElement) => {
@@ -2318,6 +2348,12 @@ test.describe("full-system audio settings", () => {
     await expect(dialog.getByText("Untimed closing note.")).toBeVisible();
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Back to history" }).click();
+    await page
+      .locator('[data-history-entry-id="8"]')
+      .getByTitle("Copy raw transcript and video path")
+      .click();
+    await expect(page.getByText("Could not copy text.")).toBeVisible();
+    expect(await clipboardWrites(page)).toEqual([copied]);
     await page.getByRole("button", { name: "Meeting recording" }).click();
     await page.getByRole("button", { name: "Watch recording" }).click();
     await expect(player).toHaveAttribute("src", video + "?silent");
@@ -2368,8 +2404,8 @@ test.describe("full-system audio settings", () => {
         timestamp: 1_717_196_400,
         saved: false,
         title: "Dictation",
-        transcription_text: "normal dictation transcript",
-        post_processed_text: null,
+        transcription_text: "uncleaned dictation",
+        post_processed_text: "normal dictation transcript",
         post_process_prompt: null,
         recording_source: "dictation",
       },
@@ -2432,6 +2468,21 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
     await expect(page.getByText("normal dictation transcript")).toBeVisible();
     await expect(page.getByText(/Meeting summary/)).toHaveCount(0);
+    await expect(page.getByText(/Showing latest/)).toHaveCount(0);
+    await expect(page.getByTitle("Save transcription")).toHaveCount(0);
+    const dictation = page.locator('[data-history-entry-id="8"]');
+    await dictation.hover();
+    await expect(dictation.getByTitle("Delete entry")).toBeEnabled();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("dictation-actions.png"),
+    });
+    await dictation
+      .getByRole("button", { name: "Copy transcription to clipboard" })
+      .click();
+    await expect
+      .poll(() => clipboardWrites(page))
+      .toEqual(["normal dictation transcript"]);
     const failed = page.locator('[data-history-entry-id="9"]');
     await expect(failed).toContainText(
       "Transcription failed. Play the recording below.",
@@ -2439,7 +2490,6 @@ test.describe("full-system audio settings", () => {
     await expect(
       failed.getByTitle("Copy transcription to clipboard"),
     ).toBeDisabled();
-    await expect(failed.getByTitle("Save transcription")).toBeEnabled();
     await expect(failed.getByTitle("Delete entry")).toBeEnabled();
     await failed.getByRole("button", { name: "Play" }).click();
     await expect(failed.getByRole("button", { name: "Pause" })).toBeVisible();
@@ -2450,6 +2500,9 @@ test.describe("full-system audio settings", () => {
     await page.screenshot({
       path: testInfo.outputPath("failed-dictation.png"),
     });
+    await dictation.getByTitle("Delete entry").press("Enter");
+    await expect(dictation).toHaveCount(0);
+    await expect(failed.getByTitle("Delete entry")).toBeFocused();
   });
 
   test("active turns match a full scan for overlaps, gaps, boundaries and backward seeks", () => {
@@ -2613,6 +2666,40 @@ test.describe("full-system audio settings", () => {
     await expect(page.getByText("No meetings yet.")).toBeVisible();
   });
 
+  for (const [reason, change] of [
+    ["summary without speech", { transcription_text: "  \n " }],
+    ["replaced recording", { file_name: "replacement.wav" }],
+    ["different source", { recording_source: "dictation" }],
+  ] as const) {
+    test(`rejects meeting copy for a ${reason}`, async ({ page }) => {
+      const state = createTestState(false, true);
+      state.historyEntries = [
+        {
+          id: 1,
+          file_name: "meeting.wav",
+          timestamp: 1717200000,
+          saved: false,
+          title: "Meeting",
+          transcription_text: "Original",
+          post_processed_text: "Summary",
+          post_process_prompt: null,
+          recording_source: "full_system_audio",
+        },
+      ];
+      await installBrowserMocks(page, state);
+      await page.goto("/");
+      await page.getByRole("button", { name: "History", exact: true }).click();
+      const copy = page.getByTitle("Copy raw transcript");
+      await expect(copy).toBeEnabled();
+      await page.evaluate((change) => {
+        Object.assign(window.__testState.historyEntries[0], change);
+      }, change);
+      await copy.click();
+      await expect(page.getByText("Could not copy text.")).toBeVisible();
+      expect(await clipboardWrites(page)).toEqual([]);
+    });
+  }
+
   test("copies full text beyond the preview and rejects late details after deletion", async ({
     page,
   }) => {
@@ -2639,13 +2726,8 @@ test.describe("full-system audio settings", () => {
     const row = page.locator('[data-history-entry-id="1"]');
     await expect(row).toBeVisible();
     await expect(row).not.toContainText("Complete.");
-    const copies = () =>
-      page.evaluate(() =>
-        window.__testState.invokedCommands
-          .filter((c) => c.cmd === "plugin:clipboard-manager|write_text")
-          .map((c) => c.args.text),
-      );
-    const copy = row.getByTitle("Copy transcription to clipboard");
+    const copies = () => clipboardWrites(page);
+    const copy = row.getByTitle("Copy raw transcript");
     await copy.press("Enter");
     await expect.poll(copies).toEqual([text]);
     await page.evaluate(() => {
