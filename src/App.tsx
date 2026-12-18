@@ -7,6 +7,7 @@ import {
   useRef,
   type FC,
 } from "react";
+import { flushSync } from "react-dom";
 import { Toaster, toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
@@ -431,6 +432,22 @@ function App() {
 
   const { step: onboardingStep, retry } = useInputStartup();
 
+  const mainRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const unlisten = listen(
+      "show-settings",
+      () => {
+        flushSync(() => selectSection("settings"));
+        mainRef.current?.scrollTo(0, 0);
+      },
+      { target: "main" },
+    );
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [selectSection]);
+
   // Still checking onboarding status
   if (onboardingStep === null) {
     return (
@@ -477,7 +494,10 @@ function App() {
           activeSection={currentSection}
           onSectionChange={selectSection}
         />
-        <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto uttr-scrollbar">
+        <main
+          ref={mainRef}
+          className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto uttr-scrollbar"
+        >
           <div className="px-[30px] pt-7 pb-9 max-[880px]:p-6 max-[760px]:p-5 max-[580px]:px-4">
             <SettingsContent
               section={currentSection}

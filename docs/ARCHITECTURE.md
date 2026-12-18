@@ -16,7 +16,7 @@ This document records the repo boundaries that are easy to blur during desktop f
 
 ## Main Window And Tray
 
-- `src-tauri/src/lib.rs` restores and focuses the main window on a primary tray click. Secondary clicks retain the native menu, including Cancel during recording or transcription. Closing the window hides Uttr while its tray icon is enabled and exits otherwise. Both Quit actions request exit code 0.
+- On a primary tray click, `src-tauri/src/lib.rs` sends `show-settings` to the main webview before restoring and focusing the window. `App.tsx` selects Settings and scrolls to the top. Ordinary focus changes preserve the current page. Secondary clicks retain the native menu, including Cancel during recording or transcription. Closing the window hides Uttr while its tray icon is enabled and exits otherwise. Both Quit actions request exit code 0.
 - The macOS main window overlays its native title bar. `DesktopTitleBar.tsx` leaves room for native controls and marks the title bar as draggable. Only the main window has permission to initiate a drag.
 - The title bar reads the current `copy_last_transcript` shortcut from settings. Each click calls `commands/history.rs` to look up the newest History entry, apply `tray::last_transcript_text` and write directly to the clipboard. An empty or audio-only entry leaves the clipboard alone. The tray menu and global shortcut retain their paste behavior in the focused app.
 

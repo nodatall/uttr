@@ -131,6 +131,7 @@ type FullSystemAudioTestState = {
 declare global {
   interface Window {
     __testState: FullSystemAudioTestState;
+    __showSettings: () => void;
     __historyUpdated: (id: number) => void;
     __meetingReleased: (operationId: number) => void;
     __holdHistoryDetail?: boolean;
@@ -314,6 +315,7 @@ async function installBrowserMocks(
     };
 
     window.__testState = testState;
+    window.__showSettings = () => dispatchTauriEvent("show-settings", null);
     window.__historyUpdated = (id) => dispatchTauriEvent("history-updated", id);
     window.__meetingReleased = (id) =>
       dispatchTauriEvent("meeting-released", id);
@@ -856,6 +858,29 @@ async function installBrowserMocks(
     };
   }, state);
 }
+
+test("tray opens Settings at the top from any section without hijacking focus changes", async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 920, height: 760 });
+  await installBrowserMocks(page, createTestState(true, true));
+  await page.goto("/");
+  const settings = page.getByRole("button", { name: "Settings", exact: true });
+  const files = page.getByRole("button", { name: "Files", exact: true });
+  await files.click();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(files).toHaveAttribute("aria-current", "page");
+
+  await page.evaluate(() => window.__showSettings());
+  await expect(settings).toHaveAttribute("aria-current", "page");
+  const main = page.getByRole("main");
+  await expect(main.getByText("Push To Talk", { exact: true })).toBeVisible();
+  await main.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  expect(await main.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  await page.evaluate(() => window.__showSettings());
+  await expect(main).toHaveJSProperty("scrollTop", 0);
+  await page.screenshot({ path: testInfo.outputPath("tray-settings.png") });
+});
 
 test("desktop title bar shows the configured shortcut, copies afresh and quits", async ({
   page,

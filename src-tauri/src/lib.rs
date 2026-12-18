@@ -130,8 +130,48 @@ fn should_write_file_log(metadata: &log::Metadata<'_>) -> bool {
     true
 }
 
+fn show_tray_settings(app: &AppHandle) {
+    // Route before revealing the window. Ordinary focus changes keep the current page.
+    if let Err(e) = app.emit_to("main", "show-settings", ()) {
+        log::error!("Failed to request Settings from the tray: {}", e);
+    }
+    show_main_window(app);
+}
+
+#[cfg(target_os = "macos")]
+fn window_fade_duration(visible: bool, minimized: bool, reduce_motion: bool) -> Option<f64> {
+    ((!visible || minimized) && !reduce_motion).then_some(0.12)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_window_fade(window: &tauri::WebviewWindow) -> Option<impl FnOnce()> {
+    use tauri_nspanel::objc2::{rc::Retained, MainThreadMarker};
+    use tauri_nspanel::objc2_app_kit::{
+        NSAnimatablePropertyContainer, NSAnimationContext, NSWindow, NSWorkspace,
+    };
+
+    MainThreadMarker::new()?;
+    let ptr = window.ns_window().ok()?;
+    // Tauri supplies a borrowed NSWindow. Retain it on the main thread through show().
+    let native = unsafe { Retained::retain(ptr.cast::<NSWindow>()) }?;
+    let duration = window_fade_duration(
+        native.isVisible(),
+        native.isMiniaturized(),
+        NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
+    )?;
+    native.setAlphaValue(0.0);
+    Some(move || {
+        NSAnimationContext::beginGrouping();
+        NSAnimationContext::currentContext().setDuration(duration);
+        native.animator().setAlphaValue(1.0);
+        NSAnimationContext::endGrouping();
+    })
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(main_window) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
+        let fade = prepare_window_fade(&main_window);
         #[cfg(target_os = "macos")]
         if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
             log::error!("Failed to set activation policy to Regular: {}", e);
@@ -144,6 +184,10 @@ fn show_main_window(app: &AppHandle) {
         }
         if let Err(e) = main_window.set_focus() {
             log::error!("Failed to focus window: {}", e);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(fade_in) = fade {
+            fade_in();
         }
     } else {
         log::error!("Main window not found.");
@@ -223,13 +267,11 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                show_tray_settings(tray.app_handle());
             }
         })
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "settings" => {
-                show_main_window(app);
-            }
+            "settings" => show_tray_settings(app),
             "check_updates" => {
                 let settings = settings::get_settings(app);
                 if settings.update_checks_enabled {
@@ -536,10 +578,7 @@ pub fn run() {
 
             // Show main window only if not starting hidden
             if !settings.start_hidden {
-                if let Some(main_window) = app_handle.get_webview_window("main") {
-                    main_window.show().unwrap();
-                    main_window.set_focus().unwrap();
-                }
+                show_main_window(&app_handle);
             }
 
             Ok(())
@@ -591,4 +630,18 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::window_fade_duration;
+
+    #[test]
+    fn window_fades_only_when_opening_and_motion_is_allowed() {
+        assert_eq!(window_fade_duration(false, false, false), Some(0.12));
+        assert_eq!(window_fade_duration(true, true, false), Some(0.12));
+        assert_eq!(window_fade_duration(true, false, false), None);
+        assert_eq!(window_fade_duration(false, false, true), None);
+        assert_eq!(window_fade_duration(true, true, true), None);
+    }
 }
