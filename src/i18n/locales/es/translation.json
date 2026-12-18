@@ -7,13 +7,6 @@
     "quit": "Salir",
     "cancel": "Cancelar"
   },
-  "desktop": {
-    "copyLatest": "Copiar la última transcripción",
-    "copied": "Texto copiado",
-    "copyUnavailable": "No hay texto de transcripción para copiar.",
-    "copyFailed": "No se pudo copiar la última transcripción.",
-    "quitFailed": "No se pudo cerrar Uttr."
-  },
   "sidebar": {
     "general": "General",
     "models": "Modelos",

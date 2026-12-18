@@ -7,13 +7,6 @@
     "quit": "Quitter",
     "cancel": "Annuler"
   },
-  "desktop": {
-    "copyLatest": "Copier la dernière transcription",
-    "copied": "Texte copié",
-    "copyUnavailable": "Aucun texte de transcription à copier.",
-    "copyFailed": "Impossible de copier la dernière transcription.",
-    "quitFailed": "Impossible de quitter Uttr."
-  },
   "sidebar": {
     "general": "Général",
     "models": "Modèles",

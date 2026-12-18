@@ -7,13 +7,6 @@
     "quit": "종료",
     "cancel": "취소"
   },
-  "desktop": {
-    "copyLatest": "마지막 녹음 내용 복사",
-    "copied": "복사됨",
-    "copyUnavailable": "복사할 전사 텍스트가 없습니다.",
-    "copyFailed": "최신 전사 내용을 복사할 수 없습니다.",
-    "quitFailed": "Uttr을 종료할 수 없습니다."
-  },
   "sidebar": {
     "general": "일반",
     "models": "모델",

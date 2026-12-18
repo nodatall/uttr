@@ -7,13 +7,6 @@
     "quit": "Esci",
     "cancel": "Annulla"
   },
-  "desktop": {
-    "copyLatest": "Copia l'ultima trascrizione",
-    "copied": "Testo copiato",
-    "copyUnavailable": "Nessun testo della trascrizione da copiare.",
-    "copyFailed": "Impossibile copiare l’ultima trascrizione.",
-    "quitFailed": "Impossibile chiudere Uttr."
-  },
   "sidebar": {
     "general": "Generale",
     "models": "Modelli",

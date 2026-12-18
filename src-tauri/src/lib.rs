@@ -525,7 +525,6 @@ pub fn run() {
         commands::history::get_dictation_history,
         commands::history::get_meeting_history,
         commands::history::get_history_entry,
-        commands::history::copy_latest_transcript,
         commands::history::toggle_history_entry_saved,
         commands::history::get_audio_file_path,
         commands::history::get_meeting_playback,

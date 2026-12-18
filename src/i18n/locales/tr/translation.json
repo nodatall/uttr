@@ -7,13 +7,6 @@
     "quit": "Çıkış",
     "cancel": "İptal"
   },
-  "desktop": {
-    "copyLatest": "Son transkripti kopyala",
-    "copied": "Kopyalandı",
-    "copyUnavailable": "Kopyalanacak transkript metni yok.",
-    "copyFailed": "Son transkript kopyalanamadı.",
-    "quitFailed": "Uttr kapatılamadı."
-  },
   "sidebar": {
     "general": "Genel",
     "models": "Modeller",

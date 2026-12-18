@@ -17,9 +17,9 @@ This document records the repo boundaries that are easy to blur during desktop f
 ## Main Window And Tray
 
 - Both the AppKit status button and Tauri tray view call `toggle_tray_window`. A primary click closes a visible window or sends `show-settings` to the main webview before restoring it. `App.tsx` selects Settings and scrolls to the top. Ordinary focus changes preserve the current page. On macOS, leave the status item’s menu detached. Only secondary clicks open the cached menu, including Cancel during recording or transcription. Its Open Uttr command always opens Settings.
-- Escape in the main webview, the native close button and the tray toggle share `CloseRequested`. On macOS, `macos_window.rs` fades the window out before hiding it. A new show request cancels the pending close. Closing exits Uttr if the tray is disabled. Both explicit Quit actions request exit code 0.
-- The macOS main window overlays its native title bar. `DesktopTitleBar.tsx` leaves room for native controls and marks the title bar as draggable. Only the main window has permission to initiate a drag.
-- The title bar reads the current `copy_last_transcript` shortcut from settings. Each click calls `commands/history.rs` to look up the newest History entry, apply `tray::last_transcript_text` and write directly to the clipboard. An empty or audio-only entry leaves the clipboard alone. The tray menu and global shortcut retain their paste behavior in the focused app.
+- Escape in the main webview, the native close button and the tray toggle share `CloseRequested`. On macOS, `macos_window.rs` fades the window out before hiding it. A new show request cancels the pending close. Closing exits Uttr if the tray is disabled. Quit in the tray menu requests exit code 0.
+- The macOS main window overlays its native title bar. `DesktopTitleBar.tsx` leaves room for the red close button and marks the full title bar as draggable. Only the main window has permission to initiate a drag.
+- The tray menu shows the configured `copy_last_transcript` shortcut. The menu and global shortcut paste into the focused app. An empty or audio-only entry leaves the clipboard alone.
 
 ## Startup And Speech Routing
 

@@ -7,13 +7,6 @@
     "quit": "終了",
     "cancel": "キャンセル"
   },
-  "desktop": {
-    "copyLatest": "最新の文字起こしをコピー",
-    "copied": "コピーしました",
-    "copyUnavailable": "コピーできる文字起こしテキストがありません。",
-    "copyFailed": "最新の文字起こしをコピーできませんでした。",
-    "quitFailed": "Uttr を終了できませんでした。"
-  },
   "sidebar": {
     "general": "一般",
     "models": "モデル",

@@ -7,13 +7,6 @@
     "quit": "إنهاء",
     "cancel": "إلغاء"
   },
-  "desktop": {
-    "copyLatest": "نسخ آخر نص تم تفريغه",
-    "copied": "تم النسخ",
-    "copyUnavailable": "لا يوجد نص مفرّغ لنسخه.",
-    "copyFailed": "تعذّر نسخ آخر نص تم تفريغه.",
-    "quitFailed": "تعذّر إنهاء Uttr."
-  },
   "sidebar": {
     "general": "عام",
     "advanced": "متقدم",

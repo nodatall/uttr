@@ -190,37 +190,6 @@
   border-radius: 6px;
 }
 
-.desktop-titlebar button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 5px;
-  font-size: 13px;
-  line-height: 18px;
-  transition:
-    background 140ms,
-    color 140ms;
-}
-
-.desktop-titlebar kbd {
-  display: inline-grid;
-  flex-shrink: 0;
-  place-items: center;
-  height: 21px;
-  min-width: 22px;
-  padding: 0 4px;
-  border: 1px solid var(--rule);
-  border-radius: 4px;
-  background: var(--control);
-  color: var(--soft-text);
-  font:
-    500 12px/1 Inter,
-    system-ui,
-    sans-serif;
-  white-space: nowrap;
-}
-
 .desktop-sidebar {
   display: flex;
   flex: none;

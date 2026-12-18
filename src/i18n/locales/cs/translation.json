@@ -7,13 +7,6 @@
     "quit": "Ukončit",
     "cancel": "Zrušit"
   },
-  "desktop": {
-    "copyLatest": "Zkopírovat poslední přepis",
-    "copied": "Zkopírováno",
-    "copyUnavailable": "Není k dispozici žádný text přepisu ke zkopírování.",
-    "copyFailed": "Poslední přepis se nepodařilo zkopírovat.",
-    "quitFailed": "Aplikaci Uttr se nepodařilo ukončit."
-  },
   "sidebar": {
     "general": "Obecné",
     "models": "Modely",

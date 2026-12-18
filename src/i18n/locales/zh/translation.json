@@ -7,13 +7,6 @@
     "quit": "退出",
     "cancel": "取消"
   },
-  "desktop": {
-    "copyLatest": "复制最新转录",
-    "copied": "已复制",
-    "copyUnavailable": "没有可复制的转录文本。",
-    "copyFailed": "无法复制最新的转录文本。",
-    "quitFailed": "无法退出 Uttr。"
-  },
   "sidebar": {
     "general": "通用",
     "models": "模型",
