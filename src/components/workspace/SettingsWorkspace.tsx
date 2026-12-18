@@ -8,7 +8,7 @@ export const SettingsWorkspace: React.FC = () => {
   const showDebug = settings?.debug_mode ?? false;
 
   return (
-    <div className="mx-auto w-full max-w-4xl space-y-8">
+    <div className="settings-page mx-auto w-full max-w-4xl space-y-8">
       <GeneralSettings />
       {showDebug && <DebugSettings />}
     </div>

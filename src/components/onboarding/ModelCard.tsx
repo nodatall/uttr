@@ -44,7 +44,7 @@ export type ModelCardStatus =
 
 interface ModelCardProps {
   model: ModelInfo;
-  variant?: "default" | "featured";
+  variant?: "default" | "featured" | "row";
   status?: ModelCardStatus;
   disabled?: boolean;
   className?: string;
@@ -72,14 +72,13 @@ const ModelCard: React.FC<ModelCardProps> = ({
   showRecommended = true,
 }) => {
   const { t } = useTranslation();
+  const isRow = variant === "row";
   const isFeatured = variant === "featured";
   const isClickable =
     status === "available" || status === "active" || status === "downloadable";
 
   // Get translated model name and description
   const displayName = getTranslatedModelName(model, t);
-  const displayDescription = getTranslatedModelDescription(model, t);
-
   const traitLabels = [
     model.speed_score >= 0.78
       ? t("settings.models.traits.lowLatency", { defaultValue: "Low latency" })
@@ -136,7 +135,11 @@ const ModelCard: React.FC<ModelCardProps> = ({
     ? {
         onClick: handleClick,
         onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => {
-          if (e.key === "Enter") handleClick();
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleClick();
+          }
         },
         role: "button",
         tabIndex: 0,
@@ -146,20 +149,39 @@ const ModelCard: React.FC<ModelCardProps> = ({
   return (
     <div
       {...interactiveProps}
-      className={[
-        baseClasses,
-        getVariantClasses(),
-        getInteractiveClasses(),
-        className,
-      ]
-        .filter(Boolean)
-        .join(" ")}
+      aria-pressed={isRow && isClickable ? status === "active" : undefined}
+      aria-disabled={disabled || undefined}
+      className={
+        isRow
+          ? `model-row panel ${className}`
+          : [
+              baseClasses,
+              getVariantClasses(),
+              getInteractiveClasses(),
+              className,
+            ]
+              .filter(Boolean)
+              .join(" ")
+      }
     >
-      <div className="flex w-full items-start justify-between gap-4">
+      <div
+        className={
+          isRow ? "min-w-0" : "flex w-full items-start justify-between gap-4"
+        }
+      >
         <div className="flex flex-col items-start flex-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div
+            className={
+              isRow ? "model-title" : "flex flex-wrap items-center gap-2.5"
+            }
+          >
             <h3
-              className={`text-[17px] font-semibold tracking-tight text-text ${isClickable ? "group-hover:text-white" : ""} transition-colors`}
+              title={isRow ? displayName : undefined}
+              className={
+                isRow
+                  ? "truncate"
+                  : `text-[17px] font-semibold tracking-tight text-text ${isClickable ? "group-hover:text-white" : ""} transition-colors`
+              }
             >
               {displayName}
             </h3>
@@ -167,7 +189,7 @@ const ModelCard: React.FC<ModelCardProps> = ({
               <Badge variant="primary">{t("onboarding.recommended")}</Badge>
             )}
             {status === "active" && (
-              <Badge variant="primary">
+              <Badge variant="primary" className="model-active">
                 <Check className="w-3 h-3 mr-1" />
                 {t("modelSelector.active")}
               </Badge>
@@ -176,7 +198,7 @@ const ModelCard: React.FC<ModelCardProps> = ({
               <Badge variant="secondary">{t("modelSelector.custom")}</Badge>
             )}
             {isCloudModel(model.id) && (
-              <Badge variant="secondary">
+              <Badge variant="secondary" className="model-cloud">
                 <Cloud className="w-3 h-3 mr-1" />
                 {t("settings.models.groq.badge", { defaultValue: "Cloud" })}
               </Badge>
@@ -193,11 +215,13 @@ const ModelCard: React.FC<ModelCardProps> = ({
               </Badge>
             )}
           </div>
-          <p className="mt-1 text-sm leading-relaxed text-text/56">
-            {displayDescription}
-          </p>
+          {!isRow && (
+            <p className="mt-1 text-sm leading-relaxed text-text/56">
+              {getTranslatedModelDescription(model, t)}
+            </p>
+          )}
         </div>
-        {traitLabels.length > 0 && (
+        {!isRow && traitLabels.length > 0 && (
           <div className="hidden shrink-0 gap-2 sm:flex">
             {traitLabels.map((label) => (
               <span
@@ -211,24 +235,33 @@ const ModelCard: React.FC<ModelCardProps> = ({
         )}
       </div>
 
-      <div className="h-px w-full bg-white/7" />
+      {!isRow && <div className="h-px w-full bg-white/7" />}
 
-      <div className="flex min-h-5 w-full flex-wrap items-center gap-3 text-xs text-text/48">
-        {(model.supported_languages.length > 0 ||
-          isLiveDictationModel(model.id)) && (
-          <div
-            className="flex items-center gap-1"
-            title={
-              model.supported_languages.length === 1
-                ? t("modelSelector.capabilities.singleLanguage")
-                : t("modelSelector.capabilities.languageSelection")
-            }
-          >
-            <Globe className="w-3.5 h-3.5" />
-            <span>{getLanguageDisplayText(model.supported_languages, t)}</span>
-          </div>
-        )}
-        {model.supports_translation && (
+      <div
+        className={
+          isRow
+            ? "model-actions text-xs text-mid-gray"
+            : "flex min-h-5 w-full flex-wrap items-center gap-3 text-xs text-text/48"
+        }
+      >
+        {!isRow &&
+          (model.supported_languages.length > 0 ||
+            isLiveDictationModel(model.id)) && (
+            <div
+              className="flex items-center gap-1"
+              title={
+                model.supported_languages.length === 1
+                  ? t("modelSelector.capabilities.singleLanguage")
+                  : t("modelSelector.capabilities.languageSelection")
+              }
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>
+                {getLanguageDisplayText(model.supported_languages, t)}
+              </span>
+            </div>
+          )}
+        {!isRow && model.supports_translation && (
           <div
             className="flex items-center gap-1"
             title={t("modelSelector.capabilities.translation")}
@@ -240,7 +273,9 @@ const ModelCard: React.FC<ModelCardProps> = ({
         {status === "downloadable" && !isCloudModel(model.id) && (
           <span className="ml-auto flex items-center gap-1.5">
             <Download className="w-3.5 h-3.5" />
-            {t("onboarding.download")}
+            <span className={isRow ? "max-[450px]:sr-only" : ""}>
+              {t("onboarding.download")}
+            </span>
             <span>{formatModelSize(Number(model.size_mb))}</span>
           </span>
         )}
@@ -254,10 +289,16 @@ const ModelCard: React.FC<ModelCardProps> = ({
               size="sm"
               onClick={handleDelete}
               title={t("modelSelector.deleteModel", { modelName: displayName })}
-              className="ml-auto flex items-center gap-1.5 text-text/56 hover:text-text"
+              className={
+                isRow
+                  ? "flex items-center gap-1.5 hover:text-text"
+                  : "ml-auto flex items-center gap-1.5 text-text/56 hover:text-text"
+              }
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>{t("common.delete")}</span>
+              <span className={isRow ? "max-[450px]:sr-only" : ""}>
+                {t("common.delete")}
+              </span>
             </Button>
           )}
       </div>
@@ -271,7 +312,7 @@ const ModelCard: React.FC<ModelCardProps> = ({
               style={{ width: `${downloadProgress}%` }}
             />
           </div>
-          <div className="flex items-center justify-between text-xs mt-1">
+          <div className="flex flex-wrap items-center justify-between text-xs mt-1">
             <span className="text-text/50">
               {t("modelSelector.downloading", {
                 percentage: Math.round(downloadProgress),

@@ -143,11 +143,7 @@ export const ModelSelect: React.FC<ModelSelectProps> = React.memo(
     return (
       <div ref={containerRef} className={`relative text-sm ${className}`}>
         <div
-          className={`flex h-10 w-full min-w-0 items-center rounded-md border bg-mid-gray/10 transition-colors duration-150 ${
-            isOpen
-              ? "border-logo-primary bg-logo-primary/20 shadow-[0_0_0_1px_var(--color-logo-primary)]"
-              : "border-mid-gray/80 hover:border-logo-primary hover:bg-logo-primary/12"
-          } ${disabled ? "opacity-50" : ""}`}
+          className={`flex h-10 w-full min-w-0 items-center rounded-md border border-(--rule) bg-(--field) transition-colors duration-150 ${disabled ? "opacity-50" : ""}`}
         >
           <input
             ref={inputRef}

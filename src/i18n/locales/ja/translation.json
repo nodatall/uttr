@@ -184,7 +184,7 @@
         "allLanguages": "すべての言語"
       },
       "noModelsMatch": "このフィルターに一致するモデルがありません。",
-      "yourModels": "ダウンロード済みモデル",
+      "yourModels": "ローカルモデル",
       "availableModels": "ダウンロード可能",
       "eyebrow": "モデルライブラリ",
       "groq": {

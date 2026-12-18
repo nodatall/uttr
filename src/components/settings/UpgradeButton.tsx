@@ -121,9 +121,9 @@ export const UpgradeButton: React.FC = () => {
       type="button"
       onClick={() => void openUpgrade()}
       disabled={isOpening}
-      className="group w-full rounded-xl border border-logo-primary/30 bg-[linear-gradient(135deg,rgba(29,155,100,0.22),rgba(29,155,100,0.08))] px-3 py-2.5 text-left shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] transition hover:border-logo-primary/45 hover:bg-logo-primary/18 disabled:cursor-wait disabled:opacity-60"
+      className="rounded-lg px-[11px] py-2 text-start transition-colors hover:bg-(--control) disabled:cursor-wait disabled:opacity-60"
     >
-      <span className="block text-sm font-semibold text-text">
+      <span className="block text-sm font-medium tracking-[-0.012em] text-text">
         {isOpening
           ? t("sidebar.upgradeOpening", { defaultValue: "Opening..." })
           : checkoutMode === "reactivate"
@@ -134,7 +134,7 @@ export const UpgradeButton: React.FC = () => {
                 defaultValue: "Upgrade to Pro",
               })}
       </span>
-      <span className="mt-0.5 block text-xs leading-4 text-text/52">
+      <span className="mt-1 block text-[12px] leading-[17px] text-mid-gray">
         {t("sidebar.upgradeCaption", {
           defaultValue: "{{status}} - $5/month",
           status: statusText,

@@ -264,7 +264,7 @@ export const GlobalShortcutInput: React.FC<GlobalShortcutInputProps> = ({
     if (variant === "inline") {
       return (
         <div
-          className={`flex w-full flex-col gap-3 rounded-xl border border-white/7 bg-white/[0.02] px-3 py-3 sm:flex-row sm:items-center sm:justify-between ${
+          className={`flex w-full flex-col gap-3 rounded-xl border border-transparent bg-(--surface) px-3 py-3 sm:flex-row sm:items-center sm:justify-between ${
             disabled ? "opacity-50" : ""
           }`}
         >
@@ -342,7 +342,7 @@ export const GlobalShortcutInput: React.FC<GlobalShortcutInputProps> = ({
           className={`rounded-md border px-2 py-1 text-sm font-semibold ${
             disabled
               ? "cursor-not-allowed border-mid-gray/40 bg-mid-gray/5 text-text/40"
-              : "cursor-pointer border-mid-gray/80 bg-mid-gray/10 hover:border-logo-primary hover:bg-logo-primary/10"
+              : "cursor-pointer border-(--rule) bg-(--control) hover:border-logo-primary hover:bg-logo-primary/10"
           }`}
           disabled={disabled}
           onClick={() => {

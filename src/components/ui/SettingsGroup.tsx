@@ -15,16 +15,16 @@ export const SettingsGroup: React.FC<SettingsGroupProps> = ({
     <div className="space-y-3">
       {title && (
         <div className="px-1">
-          <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
-            {title}
-          </h2>
+          <h2 className="section-title">{title}</h2>
           {description && (
-            <p className="mt-1 max-w-2xl text-sm text-text/48">{description}</p>
+            <p className="mt-1 max-w-2xl text-xs text-mid-gray">
+              {description}
+            </p>
           )}
         </div>
       )}
-      <div className="overflow-visible rounded-[18px] border border-white/7 bg-[rgba(255,255,255,0.022)] shadow-[inset_0_1px_0_rgba(255,255,255,0.02)]">
-        <div className="divide-y divide-white/6">{children}</div>
+      <div className="settings-rows divide-y divide-(--rule) border-y border-(--rule)">
+        {children}
       </div>
     </div>
   );

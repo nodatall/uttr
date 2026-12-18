@@ -956,7 +956,7 @@ test.describe("input startup", () => {
     state.useSettingsIpc = true;
     state.cohereDownload = "missing";
     await installBrowserMocks(page, state);
-    await page.setViewportSize({ width: 1200, height: 1000 });
+    await page.setViewportSize({ width: 920, height: 760 });
     await page.goto("/");
     await ready(page);
     await page.getByRole("button", { name: "Models", exact: true }).click();
@@ -964,7 +964,18 @@ test.describe("input startup", () => {
       page.getByRole("button", { name: "API Keys", exact: true }),
     ).toHaveCount(0);
     const cohere = page.getByRole("button", { name: /Cohere Transcribe 2/ });
-    await expect(cohere).toContainText("Recommended");
+    await expect(page.getByRole("heading", { level: 2 })).toHaveText([
+      "Local Models",
+      "Available to Download",
+      "Cloud Models",
+    ]);
+    await expect(cohere).toContainText("Download");
+    await expect(cohere).toContainText("2.5 GB");
+    await expect(cohere).not.toContainText(
+      /Recommended|Low latency|High accuracy/,
+    );
+    await expect(page.getByText("All Languages")).toHaveCount(0);
+    await expect(page.getByText("Active", { exact: true })).toHaveCount(1);
     await page.screenshot({ path: testInfo.outputPath("cohere-download.png") });
     await cohere.click();
     await expect(page.getByText("Downloading 42%")).toBeVisible();
@@ -1176,7 +1187,7 @@ test.describe("full-system audio settings", () => {
         const state = createTestState(false, true);
         state.settings.debug_mode = true;
         state.useSettingsIpc = true;
-        await page.setViewportSize({ width: 1510, height: 1115 });
+        await page.setViewportSize({ width: 920, height: 760 });
         await installBrowserMocks(page, state);
         await page.goto("/");
         const models = page.getByRole("button", {
@@ -1212,10 +1223,20 @@ test.describe("full-system audio settings", () => {
         await keys.click();
         const field = page.getByRole("region", { name: provider });
         const input = field.getByLabel(provider + " API key");
+        const save = field.getByRole("button", { name: "Save key" });
+        const clear = field.getByRole("button", { name: "Clear key" });
+        await expect(input).toHaveAttribute(
+          "placeholder",
+          provider + " API key",
+        );
+        await expect(save).toBeDisabled();
         await input.fill("synthetic-browser-test");
-        await field.getByRole("button", { name: "Save key" }).click();
+        await save.click();
         await expect(input).toHaveValue("");
-        await expect(input).toHaveAttribute("placeholder", "Saved key");
+        await expect(input).toHaveAttribute("placeholder", /^•+$/);
+        await expect(input).not.toBeEditable();
+        await expect(clear).toBeEnabled();
+        await expect(save).toHaveCount(0);
         await field.scrollIntoViewIfNeeded();
         await page.screenshot({
           path: testInfo.outputPath(provider + "-key-saved.png"),
@@ -1225,11 +1246,17 @@ test.describe("full-system audio settings", () => {
 
         await live.click();
         await keys.click();
-        await field.getByRole("button", { name: "Clear key" }).click();
+        await clear.click();
         await expect(input).toHaveAttribute(
           "placeholder",
           provider + " API key",
         );
+        await expect(input).toBeEditable();
+        await expect(save).toBeDisabled();
+        await expect(clear).toHaveCount(0);
+        await page.screenshot({
+          path: testInfo.outputPath(provider + "-key-cleared.png"),
+        });
         await models.click();
         await expect(live).toContainText("Active");
         await page.reload();

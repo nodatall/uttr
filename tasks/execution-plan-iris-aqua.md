@@ -8,8 +8,8 @@ Models sample: [ui-mockup-iris-aqua.html](ui-mockup-iris-aqua.html) · [Implemen
 
 ### 1. History
 
-- [ ] Remove the star from both history lists and the latest-20 note from Transcriptions. Verify Copy and Delete remain accessible.
-- [ ] Make meeting History copy the full raw transcript and saved video path just like meeting detail. Match the tooltip and clipboard for a long, summarized meeting with video and an audio-only meeting. Check that both still open. Missing raw text should report failure without changing the clipboard. Keep ordinary dictation copy unchanged.
+- [x] Remove the star from both history lists and the latest-20 note from Transcriptions. Verify Copy and Delete remain accessible.
+- [x] Make meeting History copy the full raw transcript and saved video path just like meeting detail. Match the tooltip and clipboard for a long, summarized meeting with video and an audio-only meeting. Check that both still open. Missing raw text should report failure without changing the clipboard. Keep ordinary dictation copy unchanged.
 
 ### 2. Main window
 

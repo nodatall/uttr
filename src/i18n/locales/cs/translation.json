@@ -184,7 +184,7 @@
         "allLanguages": "Všechny jazyky"
       },
       "noModelsMatch": "Tomuto filtru neodpovídají žádné modely.",
-      "yourModels": "Stažené modely",
+      "yourModels": "Místní modely",
       "availableModels": "Dostupné ke stažení",
       "eyebrow": "Knihovna modelů",
       "groq": {

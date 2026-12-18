@@ -248,10 +248,8 @@ const SummarySectionView: React.FC<{ section: SummarySection }> = ({
   if (section.key === "current_gist") {
     return (
       <section className="space-y-3">
-        <h3 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/36">
-          {section.title}
-        </h3>
-        <p className="text-base leading-8 text-text/82">
+        <h3 className="section-title">{section.title}</h3>
+        <p className="text-sm leading-[23px] text-(--soft-text)">
           {visibleLines.join(" ").trim() || "No clear gist yet."}
         </p>
       </section>
@@ -260,11 +258,9 @@ const SummarySectionView: React.FC<{ section: SummarySection }> = ({
 
   return (
     <section className="space-y-3">
-      <h3 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/36">
-        {section.title}
-      </h3>
+      <h3 className="section-title">{section.title}</h3>
       {visibleLines.length > 0 ? (
-        <ul className="space-y-4 text-[15px] leading-7 text-text/72">
+        <ul className="space-y-4 text-sm leading-[23px] text-(--soft-text)">
           {visibleLines.map((line) => {
             const occurrence = lineOccurrences.get(line) ?? 0;
             lineOccurrences.set(line, occurrence + 1);
@@ -335,6 +331,39 @@ interface HomeHeaderProps {
   onSelectRecord: () => void;
   onSelectHistory: () => void;
 }
+
+// The ready screen is static. Only a live meeting subscribes to audio levels.
+const idleWavePath = [
+  3, 4, 6, 4, 9, 12, 5, 14, 10, 22, 12, 19, 11, 8, 14, 9, 20, 29, 17, 36, 23,
+  30, 12, 16, 9, 16, 31, 12, 24, 43, 30, 59, 44, 26, 49, 34, 17, 32, 12, 21, 10,
+  14, 26, 19, 37, 45, 24, 30, 15, 24, 18, 12, 8, 17, 9, 12, 7, 9, 5, 8, 4, 5, 3,
+]
+  .map((height, index) => `M${2 + index * 4} ${32 - height / 2}v${height}`)
+  .join(" ");
+
+const IdleWaveform = () => (
+  <svg
+    aria-hidden="true"
+    viewBox="0 0 252 64"
+    className="mx-auto h-[66px] w-[252px] max-w-full"
+  >
+    <defs>
+      <linearGradient id="meeting-wave">
+        <stop stopColor="var(--iris)" stopOpacity="0.23" />
+        <stop offset="28%" stopColor="var(--iris)" />
+        <stop offset="52%" stopColor="var(--color-logo-primary)" />
+        <stop offset="75%" stopColor="var(--aqua)" />
+        <stop offset="100%" stopColor="var(--aqua)" stopOpacity="0.2" />
+      </linearGradient>
+    </defs>
+    <path
+      d={idleWavePath}
+      stroke="url(#meeting-wave)"
+      strokeWidth="2.55"
+      strokeLinecap="round"
+    />
+  </svg>
+);
 
 const MeetingAudioWave: React.FC<{
   active: boolean;
@@ -583,11 +612,11 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
   const { t } = useTranslation();
 
   return (
-    <div className="flex flex-wrap items-end justify-between gap-4">
+    <div className="flex flex-wrap items-center justify-between gap-2.5">
       <div className="min-w-0 space-y-2">
         {showingHistory ? (
           <>
-            <h1 className="text-[28px] font-semibold tracking-tight text-text">
+            <h1 className="page-title">
               {t("workspace.home.meetings", { defaultValue: "Meetings" })}
             </h1>
             {reviewingMeeting && (
@@ -637,14 +666,14 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
             </span>
           </div>
         ) : (
-          <h1 className="text-[28px] font-semibold tracking-tight text-text">
+          <h1 className="page-title">
             {t("workspace.home.recordFullSystem", {
               defaultValue: "Record full system",
             })}
           </h1>
         )}
       </div>
-      <div className="flex flex-wrap items-center justify-end gap-2">
+      <div className="meeting-actions flex flex-wrap items-center justify-end gap-3">
         {!showingHistory && recording ? (
           <Button
             type="button"
@@ -701,7 +730,7 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
           </Button>
         ) : null}
         <fieldset
-          className="flex min-w-[204px] rounded-full border border-white/8 bg-white/[0.025] p-1"
+          className="flex min-w-0 overflow-hidden rounded-lg bg-(--field)"
           aria-label={t("workspace.home.viewToggle", {
             defaultValue: "Meetings view",
           })}
@@ -715,11 +744,6 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
           <button
             type="button"
             onClick={onSelectRecord}
-            className={`flex items-center gap-2 rounded-full px-3 py-1.5 text-sm font-medium transition ${
-              !showingHistory
-                ? "bg-logo-primary/14 text-logo-primary shadow-[inset_0_0_0_1px_rgba(103,215,163,0.18)]"
-                : "text-text/58 hover:bg-white/[0.04] hover:text-text disabled:hover:bg-transparent disabled:hover:text-text/58"
-            }`}
             aria-pressed={!showingHistory}
           >
             <AudioLines className="h-4 w-4" />
@@ -730,11 +754,6 @@ const HomeHeader: React.FC<HomeHeaderProps> = ({
           <button
             type="button"
             onClick={onSelectHistory}
-            className={`flex items-center gap-2 rounded-full px-3 py-1.5 text-sm font-medium transition ${
-              showingHistory
-                ? "bg-logo-primary/14 text-logo-primary shadow-[inset_0_0_0_1px_rgba(103,215,163,0.18)]"
-                : "text-text/58 hover:bg-white/[0.04] hover:text-text disabled:hover:bg-transparent disabled:hover:text-text/58"
-            }`}
             aria-pressed={showingHistory}
           >
             <HistoryIcon className="h-4 w-4" />
@@ -886,14 +905,14 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
 
   return (
     <div className="grid gap-4">
-      <section className="min-h-[320px] rounded-[20px] border border-white/7 bg-white/[0.025] p-6">
+      <section className="panel min-h-[320px] p-6 max-[580px]:min-h-[245px] max-[580px]:p-[18px]">
         {live || complete ? (
           <div className="flex h-full flex-col gap-5">
             <div
               className={`flex flex-wrap items-center gap-3 ${complete ? "justify-end" : "justify-between"}`}
             >
               {live && (
-                <div className="flex items-center gap-2 text-xs uppercase tracking-[0.16em] text-text/35">
+                <div className="section-title flex items-center gap-2">
                   <Activity className="h-4 w-4 text-logo-primary" />
                   <span>
                     {t("workspace.home.liveSummary", {
@@ -955,7 +974,7 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
                 ))}
               </div>
             ) : (
-              <p className="whitespace-pre-wrap text-base leading-8 text-text/76">
+              <p className="whitespace-pre-wrap text-sm leading-[23px] text-(--soft-text)">
                 {sessionBody}
               </p>
             )}
@@ -963,15 +982,9 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
         ) : (
           <div className="grid h-full place-items-center py-8 text-center">
             <div className="max-w-md space-y-4">
-              <div className="mx-auto grid h-14 w-14 place-items-center rounded-full border border-white/10 bg-white/[0.035]">
-                {isStarting ? (
-                  <Activity className="h-7 w-7 text-logo-primary" />
-                ) : (
-                  <AudioLines className="h-7 w-7 text-logo-primary" />
-                )}
-              </div>
+              <IdleWaveform />
               <div className="space-y-2">
-                <h2 className="text-xl font-semibold text-text">
+                <h2 className="text-sm font-medium text-(--soft-text)">
                   {isStarting
                     ? t("workspace.home.startingSession", {
                         defaultValue: "Starting session",
@@ -981,7 +994,7 @@ const SessionSummaryPanel: React.FC<SessionSummaryPanelProps> = ({
                       })}
                 </h2>
                 {isStarting && (
-                  <p className="text-sm leading-6 text-text/52">
+                  <p className="text-sm leading-6 text-mid-gray">
                     {t("workspace.home.startingDescription", {
                       defaultValue:
                         "Preparing system audio and microphone capture.",
@@ -1301,7 +1314,7 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
         }
       }}
     >
-      <div className="flex max-h-[78vh] w-[min(880px,calc(100vw-3rem))] flex-col overflow-hidden rounded-[18px] border border-white/10 bg-[#070d16] shadow-2xl">
+      <div className="flex max-h-[78vh] w-[min(880px,calc(100vw-3rem))] flex-col overflow-hidden rounded-2xl border border-(--rule) bg-background shadow-2xl">
         <div className="flex items-center justify-between gap-4 border-b border-white/8 px-5 py-4">
           <div className="space-y-1">
             <h2
@@ -1317,7 +1330,7 @@ const RawTranscriptDialog: React.FC<RawTranscriptDialogProps> = ({
                   })}
             </h2>
             {rawTranscript && (
-              <p className="text-xs text-text/50">
+              <p className="text-xs text-mid-gray">
                 {playback?.turns.length
                   ? t("workspace.home.seekTranscript", {
                       defaultValue: "Select a line to play from that point.",
