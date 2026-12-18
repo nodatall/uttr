@@ -353,12 +353,62 @@ fn build_wav_bytes(samples: &[f32]) -> Result<Vec<u8>, String> {
     Ok(wav)
 }
 
-pub async fn transcribe_samples_direct(
+async fn read_groq_response(
+    response: reqwest::Response,
+) -> Result<GroqTranscriptionResponse, DirectTranscriptionError> {
+    let provider = DirectTranscriptionProvider::Groq;
+    // Receiving a 2xx status does not guarantee the body arrived. Read it
+    // separately so transport interruptions stay distinct from invalid JSON.
+    let body = response.bytes().await.map_err(|error| {
+        let kind = if error.is_timeout() {
+            DirectTranscriptionErrorKind::Timeout
+        } else {
+            DirectTranscriptionErrorKind::NetworkError
+        };
+        DirectTranscriptionError::new(provider, kind, None, "Failed to receive Groq response.")
+    })?;
+    serde_json::from_slice(&body)
+        .map_err(|_| DirectTranscriptionError::parse(provider, "Failed to parse Groq response."))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GroqLimits {
+    pub daily_requests: Option<u32>,
+    pub retry_at: Option<Instant>,
+}
+
+impl GroqLimits {
+    fn from_response(
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        now: Instant,
+    ) -> Self {
+        // Groq's request counters refer to requests per day. Retry-After
+        // refers to the current 429 and is in seconds, not a reset date.
+        let number = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u32>().ok();
+        let daily_requests = number("x-ratelimit-limit-requests");
+        let retry_at = (status == StatusCode::TOO_MANY_REQUESTS).then(|| {
+            let seconds = number("retry-after").unwrap_or(30).clamp(1, 86_400);
+            log::warn!(
+                "Groq rate limit: retry_after_s={seconds} daily_requests={daily_requests:?} remaining={:?}",
+                number("x-ratelimit-remaining-requests")
+            );
+            now + Duration::from_secs(seconds.into())
+        });
+        Self {
+            daily_requests,
+            retry_at,
+        }
+    }
+}
+
+pub(crate) async fn transcribe_samples_direct(
     api_key: &str,
     model: &str,
     samples: &[f32],
     selected_language: &str,
     translate_to_english: bool,
+    observe_limits: impl FnOnce(GroqLimits),
 ) -> Result<String, DirectTranscriptionError> {
     let provider = DirectTranscriptionProvider::Groq;
     if api_key.trim().is_empty() {
@@ -405,15 +455,17 @@ pub async fn transcribe_samples_direct(
     let request_elapsed = request_started.elapsed();
 
     let status = response.status();
+    observe_limits(GroqLimits::from_response(
+        status,
+        response.headers(),
+        Instant::now(),
+    ));
     if !status.is_success() {
         return Err(DirectTranscriptionError::status(provider, status));
     }
 
     let parse_started = Instant::now();
-    let parsed: GroqTranscriptionResponse = response
-        .json()
-        .await
-        .map_err(|_| DirectTranscriptionError::parse(provider, "Failed to parse Groq response."))?;
+    let parsed = read_groq_response(response).await?;
     let parse_elapsed = parse_started.elapsed();
 
     debug!(
@@ -616,6 +668,45 @@ pub async fn transcribe_samples_with_metadata(
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    #[tokio::test]
+    async fn interrupted_groq_body_is_a_network_failure_but_invalid_json_is_not() {
+        let stream = futures_util::stream::iter([
+            Ok(&b"{\"text\":"[..]),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]);
+        let interrupted = reqwest::Body::wrap_stream(stream);
+        for (body, expected) in [
+            (interrupted, DirectTranscriptionErrorKind::NetworkError),
+            (
+                reqwest::Body::from("{\"text\":"),
+                DirectTranscriptionErrorKind::ParseFailed,
+            ),
+        ] {
+            let response = tauri::http::Response::new(body).into();
+            let failure = read_groq_response(response).await.err().unwrap();
+            assert_eq!(failure.kind(), expected);
+        }
+        let valid = tauri::http::Response::new(r#"{"text":"sample"}"#).into();
+        assert_eq!(read_groq_response(valid).await.unwrap().text, "sample");
+    }
+
+    #[test]
+    fn groq_daily_request_limit_and_retry_deadline_are_distinct() {
+        let now = Instant::now();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-limit-requests", "100".parse().unwrap());
+        headers.insert("x-ratelimit-remaining-requests", "0".parse().unwrap());
+        headers.insert("retry-after", "864".parse().unwrap());
+        let success = GroqLimits::from_response(StatusCode::OK, &headers, now);
+        assert_eq!(success.daily_requests, Some(100));
+        assert_eq!(success.retry_at, None);
+        for (value, wait) in [("864", 864), ("invalid", 30), ("0", 1), ("99000", 86400)] {
+            headers.insert("retry-after", value.parse().unwrap());
+            let limited = GroqLimits::from_response(StatusCode::TOO_MANY_REQUESTS, &headers, now);
+            assert_eq!(limited.retry_at, Some(now + Duration::from_secs(wait)));
+        }
+    }
 
     #[test]
     fn direct_status_errors_are_classified_without_provider_body() {

@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "handy"
-version = "0.1.20"
+version = "0.1.21"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2884,6 +2884,7 @@ dependencies = [
  "rdev 0.5.0-2",
  "regex",
  "reqwest",
+ "ring",
  "rodio",
  "rubato",
  "rusqlite",

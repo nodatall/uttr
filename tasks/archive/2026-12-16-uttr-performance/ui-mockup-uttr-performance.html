@@ -1,0 +1,749 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Uttr · Meetings</title>
+    <link rel="icon" href="data:," />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap"
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+        font-synthesis: none;
+        -webkit-font-smoothing: antialiased;
+        font:
+          15px/24px "Space Grotesk",
+          "Avenir Next",
+          "Segoe UI",
+          sans-serif;
+        color: #e6edf3;
+        background: #0d1117;
+        --text: #e6edf3;
+        --muted: rgb(230 237 243 / 0.52);
+        --green: #67d7a3;
+        --green-fill: #1d9b64;
+        --line: rgb(255 255 255 / 0.07);
+        --surface: rgb(255 255 255 / 0.025);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+      }
+      p,
+      h1,
+      h2,
+      h3,
+      fieldset {
+        margin: 0;
+      }
+      button,
+      select {
+        color: inherit;
+        font: inherit;
+      }
+      button {
+        cursor: pointer;
+      }
+      button:disabled {
+        cursor: default;
+        opacity: 0.5;
+      }
+      :is(button, select, input):focus-visible {
+        outline: 2px solid var(--green);
+        outline-offset: 3px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      .icon {
+        width: 16px;
+        height: 16px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 2;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex: none;
+      }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      .window {
+        height: 100dvh;
+        display: flex;
+        flex-direction: column;
+        background: linear-gradient(
+          180deg,
+          rgb(10 15 25 / 0.985),
+          rgb(6 10 18 / 0.96)
+        );
+      }
+      .shell {
+        display: grid;
+        grid-template-columns: 214px minmax(0, 1fr);
+        gap: 16px;
+        min-height: 0;
+        flex: 1;
+        padding: 4px 20px 20px;
+      }
+      .sidebar {
+        min-width: 0;
+        border: 1px solid rgb(255 255 255 / 0.06);
+        border-radius: 18px;
+        background: rgb(4 9 15 / 0.45);
+        padding: 16px 12px;
+        display: flex;
+        flex-direction: column;
+      }
+      .eyebrow {
+        color: rgb(230 237 243 / 0.35);
+        font-size: 11px;
+        line-height: 16px;
+        font-weight: 500;
+        text-transform: uppercase;
+        letter-spacing: 0.18em;
+      }
+      .brand {
+        padding: 0 8px;
+        margin-bottom: 16px;
+      }
+      .navigation {
+        display: grid;
+        gap: 6px;
+      }
+      .nav-item {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        min-width: 0;
+        padding: 10px 12px;
+        border: 0;
+        border-radius: 12px;
+        background: transparent;
+        color: rgb(230 237 243 / 0.72);
+        text-align: left;
+        font-size: 14px;
+        font-weight: 500;
+        line-height: 18px;
+        white-space: nowrap;
+      }
+      button.nav-item:hover {
+        background: rgb(255 255 255 / 0.04);
+        color: var(--text);
+      }
+      .nav-item::before {
+        content: "";
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        flex: none;
+      }
+      .nav-item .icon {
+        width: 17px;
+        height: 17px;
+      }
+      .nav-item[aria-current="page"] {
+        color: var(--text);
+        background: linear-gradient(
+          90deg,
+          rgb(29 155 100 / 0.2),
+          rgb(29 155 100 / 0.08)
+        );
+        box-shadow: inset 0 0 0 1px rgb(103 215 163 / 0.32);
+      }
+      .nav-item[aria-current="page"] .icon {
+        color: var(--green);
+      }
+      .nav-item[aria-current="page"]::before {
+        background: var(--green);
+        box-shadow: 0 0 10px rgb(103 215 163 / 0.55);
+      }
+      .sidebar-footer {
+        margin-top: auto;
+        display: grid;
+        gap: 6px;
+        border-top: 1px solid var(--line);
+        padding: 16px 8px 0;
+        color: rgb(230 237 243 / 0.48);
+        font-size: 12px;
+        line-height: 16px;
+      }
+      .subscription {
+        padding: 10px 12px;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        background: rgb(255 255 255 / 0.035);
+      }
+      .subscription strong {
+        display: block;
+        margin-bottom: 4px;
+        color: var(--text);
+        font-weight: 600;
+      }
+      .version {
+        color: rgb(230 237 243 / 0.28);
+      }
+      .pane {
+        min-width: 0;
+        overflow: auto;
+        border: 1px solid rgb(255 255 255 / 0.06);
+        border-radius: 20px;
+        background: rgb(5 10 18 / 0.56);
+        box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.03);
+        padding: 26px 24px;
+        scrollbar-width: thin;
+        scrollbar-color: rgb(139 152 173 / 0.45) transparent;
+      }
+      .meetings {
+        width: 100%;
+        max-width: 1024px;
+        margin: 0 auto;
+      }
+      .header {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-end;
+        flex-wrap: wrap;
+        gap: 16px;
+      }
+      .header h1 {
+        font-size: 28px;
+        line-height: 32px;
+        font-weight: 600;
+        letter-spacing: -0.025em;
+      }
+      .header p {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 20px;
+      }
+      .header-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .button,
+      .segment {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        min-height: 32px;
+        border: 1px solid transparent;
+        border-radius: 999px;
+        padding: 6px 12px;
+        line-height: 20px;
+        font-size: 14px;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+      .button {
+        background: rgb(255 255 255 / 0.045);
+        border-color: var(--line);
+      }
+      .button:hover:not(:disabled) {
+        background: rgb(255 255 255 / 0.09);
+      }
+      .start,
+      .stop {
+        border-radius: 12px;
+      }
+      .start {
+        background: rgb(103 215 163 / 0.12);
+        border-color: rgb(103 215 163 / 0.15);
+      }
+      .start:hover {
+        background: rgb(103 215 163 / 0.2);
+      }
+      .segments {
+        display: flex;
+        min-width: 204px;
+        padding: 4px;
+        border: 1px solid rgb(255 255 255 / 0.08);
+        border-radius: 999px;
+        background: var(--surface);
+      }
+      .segment {
+        background: transparent;
+        color: rgb(230 237 243 / 0.58);
+      }
+      .segment[aria-pressed="true"] {
+        background: rgb(103 215 163 / 0.14);
+        color: var(--green);
+        box-shadow: inset 0 0 0 1px rgb(103 215 163 / 0.18);
+      }
+      /* Use the same shell and control spacing as the Meetings preview. */
+      .window {
+        height: calc(100dvh - 42px);
+        min-height: 545px;
+      }
+      .shell {
+        grid-template-columns: 214px minmax(0, 1fr);
+        gap: 15px;
+        padding: 4px 19px 19px;
+      }
+      .pane {
+        padding: 26px 22px;
+      }
+      .sidebar {
+        padding: 18px 11px;
+      }
+      .nav-item {
+        font-size: 13px;
+        gap: 10px;
+      }
+      .navigation {
+        gap: 5px;
+      }
+      .sidebar-footer {
+        font-size: 11px;
+      }
+      .subscription strong {
+        font-size: 13px;
+      }
+      .segment {
+        font-size: 13px;
+        min-height: 30px;
+        padding: 4px 11px;
+      }
+      .button {
+        font-size: 12px;
+        padding: 4px 10px;
+        border-radius: 11px;
+        min-height: 28px;
+      }
+      .button .icon {
+        width: 13px;
+        height: 13px;
+      }
+      .header {
+        align-items: center;
+      }
+      .header h1 {
+        line-height: 30px;
+      }
+      .record .header {
+        margin-top: -15px;
+      }
+      .start {
+        font-size: 13px;
+        padding: 7px 15px;
+      }
+      .clock {
+        font:
+          600 22px "JetBrains Mono",
+          monospace;
+      }
+      .box {
+        margin-top: 18px;
+        padding: 23px;
+        border-radius: 19px;
+        border: 1px solid var(--line);
+        background: var(--surface);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .status {
+        color: var(--green);
+        font-size: 13px;
+        font-weight: 500;
+      }
+      .status:empty {
+        display: none;
+      }
+      #play {
+        margin-left: auto;
+      }
+      .player .icon {
+        fill: currentColor;
+        opacity: 0.85;
+        width: 16px;
+        height: 16px;
+      }
+      .player input::-webkit-slider-runnable-track {
+        background: #20252d;
+        border-radius: 8px;
+        height: 6px;
+      }
+      .player input::-webkit-slider-thumb {
+        margin-top: -4px;
+      }
+      .warning {
+        color: #fcd897;
+      }
+      p,
+      li {
+        line-height: 1.9;
+        color: rgb(230 237 243 / 0.8);
+      }
+      h3 {
+        margin: 24px 0 14px;
+      }
+      ul {
+        margin: 0;
+        padding-left: 17px;
+      }
+      li {
+        padding: 0 0 12px;
+        font-weight: 600;
+      }
+      li::marker {
+        color: var(--green);
+      }
+      .detail {
+        font-weight: 400;
+        margin: 9px 0 0 10px;
+        opacity: 0.8;
+      }
+      .entry {
+        padding: 14px 16px;
+      }
+      .entry p {
+        margin: 6px 0 12px;
+        font-size: 15px;
+        line-height: 26px;
+      }
+      time {
+        font-size: 13px;
+        font-weight: 500;
+        color: #c4cbd2;
+      }
+      .player {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding-top: 10px;
+        border-top: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .player button {
+        border-radius: 50%;
+        width: 35px;
+        height: 35px;
+      }
+      .player input {
+        flex: 1;
+        height: 6px;
+        accent-color: #9ccafa;
+      }
+      .preview {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 15px;
+        height: 42px;
+        font-size: 13px;
+        background: #101722;
+        border-top: 1px solid #26303b;
+      }
+      select {
+        border-radius: 6px;
+        padding: 3px 8px;
+        background: #1b2430;
+        border: 1px solid #394653;
+      }
+      .notice {
+        position: fixed;
+        bottom: 65px;
+        right: 40px;
+        max-width: 350px;
+        background: #0d1117;
+        border: 1px solid #394653;
+        padding: 12px 16px;
+        border-radius: 10px;
+        font-size: 14px;
+        box-shadow: 0 12px 36px #0007;
+      }
+      .notice p {
+        font-size: 13px;
+        line-height: 20px;
+        color: #93a0b3;
+      }
+    </style>
+  </head>
+  <body>
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="0"
+      height="0"
+      aria-hidden="true"
+      style="position: absolute"
+    >
+      <symbol id="i-settings" viewBox="0 0 24 24">
+        <path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z" />
+        <path
+          d="M12 22h-2l-.6-2.5-2-.8-2.2 1.4-2-2 1.4-2.2-.8-2L1.5 13v-2l2.3-.7.8-2-1.4-2.2 2-2 2.2 1.4 2-.8L10 2h4l.6 2.7 2 .8 2.2-1.4 2 2-1.4 2.2.8 2 2.3.7v2l-2.3.7-.8 2 1.4 2.2-2 2-2.2-1.4-2 .8L14 22Z"
+        />
+      </symbol>
+      <symbol id="i-cpu" viewBox="0 0 24 24">
+        <rect x="4" y="4" width="16" height="16" rx="2" />
+        <rect x="9" y="9" width="6" height="6" />
+        <path d="M9 1v3m6-3v3M9 20v3m6-3v3M1 9h3m-3 6h3m16-6h3m-3 6h3" />
+      </symbol>
+      <symbol id="i-key" viewBox="0 0 24 24">
+        <path d="M2 18v4h4v-2h3v-3l3-3a6 6 0 1 0-2-2Z" />
+        <path d="M16 8h.01" />
+      </symbol>
+      <symbol id="i-home" viewBox="0 0 24 24">
+        <path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z" />
+        <path d="M9 21v-7h6v7" />
+      </symbol>
+      <symbol id="i-files" viewBox="0 0 24 24">
+        <path
+          d="M14 2H6a2 2 0 0 0-2 2v4m10-6 6 6m-6-6v6h6m0 0v12a2 2 0 0 1-2 2h-3"
+        />
+        <path d="M3 17v-2a5 5 0 0 1 10 0v2" />
+        <rect x="3" y="16" width="3" height="5" rx="1" />
+        <rect x="10" y="16" width="3" height="5" rx="1" />
+      </symbol>
+      <symbol id="i-history" viewBox="0 0 24 24">
+        <path d="M3 12a9 9 0 1 0 2.5-6.2L3 8m0-5v5h5m4-1v5l3 2" />
+      </symbol>
+      <symbol id="i-audio" viewBox="0 0 24 24">
+        <path d="M2 10v4m4-8v12m4-15v18m4-13v8m4-10v12m4-8v4" />
+      </symbol>
+      <symbol id="i-play" viewBox="0 0 24 24">
+        <path d="M6 4.5v15l13-7.5Z" />
+      </symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24">
+        <rect x="5" y="5" width="14" height="14" rx="2" />
+      </symbol>
+      <symbol id="i-activity" viewBox="0 0 24 24">
+        <path d="M2 12h5l3-8 4 16 3-8h5" />
+      </symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24">
+        <path d="M20 7v5h-5m5 0a8 8 0 1 0-1.7 5" />
+      </symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24">
+        <path d="m6 9 6 6 6-6" />
+      </symbol>
+    </svg>
+    <div class="window">
+      <div class="shell">
+        <aside class="sidebar" aria-label="Uttr">
+          <div class="brand eyebrow">Uttr</div>
+          <nav class="navigation" aria-label="Workspace">
+            <button class="nav-item" type="button" id="nav-settings">
+              <svg class="icon" aria-hidden="true">
+                <use href="#i-settings" /></svg
+              >Settings
+            </button>
+            <span class="nav-item"
+              ><svg class="icon" aria-hidden="true"><use href="#i-cpu" /></svg
+              >Models</span
+            >
+            <span class="nav-item"
+              ><svg class="icon" aria-hidden="true"><use href="#i-key" /></svg
+              >API Keys</span
+            >
+            <button
+              class="nav-item"
+              type="button"
+              id="nav-meetings"
+              aria-current="page"
+            >
+              <svg class="icon" aria-hidden="true"><use href="#i-home" /></svg
+              >Meetings
+            </button>
+            <span class="nav-item"
+              ><svg class="icon" aria-hidden="true"><use href="#i-files" /></svg
+              >Files</span
+            >
+            <span class="nav-item"
+              ><svg class="icon" aria-hidden="true">
+                <use href="#i-history" /></svg
+              >Transcriptions</span
+            >
+          </nav>
+          <div class="sidebar-footer">
+            <div class="subscription">
+              <strong>Manage subscription</strong>Billing, invoices,
+              cancellation
+            </div>
+            <span>Update Checking Disabled</span>
+            <span class="version">v0.1.20</span>
+          </div>
+        </aside>
+        <main class="pane">
+          <div class="meetings record" id="workspace">
+            <header class="header">
+              <span class="clock" id="clock">24:18</span>
+              <h1 id="heading" hidden>Meetings</h1>
+              <div class="header-actions">
+                <span id="start" class="button start"
+                  ><svg class="icon"><use href="#i-play" /></svg>Start</span
+                >
+                <div class="segments" role="group" aria-label="Meetings view">
+                  <button class="segment" id="record" aria-pressed="true">
+                    <svg class="icon"><use href="#i-audio" /></svg>Record
+                  </button>
+                  <button class="segment" id="history" aria-pressed="false">
+                    <svg class="icon"><use href="#i-history" /></svg>History
+                  </button>
+                </div>
+              </div>
+            </header>
+            <section class="box" id="notes">
+              <div class="row">
+                <span class="status" role="status"></span>
+                <button class="button" id="play">
+                  <svg class="icon"><use href="#i-play" /></svg
+                  ><span id="label">Play recording</span>
+                </button>
+              </div>
+              <h3 class="eyebrow">Current gist</h3>
+              <p>
+                The team will test the new checkout on Thursday. The first group
+                will use the mobile version.
+              </p>
+              <h3 class="eyebrow">Key points</h3>
+              <ul>
+                <li>
+                  Start with five customers.
+                  <p class="detail">
+                    Watch where they pause when entering a shipping address.
+                  </p>
+                </li>
+                <li>
+                  Keep the current checkout available.
+                  <p class="detail">
+                    Compare completed orders and support requests on Friday.
+                  </p>
+                </li>
+              </ul>
+            </section>
+            <section class="box entry" id="entry" hidden>
+              <div class="row">
+                <time>Dec 15, 2026 at 03:30 PM</time
+                ><span class="status"></span>
+              </div>
+              <p>
+                The team will test the new checkout on Thursday. The first group
+                will use the mobile version.
+              </p>
+            </section>
+            <div id="player" class="player" hidden>
+              <button class="button" id="toggle" aria-label="Play">
+                <svg class="icon"><use href="#i-play" /></svg>
+              </button>
+              <span id="now">0:00</span
+              ><input
+                type="range"
+                id="seek"
+                aria-label="Audio playback position"
+                min="0"
+                max="1458"
+                value="0"
+              /><span>24:18</span>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+    <aside class="notice" id="notice" hidden>
+      <strong>Using local speech recognition</strong>
+      <p>
+        Groq is unavailable. Speech recognition will run locally for up to 30
+        seconds. Text cleanup is unchanged.
+      </p>
+    </aside>
+    <div class="preview">
+      <label for="state">Preview</label>
+      <select id="state">
+        <option>Audio saved</option>
+        <option>Preparing video</option>
+        <option>Complete</option>
+        <option>Video export failed</option>
+        <option>Local speech recognition</option>
+      </select>
+    </div>
+    <script>
+      const el = (id) => document.getElementById(id);
+      function selectHistory(active) {
+        el("workspace").classList.toggle("record", !active);
+        el("record").setAttribute("aria-pressed", String(!active));
+        el("history").setAttribute("aria-pressed", String(active));
+        el("notes").hidden = el("start").hidden = el("clock").hidden = active;
+        el("heading").hidden = el("entry").hidden = !active;
+        (active ? el("entry") : el("notes")).append(el("player"));
+        el("player").hidden = !active;
+      }
+      function update() {
+        const index = el("state").selectedIndex;
+        document.querySelectorAll(".status").forEach((node) => {
+          node.textContent = [
+            "Audio saved · Finishing transcript",
+            "Audio saved · Preparing video",
+            "",
+            "Video export failed. Audio saved.",
+            "",
+          ][index];
+          node.classList.toggle("warning", index === 3);
+        });
+        el("label").textContent = [
+          "Play recording",
+          "Raw transcript",
+          "Raw transcript and video",
+          "Raw transcript",
+          "Raw transcript",
+        ][index];
+        el("notice").hidden = index !== 4;
+        el("start").hidden = !el("entry").hidden || index === 0;
+      }
+      el("state").onchange = update;
+      el("record").onclick = () => {
+        selectHistory(false);
+        update();
+      };
+      el("history").onclick = () => {
+        selectHistory(true);
+        update();
+      };
+      el("play").onclick = () => {
+        el("player").hidden = !el("player").hidden;
+      };
+      let timer;
+      const seek = el("seek");
+      seek.oninput = () => {
+        el("now").textContent =
+          Math.floor(seek.value / 60) +
+          ":" +
+          String(seek.value % 60).padStart(2, "0");
+      };
+      el("toggle").onclick = () => {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        } else {
+          timer = setInterval(() => {
+            seek.stepUp();
+            seek.oninput();
+            if (seek.value === seek.max) el("toggle").click();
+          }, 1000);
+        }
+        el("toggle").textContent = timer ? "Ⅱ" : "▶";
+        el("toggle").setAttribute("aria-label", timer ? "Pause" : "Play");
+      };
+      selectHistory(false);
+      update();
+    </script>
+  </body>
+</html>

@@ -172,6 +172,7 @@ unsafe extern "C" {
 extern "C" {
     fn uttr_full_system_audio_set_level_callback(
         callback: Option<unsafe extern "C" fn(*const f32, usize)>,
+        active: extern "C" fn() -> c_int,
     );
     fn uttr_full_system_audio_is_supported() -> c_int;
     fn uttr_full_system_audio_preflight_permission() -> c_int;
@@ -221,7 +222,10 @@ where
 
     #[cfg(target_os = "macos")]
     unsafe {
-        uttr_full_system_audio_set_level_callback(Some(live_level_trampoline));
+        extern "C" fn active() -> c_int {
+            crate::overlay::waveform_active(crate::audio_toolkit::audio::Waveform::Meeting).into()
+        }
+        uttr_full_system_audio_set_level_callback(Some(live_level_trampoline), active);
     }
 }
 

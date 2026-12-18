@@ -1,6 +1,6 @@
 [package]
 name = "handy"
-version = "0.1.20"
+version = "0.1.21"
 description = "Uttr"
 authors = ["cjpais"]
 edition = "2021"
@@ -53,6 +53,7 @@ cpal = "0.16.0"
 anyhow = "1.0.95"
 rubato = "0.16.2"
 hound = "3.5.1"
+tempfile = "3"
 log = "0.4.25"
 env_filter = "0.1.0"
 tokio = "1.43.0"
@@ -66,6 +67,7 @@ reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 sha2 = "0.10"
+ring = "0.17"
 aes-gcm = "0.10.3"
 base64 = "0.22"
 rand = "0.8"
@@ -88,6 +90,9 @@ tauri-plugin-dialog = "2"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-autostart = "2.5.1"
@@ -118,9 +123,6 @@ gtk = "0.18"
 tauri-runtime = { git = "https://github.com/cjpais/tauri.git", branch = "handy-2.9.1" }
 tauri-runtime-wry = { git = "https://github.com/cjpais/tauri.git", branch = "handy-2.9.1" }
 tauri-utils = { git = "https://github.com/cjpais/tauri.git", branch = "handy-2.9.1" }
-
-[dev-dependencies]
-tempfile = "3"
 
 [profile.release]
 lto = true

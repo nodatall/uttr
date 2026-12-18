@@ -224,9 +224,13 @@
 
 .recording-overlay.fade-in {
   opacity: 1;
-  transition-duration: 0ms;
+  transition-property: none;
   /* The preloaded panel may not have painted a hidden frame yet. */
   animation: overlay-appear 90ms ease-out;
+}
+
+.recording-overlay.release {
+  transition-duration: 135ms;
 }
 
 .recording-overlay.fn-preview {

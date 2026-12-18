@@ -1,5 +1,6 @@
 //! Exactly one manual commit may be outstanding. The recorder retains the
 //! next segment locally while we await its predecessor's acknowledgement.
+pub(super) mod soniox;
 use crate::managers::transcription::DictationRequestContext;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
@@ -141,6 +142,37 @@ async fn expect_event(
     .map_err(|_| Failure::Timeout(expected))?
 }
 
+async fn connect_socket(endpoint: &str, header_name: &'static str, value: &str) -> Result<Socket> {
+    let mut request = endpoint
+        .into_client_request()
+        .map_err(|_| Failure::Connection)?;
+    let mut header: tokio_tungstenite::tungstenite::http::HeaderValue =
+        value.parse().map_err(|_| Failure::Authentication)?;
+    header.set_sensitive(true);
+    request.headers_mut().insert(header_name, header);
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(256 * 1024))
+        .max_message_size(Some(256 * 1024));
+    let (socket, _) = timeout(
+        CONNECT_WAIT,
+        connect_async_with_config(request, Some(config), true),
+    )
+    .await
+    .map_err(|_| Failure::Timeout("websocket_handshake"))?
+    .map_err(Failure::handshake)?;
+    Ok(socket)
+}
+
+fn pcm_bytes(samples: &[f32], padding: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity((samples.len() + padding) * 2);
+    for sample in samples {
+        let pcm = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        bytes.extend_from_slice(&pcm.to_le_bytes());
+    }
+    bytes.resize(bytes.len() + padding * 2, 0);
+    bytes
+}
+
 struct Stream<'a> {
     socket: Socket,
     context: Option<&'a DictationRequestContext>,
@@ -158,23 +190,7 @@ impl<'a> Stream<'a> {
         key: &str,
         context: Option<&'a DictationRequestContext>,
     ) -> Result<Self> {
-        let mut request = endpoint
-            .into_client_request()
-            .map_err(|_| Failure::Connection)?;
-        let mut header: tokio_tungstenite::tungstenite::http::HeaderValue =
-            key.parse().map_err(|_| Failure::Authentication)?;
-        header.set_sensitive(true);
-        request.headers_mut().insert("xi-api-key", header);
-        let config = WebSocketConfig::default()
-            .max_frame_size(Some(256 * 1024))
-            .max_message_size(Some(256 * 1024));
-        let (mut socket, _) = timeout(
-            CONNECT_WAIT,
-            connect_async_with_config(request, Some(config), true),
-        )
-        .await
-        .map_err(|_| Failure::Timeout("websocket_handshake"))?
-        .map_err(Failure::handshake)?;
+        let mut socket = connect_socket(endpoint, "xi-api-key", key).await?;
         let started = expect_event(&mut socket, "session_started", CONNECT_WAIT).await?;
         if started.config.is_some_and(|config| {
             config
@@ -202,12 +218,7 @@ impl<'a> Stream<'a> {
     }
 
     async fn send(&mut self, samples: &[f32], padding: usize, commit: bool) -> Result<()> {
-        let mut bytes = Vec::with_capacity((samples.len() + padding) * 2);
-        for sample in samples {
-            let pcm = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
-            bytes.extend_from_slice(&pcm.to_le_bytes());
-        }
-        bytes.resize(bytes.len() + padding * 2, 0);
+        let bytes = pcm_bytes(samples, padding);
         let payload = json!({"message_type": "input_audio_chunk", "audio_base_64": STANDARD.encode(bytes), "sample_rate": RATE, "commit": commit});
         // A write error can occur after the server received a commit.
         self.commit_attempted |= commit;
@@ -222,7 +233,7 @@ impl<'a> Stream<'a> {
         self.offset += samples.len();
         self.uncommitted += samples.len() + padding;
         if let Some(context) = self.context.filter(|_| !samples.is_empty()) {
-            context.record_scribe_write(samples.len());
+            context.record_live_write(samples.len());
         }
         if commit {
             let event = expect_event(&mut self.socket, "committed_transcript", ACK_WAIT).await?;

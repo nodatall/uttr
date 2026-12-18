@@ -161,7 +161,7 @@ final class MeetingVideo {
 
     // Only called on a blocking worker. Encode the WAV as AAC and copy the
     // compressed video unchanged. Never replace the source on an export failure.
-    static func mux(folder: URL, audio: URL) -> Bool {
+    static func mux(folder: URL, audio: URL, cancelled: () -> Bool) -> Bool {
         let capture = folder.appendingPathComponent("screen.mov")
         let sound = folder.appendingPathComponent("\(UUID().uuidString).m4a")
         let temporary = folder.appendingPathComponent("\(UUID().uuidString).mp4")
@@ -182,7 +182,7 @@ final class MeetingVideo {
             else { return false }
             try destination.insertTimeRange(track.timeRange, of: track, at: track.timeRange.start)
             guard export(AVURLAsset(url: audio), preset: AVAssetExportPresetAppleM4A,
-                         to: sound, type: .m4a) else { return false }
+                         to: sound, type: .m4a, cancelled: cancelled) else { return false }
             let encoded = AVURLAsset(url: sound)
             guard let audioTrack = encoded.tracks(withMediaType: .audio).first,
                   let audioDestination = composition.addMutableTrack(
@@ -201,25 +201,32 @@ final class MeetingVideo {
                                            toDuration: extra)
             }
             guard export(composition, preset: AVAssetExportPresetPassthrough,
-                         to: temporary, type: .mp4) else { return false }
+                         to: temporary, type: .mp4, cancelled: cancelled) else { return false }
             let movie = AVURLAsset(url: temporary)
-            guard movie.isPlayable, !movie.tracks(withMediaType: .video).isEmpty,
+            guard !cancelled(), movie.isPlayable, !movie.tracks(withMediaType: .video).isEmpty,
                   !movie.tracks(withMediaType: .audio).isEmpty else { return false }
             try files.moveItem(at: temporary, to: output)
-            try? files.removeItem(at: capture)
             return true
         } catch {
             return false
         }
     }
 
-    private static func export(_ asset: AVAsset, preset: String, to url: URL, type: AVFileType) -> Bool {
+    private static func export(_ asset: AVAsset, preset: String, to url: URL,
+                               type: AVFileType, cancelled: () -> Bool) -> Bool {
+        guard !cancelled() else { return false }
         guard let exporter = AVAssetExportSession(asset: asset, presetName: preset) else { return false }
         exporter.outputURL = url
         exporter.outputFileType = type
         let finished = DispatchSemaphore(value: 0)
         exporter.exportAsynchronously { finished.signal() }
-        finished.wait()
+        while finished.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+            if cancelled() {
+                exporter.cancelExport()
+                finished.wait()
+                return false
+            }
+        }
         return exporter.status == .completed
     }
 }
@@ -509,11 +516,14 @@ public func uttrMeetingScreenClose(_ handle: UnsafeMutableRawPointer) {
 }
 
 @_cdecl("uttr_meeting_screen_mux")
-public func uttrMeetingScreenMux(_ folder: UnsafePointer<CChar>, _ audio: UnsafePointer<CChar>) -> Bool {
+public func uttrMeetingScreenMux(
+    _ folder: UnsafePointer<CChar>, _ audio: UnsafePointer<CChar>,
+    _ cancelled: @convention(c) (UInt) -> Bool, _ context: UInt
+) -> Bool {
     if #available(macOS 15.0, *) {
         return MeetingVideo.mux(
             folder: URL(fileURLWithPath: String(cString: folder), isDirectory: true),
-            audio: URL(fileURLWithPath: String(cString: audio)))
+            audio: URL(fileURLWithPath: String(cString: audio)), cancelled: { cancelled(context) })
     }
     return false
 }

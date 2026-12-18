@@ -41,6 +41,12 @@
     "subtitle": "Para comenzar, elige un modelo de transcripción",
     "recommended": "Recomendado",
     "download": "Descargar",
+    "setupTitle": "Configurar el dictado",
+    "setupDescription": "Cohere es el modelo predeterminado en este Mac. Descarga un modelo una sola vez para transcribir voz en tu dispositivo.",
+    "downloadAndUse": "Descargar y usar {{model}}",
+    "useModel": "Usar {{model}}",
+    "useCloud": "Usar Groq en la nube en su lugar",
+    "installingCohere": "Instalando Cohere en este Mac…",
     "downloading": "Descargando...",
     "customModelDescription": "Sin soporte oficial",
     "downloadFailed": "La descarga falló. Por favor, inténtalo de nuevo.",
@@ -117,7 +123,9 @@
       "granted": "Concedido",
       "waiting": "Esperando...",
       "allGranted": "¡Todo listo!",
+      "retry": "Volver a intentarlo",
       "errors": {
+        "startupFailed": "Uttr no pudo iniciar el dictado. Revisa los permisos y vuelve a intentarlo.",
         "checkFailed": "Error al verificar permisos. Por favor, inténtalo de nuevo.",
         "requestFailed": "Error al solicitar permiso. Por favor, inténtalo de nuevo."
       },

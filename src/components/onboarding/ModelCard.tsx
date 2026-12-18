@@ -9,7 +9,7 @@ import {
   Loader2,
   Trash2,
 } from "lucide-react";
-import { isCloudModel, SCRIBE_LIVE_MODEL_ID } from "@/lib/constants/models";
+import { isCloudModel, isLiveDictationModel } from "@/lib/constants/models";
 import type { ModelInfo } from "@/bindings";
 import { formatModelSize } from "../../lib/utils/format";
 import {
@@ -33,9 +33,6 @@ const getLanguageDisplayText = (
   }
   return t("modelSelector.capabilities.multiLanguage");
 };
-
-const isDefaultLocalModel = (model: ModelInfo): boolean =>
-  model.id === "parakeet-tdt-0.6b-v3";
 
 export type ModelCardStatus =
   | "downloadable"
@@ -184,7 +181,7 @@ const ModelCard: React.FC<ModelCardProps> = ({
                 {t("settings.models.groq.badge", { defaultValue: "Cloud" })}
               </Badge>
             )}
-            {isDefaultLocalModel(model) && (
+            {!isCloudModel(model.id) && (
               <Badge variant="secondary">
                 {t("settings.models.localBadge", { defaultValue: "Local" })}
               </Badge>
@@ -218,7 +215,7 @@ const ModelCard: React.FC<ModelCardProps> = ({
 
       <div className="flex min-h-5 w-full flex-wrap items-center gap-3 text-xs text-text/48">
         {(model.supported_languages.length > 0 ||
-          model.id === SCRIBE_LIVE_MODEL_ID) && (
+          isLiveDictationModel(model.id)) && (
           <div
             className="flex items-center gap-1"
             title={
@@ -243,10 +240,13 @@ const ModelCard: React.FC<ModelCardProps> = ({
         {status === "downloadable" && !isCloudModel(model.id) && (
           <span className="ml-auto flex items-center gap-1.5">
             <Download className="w-3.5 h-3.5" />
+            {t("onboarding.download")}
             <span>{formatModelSize(Number(model.size_mb))}</span>
           </span>
         )}
         {onDelete &&
+          (model.engine_type !== "Cohere" ||
+            (model.url && status === "available")) &&
           !isCloudModel(model.id) &&
           (status === "available" || status === "active") && (
             <Button
@@ -309,7 +309,9 @@ const ModelCard: React.FC<ModelCardProps> = ({
             <div className="h-full bg-logo-primary rounded-full animate-pulse w-full" />
           </div>
           <p className="text-xs text-text/50 mt-1">
-            {t("modelSelector.extractingGeneric")}
+            {model.engine_type === "Cohere"
+              ? t("onboarding.installingCohere")
+              : t("modelSelector.extractingGeneric")}
           </p>
         </div>
       )}

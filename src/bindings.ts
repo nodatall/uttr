@@ -418,6 +418,9 @@ async getAppDirPath() : Promise<Result<string, string>> {
 async logFrontendStartup(message: string) : Promise<void> {
     await TAURI_INVOKE("log_frontend_startup", { message });
 },
+async getAppLanguage() : Promise<string> {
+    return await TAURI_INVOKE("get_app_language");
+},
 async getAppSettings() : Promise<Result<AppSettings, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_app_settings") };
@@ -553,26 +556,9 @@ async setDevInstallAccessOverride(mode: string) : Promise<Result<InstallAccessSn
 async checkAppleIntelligenceAvailable() : Promise<boolean> {
     return await TAURI_INVOKE("check_apple_intelligence_available");
 },
-/**
- * Try to initialize Enigo (keyboard/mouse simulation).
- * On macOS, this will return an error if accessibility permissions are not granted.
- */
-async initializeEnigo() : Promise<Result<null, string>> {
+async initializeInput() : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("initialize_enigo") };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
-/**
- * Initialize keyboard shortcuts.
- * On macOS, this should be called after accessibility permissions are granted.
- * This is idempotent - calling it multiple times is safe.
- */
-async initializeShortcuts() : Promise<Result<null, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("initialize_shortcuts") };
+    return { status: "ok", data: await TAURI_INVOKE("initialize_input") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -829,9 +815,25 @@ async transcribeAudioFile(path: string) : Promise<Result<FileTranscriptionResult
     else return { status: "error", error: e  as any };
 }
 },
-async getHistoryEntries() : Promise<Result<HistoryEntry[], string>> {
+async getDictationHistory() : Promise<Result<HistoryPreview[], string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("get_history_entries") };
+    return { status: "ok", data: await TAURI_INVOKE("get_dictation_history") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getMeetingHistory(cursor: HistoryCursor | null) : Promise<Result<MeetingPage, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_meeting_history", { cursor }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getHistoryEntry(id: number) : Promise<Result<HistoryEntry | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_history_entry", { id }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -907,7 +909,7 @@ async isLaptop() : Promise<Result<boolean, string>> {
 /** user-defined types **/
 
 export type AccessState = "blocked" | "trialing" | "subscribed"
-export type AppSettings = { bindings: Partial<{ [key in string]: ShortcutBinding }>; push_to_talk: boolean; audio_feedback: boolean; record_full_system_audio?: boolean; audio_feedback_volume?: number; sound_theme?: SoundTheme; start_hidden?: boolean; autostart_enabled?: boolean; update_checks_enabled?: boolean; selected_model?: string; selected_model_is_explicit?: boolean; scribe_live_dictation?: boolean; onboarding_completed?: boolean; install_id?: string; device_fingerprint_hash?: string; install_token?: string; anonymous_trial_state?: TrialState; access_state?: AccessState; entitlement_state?: EntitlementState; byok_enabled?: boolean; byok_validation_state?: ByokValidationState; always_on_microphone?: boolean; selected_microphone?: string | null; clamshell_microphone?: string | null; selected_output_device?: string | null; translate_to_english?: boolean; selected_language?: string; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; custom_vocabulary_terms?: string[]; edit_mode_enabled?: boolean; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_models?: Partial<{ [key in string]: string }>; post_process_timeout_secs?: number; post_process_cleaning_prompt_preset?: CleaningPromptPreset; post_process_preset_migrated?: boolean; post_process_system_prompt?: string; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; incremental_transcription_enabled?: boolean; keyboard_implementation?: KeyboardImplementation; show_tray_icon?: boolean; paste_delay_ms?: number; typing_tool?: TypingTool; file_transcription_history?: SavedFileTranscription[] }
+export type AppSettings = { bindings: Partial<{ [key in string]: ShortcutBinding }>; push_to_talk: boolean; audio_feedback: boolean; record_full_system_audio?: boolean; audio_feedback_volume?: number; sound_theme?: SoundTheme; start_hidden?: boolean; autostart_enabled?: boolean; update_checks_enabled?: boolean; selected_model?: string; selected_model_is_explicit?: boolean; scribe_live_dictation?: boolean; soniox_live_dictation?: boolean; onboarding_completed?: boolean; install_id?: string; device_fingerprint_hash?: string; install_token?: string; anonymous_trial_state?: TrialState; access_state?: AccessState; entitlement_state?: EntitlementState; byok_enabled?: boolean; byok_validation_state?: ByokValidationState; always_on_microphone?: boolean; selected_microphone?: string | null; clamshell_microphone?: string | null; selected_output_device?: string | null; translate_to_english?: boolean; selected_language?: string; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; custom_vocabulary_terms?: string[]; edit_mode_enabled?: boolean; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_models?: Partial<{ [key in string]: string }>; post_process_timeout_secs?: number; post_process_cleaning_prompt_preset?: CleaningPromptPreset; post_process_preset_migrated?: boolean; post_process_system_prompt?: string; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; incremental_transcription_enabled?: boolean; keyboard_implementation?: KeyboardImplementation; show_tray_icon?: boolean; paste_delay_ms?: number; typing_tool?: TypingTool; file_transcription_history?: SavedFileTranscription[] }
 export type AskSelectionMessage = { role: string; text: string; pending: boolean }
 export type AskSelectionPayload = { state: string; text: string | null; selectedText: string | null; error: string | null; sessionId: number | null; messages: AskSelectionMessage[] }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
@@ -918,13 +920,15 @@ export type ClaimTokenResult = { claim_token: string; claim_url: string; expires
 export type CleaningPromptPreset = "strict" | "nuanced" | "custom"
 export type ClipboardHandling = "dont_modify" | "copy_to_clipboard"
 export type CustomSounds = { start: boolean; stop: boolean }
-export type EngineType = "Whisper" | "Parakeet" | "Moonshine" | "MoonshineStreaming" | "SenseVoice"
+export type EngineType = "Whisper" | "Parakeet" | "Cohere" | "Moonshine" | "MoonshineStreaming" | "SenseVoice"
 export type EntitlementState = "inactive" | "active" | "past_due" | "canceled" | "expired"
 export type FileTranscriptionResult = { file_name: string; transcription_text: string; post_processed_text: string | null }
 export type FullSystemAudioReadinessStatus = { supported: boolean; ready: boolean; screen_recording_permission_granted: boolean | null; reason: string | null }
 export type FullSystemAudioSupportStatus = { supported: boolean; reason: string | null }
 export type FullSystemAudioToggleResult = { requested_enabled: boolean; stored_enabled: boolean; support: FullSystemAudioSupportStatus; readiness: FullSystemAudioReadinessStatus; error: string | null }
-export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; recording_source: string; has_video: boolean }
+export type HistoryCursor = { timestamp: number; id: number }
+export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; recording_source: string; meeting: MeetingStatus | null }
+export type HistoryPreview = { id: number; file_name: string; timestamp: number; saved: boolean; display_text: string; meeting: MeetingStatus | null }
 /**
  * Result of changing keyboard implementation
  */
@@ -938,7 +942,10 @@ export type KeyboardImplementation = "tauri" | "handy_keys"
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
 export type MeetingDisplay = { id: number; name: string; thumbnail: string | null }
 export type MeetingFeedStatus = { folder: string | null; screen: ScreenStatus }
+export type MeetingPage = { entries: HistoryPreview[]; next: HistoryCursor | null }
+export type MeetingPart = "ready" | "unavailable" | "pending" | "failed" | "interrupted"
 export type MeetingPlayback = { video_path: string | null; audio_path: string | null; turns: MeetingTurn[] }
+export type MeetingStatus = { audio: MeetingPart; transcript: MeetingPart; summary: MeetingPart; video: MeetingPart }
 export type MeetingTurn = { source: string; start_ms: number; end_ms: number; approximate: boolean; text: string }
 export type ModelInfo = { id: string; name: string; description: string; filename: string; url: string | null; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; is_custom: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }

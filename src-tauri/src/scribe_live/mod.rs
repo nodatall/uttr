@@ -26,6 +26,32 @@ use tokio::{
 };
 use wire::{Failure, ReadAudio};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provider {
+    ElevenLabs,
+    Soniox,
+}
+
+impl Provider {
+    fn error(self, failure: Failure) -> anyhow::Error {
+        if self == Self::ElevenLabs {
+            return ProviderFailure::ElevenLabs(failure.message()).into();
+        }
+        // Keep a Soniox trial on the selected provider. Only a user model
+        // change should send the recording to another transcription service.
+        anyhow::anyhow!(match failure {
+            Failure::MissingKey => "Add your Soniox key in API Keys to use live dictation.",
+            Failure::CredentialStore => "Uttr could not read the Soniox API key.",
+            Failure::Authentication => "Soniox rejected the API key. Check it in API Keys.",
+            Failure::Quota => "Soniox reached a usage or rate limit.",
+            Failure::Timeout(_) => "Soniox timed out.",
+            Failure::Connection => "Uttr lost the connection to Soniox.",
+            Failure::Coverage => "Soniox could not confirm the full recording.",
+            Failure::Provider => "Soniox could not transcribe this recording.",
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum LiveGate {
     Open,
@@ -52,6 +78,7 @@ struct Slot {
 static SESSIONS: Lazy<Mutex<HashMap<u64, Slot>>> = Lazy::new(Default::default);
 
 pub(crate) struct Session {
+    provider: Provider,
     gate: Arc<Mutex<LiveGate>>,
     recording_start: Instant,
     finish: Option<oneshot::Sender<Vec<f32>>>,
@@ -65,6 +92,10 @@ impl Drop for Session {
 }
 
 impl Session {
+    pub(crate) fn is_soniox(&self) -> bool {
+        self.provider == Provider::Soniox
+    }
+
     fn freeze_gate(&self, operation: u64) {
         let mut gate = self.gate.lock().unwrap();
         if gate.admitted(self.recording_start) {
@@ -73,13 +104,13 @@ impl Session {
         }
         if let LiveGate::Fn(Some(press)) = &*gate {
             if let Some(hold) = press.verified_at_release(self.recording_start) {
-                log::debug!("Scribe Fn hold verified on release operation={operation}");
+                log::debug!("Live Fn hold verified on release operation={operation}");
                 *gate = LiveGate::VerifiedAtRelease(hold);
                 return;
             }
             press.log_unverified(operation);
         } else {
-            log::debug!("Scribe Fn input witness missing operation={operation}");
+            log::debug!("Live Fn input witness missing operation={operation}");
         }
         *gate = LiveGate::Fn(None);
     }
@@ -97,7 +128,7 @@ impl Session {
             let recovered = matches!(&*gate, LiveGate::VerifiedAtRelease(_));
             if !recovered && !gate.admitted(self.recording_start) {
                 return Err(anyhow::anyhow!(
-                    "Uttr couldn't verify the Fn hold for Scribe. Try the dictation again."
+                    "Uttr couldn't verify the Fn hold for live dictation. Try the dictation again."
                 ));
             }
             if let Some(finish) = self.finish.take() {
@@ -115,8 +146,8 @@ impl Session {
             .and_then(|joined| joined.map_err(|_| Failure::Connection))
             .and_then(|result| result);
         result.map_err(|reason| {
-            log::warn!("Scribe finalization failed: {reason:?}");
-            anyhow::Error::new(ProviderFailure::ElevenLabs(reason.message()))
+            log::warn!("{:?} finalization failed: {reason:?}", self.provider);
+            self.provider.error(reason)
         })
     }
 }
@@ -132,25 +163,32 @@ pub(crate) fn start(
     context: DictationRequestContext,
 ) {
     let app = app.clone();
-    spawn_session(
+    let provider = if settings.soniox_live_dictation {
+        Provider::Soniox
+    } else {
+        Provider::ElevenLabs
+    };
+    spawn_live_session(
+        provider,
         operation,
         gate,
         recording_start,
         move |receive| async move {
-            let mut endpoint = wire::ENDPOINT.to_string();
-            if let Some(lang) = groq_client::normalize_language(&settings.selected_language)
+            let language = groq_client::normalize_language(&settings.selected_language)
                 .and_then(|code| code.split('-').next())
                 .filter(|code| {
                     (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase())
                 })
-            {
-                endpoint.push_str("&language_code=");
-                endpoint.push_str(lang);
-            }
+                .map(str::to_owned);
             let key_lookup = timeout(
                 wire::CONNECT_WAIT,
-                tokio::task::spawn_blocking(move || {
-                    byok_secrets::load_elevenlabs_api_key(&app, &settings)
+                tokio::task::spawn_blocking(move || match provider {
+                    Provider::ElevenLabs => byok_secrets::load_elevenlabs_api_key(&app, &settings),
+                    Provider::Soniox => byok_secrets::load_provider_api_key(
+                        &app,
+                        &settings,
+                        byok_secrets::SONIOX_SECRET_KEY,
+                    ),
                 }),
             )
             .await
@@ -160,10 +198,30 @@ pub(crate) fn start(
             let read: ReadAudio = Arc::new(move |offset| {
                 rm.read_dictation_samples(&binding, operation, offset, wire::MAX_PENDING)
             });
-            let result = wire::run(&endpoint, &key, read, receive, Some(&context)).await;
+            let result = match provider {
+                Provider::Soniox => {
+                    wire::soniox::run(
+                        wire::soniox::ENDPOINT,
+                        &key,
+                        language.as_deref(),
+                        read,
+                        receive,
+                        &context,
+                    )
+                    .await
+                }
+                Provider::ElevenLabs => {
+                    let mut endpoint = wire::ENDPOINT.to_string();
+                    if let Some(lang) = language {
+                        endpoint.push_str("&language_code=");
+                        endpoint.push_str(&lang);
+                    }
+                    wire::run(&endpoint, &key, read, receive, Some(&context)).await
+                }
+            };
             if let Ok(text) = &result {
                 log::debug!(
-                    "Scribe finished operation={operation} empty={}",
+                    "{provider:?} finished operation={operation} empty={}",
                     text.is_empty()
                 );
             }
@@ -193,8 +251,28 @@ fn unreadable_key_store_is_distinct_from_a_missing_key() {
     assert!(!Failure::CredentialStore.message().contains("private"));
 }
 
+#[cfg(test)]
 fn spawn_session<F, Fut>(operation: u64, gate: LiveGate, recording_start: Instant, connect: F)
 where
+    F: FnOnce(oneshot::Receiver<Vec<f32>>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = wire::Result<String>> + Send,
+{
+    spawn_live_session(
+        Provider::ElevenLabs,
+        operation,
+        gate,
+        recording_start,
+        connect,
+    )
+}
+
+fn spawn_live_session<F, Fut>(
+    provider: Provider,
+    operation: u64,
+    gate: LiveGate,
+    recording_start: Instant,
+    connect: F,
+) where
     F: FnOnce(oneshot::Receiver<Vec<f32>>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = wire::Result<String>> + Send,
 {
@@ -217,11 +295,12 @@ where
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        log::debug!("Scribe input admitted operation={operation}");
+        log::debug!("{provider:?} input admitted operation={operation}");
         connect(receive).await
     });
     let abort = worker.abort_handle();
     let session = Session {
+        provider,
         gate,
         recording_start,
         finish: Some(finish),

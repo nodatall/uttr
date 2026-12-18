@@ -1,3 +1,4 @@
+use super::release_tail::ReleaseTail;
 use ndarray::{Array1, Array2, Array3};
 use ort::{session::builder::GraphOptimizationLevel, value::Value};
 use std::{
@@ -7,7 +8,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, SyncSender},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -59,6 +60,9 @@ struct Session {
     invalid: AtomicBool,
     invalid_reason: AtomicU8,
     loaded: AtomicBool,
+    local_fn: AtomicBool,
+    fn_tail: OnceLock<Mutex<ReleaseTail>>,
+    released_early: AtomicBool,
     finish_requested: AtomicBool,
     finish_readiness: Mutex<Option<FinishReadiness>>,
     completion: watch::Sender<Completion>,
@@ -83,12 +87,73 @@ pub struct DictationAnalysis {
 }
 
 impl DictationAnalysis {
+    #[cfg(test)]
+    pub(crate) fn test_unarmed() -> Self {
+        // Keep the observer queue open for Begin, without a background model.
+        let (tx, _rx) = mpsc::sync_channel(1);
+        SpeechObserver { tx }.begin("transcribe", 42)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_local_fn() -> Self {
+        let analysis = Self::test_unarmed();
+        analysis.enable_local_fn();
+        analysis
+    }
+
     pub(crate) fn binding_matches(&self, binding_id: &str) -> bool {
         self.session.binding_id == binding_id
     }
 
     pub fn matches(&self, binding_id: &str, operation_id: u64) -> bool {
         self.session.binding_id == binding_id && self.session.operation_id == operation_id
+    }
+
+    pub(crate) fn enable_local_fn(&self) {
+        self.session.local_fn.store(true, Ordering::Release);
+    }
+
+    fn valid_local_fn(&self) -> bool {
+        self.session.local_fn.load(Ordering::Acquire)
+            && !self.session.invalid.load(Ordering::Acquire)
+            && !self.session.finish_requested.load(Ordering::Acquire)
+    }
+
+    // Arm at most once per operation. A re-press or a replaced session cannot
+    // reuse evidence from the preceding key-up.
+    pub(crate) fn arm_fn_tail(&self, released_ns: u64) -> bool {
+        self.valid_local_fn()
+            && self
+                .session
+                .fn_tail
+                .set(Mutex::new(ReleaseTail::new(released_ns)))
+                .is_ok()
+    }
+
+    pub(crate) fn observe_fn_tail(&self, packet: &super::MonoPacket) {
+        if let Some(tail) = self.session.fn_tail.get() {
+            if let Ok(mut tail) = tail.try_lock() {
+                tail.push(packet);
+            }
+        }
+    }
+
+    pub(crate) fn try_early_fn_release(&self, now_ns: u64) -> bool {
+        let quiet = self
+            .session
+            .fn_tail
+            .get()
+            .and_then(|tail| tail.try_lock().ok())
+            .is_some_and(|mut tail| tail.quiet(now_ns));
+        if !quiet || !self.valid_local_fn() {
+            return false;
+        }
+        self.session.released_early.store(true, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn released_early(&self) -> bool {
+        self.session.released_early.load(Ordering::Acquire)
     }
 
     pub fn invalidate(&self) {
@@ -254,6 +319,9 @@ impl SpeechObserver {
                 invalid: AtomicBool::new(false),
                 invalid_reason: AtomicU8::new(0),
                 loaded: AtomicBool::new(false),
+                local_fn: AtomicBool::new(false),
+                fn_tail: OnceLock::new(),
+                released_early: AtomicBool::new(false),
                 finish_requested: AtomicBool::new(false),
                 finish_readiness: Mutex::new(None),
                 completion,

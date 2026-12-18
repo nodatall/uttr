@@ -41,6 +41,12 @@
     "subtitle": "请选择一个转录模型以开始使用",
     "recommended": "推荐",
     "download": "下载",
+    "setupTitle": "设置听写",
+    "setupDescription": "这台 Mac 默认使用 Cohere。只需下载一次模型，即可在设备上将语音转为文字。",
+    "downloadAndUse": "下载并使用 {{model}}",
+    "useModel": "使用 {{model}}",
+    "useCloud": "改用云端的 Groq",
+    "installingCohere": "正在这台 Mac 上安装 Cohere…",
     "downloading": "下载中...",
     "customModelDescription": "非官方支持",
     "downloadFailed": "下载失败。请重试。",
@@ -117,7 +123,9 @@
       "granted": "已授予",
       "waiting": "等待中...",
       "allGranted": "全部完成！",
+      "retry": "重试",
       "errors": {
+        "startupFailed": "Uttr 无法启动听写。请检查权限后重试。",
         "checkFailed": "检查权限失败。请重试。",
         "requestFailed": "请求权限失败。请重试。"
       },

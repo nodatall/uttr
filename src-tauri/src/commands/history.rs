@@ -1,28 +1,39 @@
-use crate::managers::history::{HistoryEntry, HistoryManager, MeetingPlayback};
-use std::path::{Component, Path};
+use crate::managers::history::{
+    is_safe_recording_file_name, HistoryCursor, HistoryEntry, HistoryManager, HistoryPreview,
+    MeetingPage, MeetingPlayback,
+};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
-fn is_safe_recording_file_name(file_name: &str) -> bool {
-    let path = Path::new(file_name);
-    let mut components = path.components();
-    let is_single_normal_component =
-        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
-
-    !file_name.trim().is_empty()
-        && is_single_normal_component
-        && path.file_name().and_then(|name| name.to_str()) == Some(file_name)
-        && path.extension().and_then(|extension| extension.to_str()) == Some("wav")
+#[tauri::command]
+#[specta::specta]
+pub async fn get_dictation_history(
+    history_manager: State<'_, Arc<HistoryManager>>,
+) -> Result<Vec<HistoryPreview>, String> {
+    history_manager
+        .get_dictation_history()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 #[specta::specta]
-pub async fn get_history_entries(
-    _app: AppHandle,
+pub async fn get_meeting_history(
     history_manager: State<'_, Arc<HistoryManager>>,
-) -> Result<Vec<HistoryEntry>, String> {
+    cursor: Option<HistoryCursor>,
+) -> Result<MeetingPage, String> {
     history_manager
-        .get_history_entries()
+        .get_meeting_history(cursor)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn get_history_entry(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+) -> Result<Option<HistoryEntry>, String> {
+    history_manager
+        .get_entry_by_id(id)
         .await
         .map_err(|e| e.to_string())
 }

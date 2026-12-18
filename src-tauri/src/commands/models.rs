@@ -1,6 +1,4 @@
-use crate::managers::model::{
-    is_cloud_model_id, ModelInfo, ModelManager, ELEVENLABS_MODEL_SCRIBE_V3_LIVE,
-};
+use crate::managers::model::{is_cloud_model_id, is_live_dictation_model, ModelInfo, ModelManager};
 use crate::managers::transcription::TranscriptionManager;
 use crate::settings::{get_settings, update_settings, write_settings};
 use std::sync::Arc;
@@ -50,6 +48,13 @@ pub async fn delete_model(
         );
     }
 
+    // Never move an offline Cohere user onto the cloud default by deleting it.
+    if model_id == crate::managers::model::COHERE_MODEL_ID
+        && get_settings(&app_handle).selected_model == model_id
+    {
+        return Err("Switch to another model before deleting Cohere.".into());
+    }
+
     // If deleting the active model, unload it and clear the setting
     let settings = get_settings(&app_handle);
     if settings.selected_model == model_id {
@@ -84,7 +89,13 @@ pub async fn set_active_model(
         return Err(format!("Model not downloaded: {}", model_id));
     }
 
-    select_dictation_model(&app_handle, &transcription_manager, model_id, None).map(|_| ())
+    // Model initialization (including MLX warmup) must not block the async runtime.
+    let manager = Arc::clone(transcription_manager.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        select_dictation_model(&app_handle, &manager, model_id, None).map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// A recovered dictation may replace its failed model only while that choice is still current.
@@ -104,16 +115,22 @@ pub(crate) fn select_dictation_model(
 
     // Live dictation owns its connection. Keep the compatible engine for other jobs.
     let previous_engine = transcription_manager.get_current_model();
-    let switched_engine = model_id != ELEVENLABS_MODEL_SCRIBE_V3_LIVE
-        && previous_engine.as_deref() != Some(&model_id);
-    if model_id != ELEVENLABS_MODEL_SCRIBE_V3_LIVE {
+    let switched_engine =
+        !is_live_dictation_model(&model_id) && previous_engine.as_deref() != Some(&model_id);
+    if !is_live_dictation_model(&model_id) {
         transcription_manager
             .load_model(&model_id)
             .map_err(|e| e.to_string())?;
     }
-    let live = update_settings(app_handle, |settings| {
+    let (scribe, soniox) = update_settings(app_handle, |settings| {
+        if settings.dictation_model_id() != model_id {
+            transcription_manager.reset_groq_health();
+        }
         settings.select_dictation_model(model_id);
-        settings.scribe_live_dictation
+        (
+            settings.scribe_live_dictation,
+            settings.soniox_live_dictation,
+        )
     })
     .inspect_err(|_| {
         if switched_engine {
@@ -130,10 +147,15 @@ pub(crate) fn select_dictation_model(
             }
         }
     })?;
-    let _ = app_handle.emit(
-        "settings-changed",
-        serde_json::json!({ "setting": "scribe_live_dictation", "value": live }),
-    );
+    for (setting, value) in [
+        ("scribe_live_dictation", scribe),
+        ("soniox_live_dictation", soniox),
+    ] {
+        let _ = app_handle.emit(
+            "settings-changed",
+            serde_json::json!({ "setting": setting, "value": value }),
+        );
+    }
     let _ = app_handle.emit("model-state-changed", ());
 
     Ok(true)

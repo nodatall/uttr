@@ -175,7 +175,12 @@ mod native {
         ) -> *mut c_void;
         fn uttr_meeting_screen_stop(handle: *mut c_void, ns: u64);
         fn uttr_meeting_screen_close(handle: *mut c_void);
-        fn uttr_meeting_screen_mux(folder: *const c_char, audio: *const c_char) -> bool;
+        fn uttr_meeting_screen_mux(
+            folder: *const c_char,
+            audio: *const c_char,
+            cancelled: unsafe extern "C" fn(usize) -> bool,
+            context: usize,
+        ) -> bool;
     }
 
     unsafe extern "C" fn receive(
@@ -218,12 +223,28 @@ mod native {
         unsafe { uttr_meeting_screen_close(handle as *mut _) }
     }
 
-    pub(crate) fn mux(folder: &Path, audio: &Path) -> bool {
+    pub(crate) fn mux(
+        folder: &Path,
+        audio: &Path,
+        cancel: &tokio::sync::watch::Receiver<bool>,
+    ) -> bool {
+        // Swift polls synchronously during this call and never stores context.
+        unsafe extern "C" fn cancelled(context: usize) -> bool {
+            let signal = unsafe { &*(context as *const tokio::sync::watch::Receiver<bool>) };
+            *signal.borrow()
+        }
         let path = |p: &Path| CString::new(p.to_str()?).ok();
         let (Some(folder), Some(audio)) = (path(folder), path(audio)) else {
             return false;
         };
-        unsafe { uttr_meeting_screen_mux(folder.as_ptr(), audio.as_ptr()) }
+        unsafe {
+            uttr_meeting_screen_mux(
+                folder.as_ptr(),
+                audio.as_ptr(),
+                cancelled,
+                cancel as *const _ as usize,
+            )
+        }
     }
 }
 

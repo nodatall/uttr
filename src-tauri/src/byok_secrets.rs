@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_stronghold::stronghold::Stronghold;
 
+pub const SONIOX_SECRET_KEY: &str = "soniox";
 pub const ELEVENLABS_SECRET_KEY: &str = "elevenlabs";
 const GROQ_SECRET_KEY: &str = "groq";
 const OPENAI_SECRET_KEY: &str = "openai";
@@ -79,6 +80,11 @@ fn env_provider_api_key(provider_id: &str) -> Option<String> {
     match provider_id {
         GROQ_SECRET_KEY => env_groq_api_key(),
         OPENAI_SECRET_KEY => env_openai_api_key(),
+        SONIOX_SECRET_KEY => ["UTTR_SONIOX_API_KEY", "SONIOX_API_KEY"]
+            .iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .map(|value| value.trim().to_owned())
+            .find(|value| !value.is_empty()),
         _ => None,
     }
 }
@@ -354,6 +360,9 @@ pub fn has_any_transcription_api_key(app: &AppHandle, settings: &AppSettings) ->
         || load_openai_api_key(app, settings)
             .map(|value| value.is_some())
             .unwrap_or(false)
+        || load_provider_api_key(app, settings, SONIOX_SECRET_KEY)
+            .map(|value| value.is_some())
+            .unwrap_or(false)
         || load_elevenlabs_api_key(app, settings)
             .map(|value| value.is_some())
             .unwrap_or(false)
@@ -509,18 +518,29 @@ mod tests {
     }
 
     #[test]
-    fn elevenlabs_key_round_trips_only_through_the_encrypted_store() {
+    fn live_keys_round_trip_independently_in_the_encrypted_store() {
         let dir = tempfile::tempdir().unwrap();
-        let key = "test-elevenlabs-credential";
-        save_provider_api_key_in_dir(dir.path(), ELEVENLABS_SECRET_KEY, key).unwrap();
-        assert!(!fs::read_to_string(secret_store_path_in_dir(dir.path()))
-            .unwrap()
-            .contains(key));
-        assert_eq!(
+        for provider in [ELEVENLABS_SECRET_KEY, SONIOX_SECRET_KEY] {
+            let key = format!("test-{provider}-credential");
+            save_provider_api_key_in_dir(dir.path(), provider, &key).unwrap();
+            assert!(!fs::read_to_string(secret_store_path_in_dir(dir.path()))
+                .unwrap()
+                .contains(&key));
+            assert_eq!(
+                stored_provider_api_key_in_dir(dir.path(), provider).unwrap(),
+                Some(key)
+            );
+        }
+        clear_provider_api_key_in_dir(dir.path(), SONIOX_SECRET_KEY).unwrap();
+        assert!(
+            stored_provider_api_key_in_dir(dir.path(), SONIOX_SECRET_KEY)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
             stored_provider_api_key_in_dir(dir.path(), ELEVENLABS_SECRET_KEY)
                 .unwrap()
-                .as_deref(),
-            Some(key)
+                .is_some()
         );
         clear_provider_api_key_in_dir(dir.path(), ELEVENLABS_SECRET_KEY).unwrap();
         assert!(

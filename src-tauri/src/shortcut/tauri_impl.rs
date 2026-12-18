@@ -12,12 +12,15 @@ use crate::settings::{self, get_settings, ShortcutBinding};
 use super::handler::handle_shortcut_event;
 
 /// Initialize shortcuts using Tauri's global-shortcut plugin
-pub fn init_shortcuts(app: &AppHandle) {
+pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
     let default_bindings = settings::get_default_settings().bindings;
     let user_settings = settings::load_or_create_app_settings(app);
 
     // Register all default shortcuts, applying user customizations
-    for (id, default_binding) in default_bindings {
+    // Register dictation first so a failure leaves no partial set on retry.
+    let mut bindings = default_bindings.into_iter().collect::<Vec<_>>();
+    bindings.sort_by_key(|(id, _)| id != "transcribe");
+    for (id, default_binding) in bindings {
         if id == "cancel" {
             continue; // Skip cancel shortcut, it will be registered dynamically
         }
@@ -28,9 +31,13 @@ pub fn init_shortcuts(app: &AppHandle) {
             .unwrap_or(default_binding);
 
         if let Err(e) = register_shortcut(app, binding) {
+            if id == "transcribe" {
+                return Err(e);
+            }
             error!("Failed to register shortcut {} during init: {}", id, e);
         }
     }
+    Ok(())
 }
 
 /// Validate a shortcut string for the Tauri global-shortcut implementation.

@@ -36,11 +36,13 @@ export const SECTIONS_CONFIG = {
     defaultLabel: "Models",
     icon: Cpu,
     enabled: (settings) =>
+      settings?.hasCohere ||
       shouldShowModelControls(settings?.installAccess ?? null) ||
       Boolean(
         settings?.settings?.byok_enabled ||
           settings?.settings?.debug_mode ||
-          settings?.settings?.scribe_live_dictation,
+          settings?.settings?.scribe_live_dictation ||
+          settings?.settings?.soniox_live_dictation,
       ),
   },
   apiKeys: {
@@ -52,7 +54,8 @@ export const SECTIONS_CONFIG = {
       Boolean(
         settings?.settings?.byok_enabled ||
           settings?.settings?.debug_mode ||
-          settings?.settings?.scribe_live_dictation,
+          settings?.settings?.scribe_live_dictation ||
+          settings?.settings?.soniox_live_dictation,
       ),
   },
   home: {

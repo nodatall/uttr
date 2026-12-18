@@ -41,6 +41,12 @@
     "subtitle": "Başlamak için bir transkripsiyon modeli seçin",
     "recommended": "Önerilen",
     "download": "İndir",
+    "setupTitle": "Dikteyi ayarla",
+    "setupDescription": "Bu Mac’te varsayılan model Cohere’dir. Konuşmayı cihazınızda metne dönüştürmek için modeli bir kez indirmeniz yeterli.",
+    "downloadAndUse": "{{model}} modelini indir ve kullan",
+    "useModel": "{{model}} modelini kullan",
+    "useCloud": "Bunun yerine bulutta Groq kullan",
+    "installingCohere": "Cohere bu Mac’e yükleniyor…",
     "downloading": "İndiriliyor...",
     "customModelDescription": "Resmi olarak desteklenmiyor",
     "downloadFailed": "İndirme başarısız oldu. Lütfen tekrar deneyin.",
@@ -117,7 +123,9 @@
       "granted": "Verildi",
       "waiting": "Bekleniyor...",
       "allGranted": "Her şey hazır!",
+      "retry": "Tekrar dene",
       "errors": {
+        "startupFailed": "Uttr dikteyi başlatamadı. İzinleri kontrol edip tekrar deneyin.",
         "checkFailed": "İzinler kontrol edilemedi. Lütfen tekrar deneyin.",
         "requestFailed": "İzin isteği başarısız oldu. Lütfen tekrar deneyin."
       },

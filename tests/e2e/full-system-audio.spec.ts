@@ -1,5 +1,6 @@
-import { expect, test, type Page } from "@playwright/test";
-import type { MeetingPlayback } from "../../src/bindings";
+import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { indexTurns } from "../../src/components/workspace/activeTurns";
+import type { MeetingPlayback, MeetingStatus } from "../../src/bindings";
 
 type SessionWindowState = {
   stage: string;
@@ -10,12 +11,16 @@ type SessionWindowState = {
   summaryText: string | null;
   rawTranscriptText: string | null;
   historyEntryId: number | null;
+  finishingOperationId?: number;
 };
 
 type FullSystemAudioTestState = {
   useSettingsIpc?: boolean;
+  delayKeyStatus?: boolean;
+  permissions?: { microphone: boolean | "timeout"; accessibility: boolean };
   savedElevenLabsKey?: boolean;
   holdTurboSave?: boolean;
+  cohereDownload?: "missing" | "ready";
   settings: {
     record_full_system_audio: boolean;
     always_on_microphone: boolean;
@@ -93,6 +98,7 @@ type FullSystemAudioTestState = {
     post_process_prompt: string | null;
     recording_source: string;
     has_video?: boolean;
+    meeting?: MeetingStatus;
   }>;
   meetingFeed?: { folder: string | null; screen: string };
   meetingPlayback?: Record<number, MeetingPlayback>;
@@ -120,6 +126,16 @@ type FullSystemAudioTestState = {
     };
   };
 };
+
+declare global {
+  interface Window {
+    __testState: FullSystemAudioTestState;
+    __historyUpdated: (id: number) => void;
+    __meetingReleased: (operationId: number) => void;
+    __holdHistoryDetail?: boolean;
+    __releaseHistoryDetail?: () => void;
+  }
+}
 
 const bindings = {
   transcribe: {
@@ -239,6 +255,23 @@ const createTestState = (
       },
 });
 
+function meetingAudioUrl() {
+  const wav = Buffer.alloc(44 + 8000 * 10, 128);
+  wav.write("RIFF");
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24);
+  wav.writeUInt32LE(8000, 28);
+  wav.writeUInt16LE(1, 32);
+  wav.writeUInt16LE(8, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(wav.length - 44, 40);
+  return "data:audio/wav;base64," + wav.toString("base64");
+}
+
 async function installBrowserMocks(
   page: Page,
   state: FullSystemAudioTestState,
@@ -271,6 +304,10 @@ async function installBrowserMocks(
       });
     };
 
+    window.__testState = testState;
+    window.__historyUpdated = (id) => dispatchTauriEvent("history-updated", id);
+    window.__meetingReleased = (id) =>
+      dispatchTauriEvent("meeting-released", id);
     if (!testState.useSettingsIpc) {
       (
         window as unknown as { __UTTR_E2E__: FullSystemAudioTestState }
@@ -348,10 +385,19 @@ async function installBrowserMocks(
           case "plugin:app|version":
             return "0.1.2-test";
           case "plugin:macos-permissions|check_accessibility_permission":
+            return e2eState.permissions?.accessibility ?? true;
           case "plugin:macos-permissions|check_microphone_permission":
-            return true;
+            if (e2eState.permissions?.microphone === "timeout") {
+              await new Promise((resolve) =>
+                window.addEventListener("resolve-mic", resolve, { once: true }),
+              );
+              return true;
+            }
+            return e2eState.permissions?.microphone ?? true;
           case "plugin:macos-permissions|request_accessibility_permission":
           case "plugin:macos-permissions|request_microphone_permission":
+            return null;
+          case "plugin:event|emit":
             return null;
           case "plugin:event|listen": {
             const eventId = nextEventId++;
@@ -369,7 +415,9 @@ async function installBrowserMocks(
           case "get_current_model": {
             const saved =
               localStorage.getItem("mock-selected-model") ??
-              "parakeet-tdt-0.6b-v3";
+              (testState.settings.onboarding_completed
+                ? "parakeet-tdt-0.6b-v3"
+                : "");
             if (turboSaveInProgress) {
               // Deliver an engine-triggered read after the new preference has been committed.
               await new Promise((resolve) =>
@@ -392,7 +440,10 @@ async function installBrowserMocks(
               );
               turboSaveInProgress = true;
             }
-            if (args.modelId !== "elevenlabs-scribe-v3-live") {
+            if (
+              args.modelId !== "elevenlabs-scribe-v3-live" &&
+              args.modelId !== "soniox-stt-rt-v6"
+            ) {
               dispatchTauriEvent("model-state-changed", {
                 event_type: "loading_started",
                 model_id: args.modelId,
@@ -404,19 +455,76 @@ async function installBrowserMocks(
               setting: "scribe_live_dictation",
               value: args.modelId === "elevenlabs-scribe-v3-live",
             });
+            dispatchTauriEvent("settings-changed", {
+              setting: "soniox_live_dictation",
+              value: args.modelId === "soniox-stt-rt-v6",
+            });
             dispatchTauriEvent("model-state-changed", null);
             return null;
           case "get_post_process_api_key_statuses":
-            return { elevenlabs: hasElevenLabsKey() };
+            if (testState.delayKeyStatus)
+              await new Promise((resolve) =>
+                window.addEventListener("resolve-keys", resolve, {
+                  once: true,
+                }),
+              );
+            return {
+              elevenlabs: hasElevenLabsKey(),
+              soniox: localStorage.getItem("mock-soniox-saved") === "true",
+            };
           case "change_post_process_api_key_setting":
-            if (args.providerId !== "elevenlabs") return null;
+            if (
+              args.providerId !== "elevenlabs" &&
+              args.providerId !== "soniox"
+            )
+              return null;
             localStorage.setItem(
-              "mock-elevenlabs-saved",
+              "mock-" + args.providerId + "-saved",
               String(Boolean(args.apiKey)),
             );
             return null;
           case "has_any_models_available":
             return true;
+          case "cancel_download":
+            window.dispatchEvent(new Event("cancel-install"));
+            return null;
+          case "download_model": {
+            if (
+              !testState.cohereDownload ||
+              args.modelId !== "cohere-transcribe-2.0"
+            ) {
+              throw new Error("Unexpected download");
+            }
+            const id = args.modelId;
+            dispatchTauriEvent("model-download-progress", {
+              model_id: id,
+              downloaded: 42,
+              total: 100,
+              percentage: 42,
+            });
+            const completed = await new Promise<boolean>((resolve) => {
+              window.addEventListener("finish-install", () => resolve(true), {
+                once: true,
+              });
+              window.addEventListener("cancel-install", () => resolve(false), {
+                once: true,
+              });
+            });
+            if (!completed) {
+              dispatchTauriEvent("model-download-cancelled", id);
+              throw "Download cancelled";
+            }
+            dispatchTauriEvent("model-extraction-started", id);
+            await new Promise((resolve) =>
+              window.addEventListener("finish-extraction", resolve, {
+                once: true,
+              }),
+            );
+            testState.cohereDownload = "ready";
+            dispatchTauriEvent("model-extraction-completed", id);
+            dispatchTauriEvent("model-download-complete", id);
+            return null;
+          }
           case "get_available_models":
             return [
               {
@@ -425,8 +533,8 @@ async function installBrowserMocks(
                 description: "Test model",
                 filename: "parakeet.bin",
                 url: null,
-                size_mb: 1,
-                is_downloaded: true,
+                size_mb: 478,
+                is_downloaded: testState.settings.onboarding_completed,
                 is_downloading: false,
                 partial_size: 0,
                 is_directory: false,
@@ -434,8 +542,30 @@ async function installBrowserMocks(
                 accuracy_score: 1,
                 speed_score: 1,
                 supports_translation: false,
-                is_recommended: true,
+                is_recommended: !testState.cohereDownload,
                 supported_languages: ["en"],
+                is_custom: false,
+              },
+              {
+                id: "cohere-transcribe-2.0",
+                name: "Cohere Transcribe 2",
+                description:
+                  "Runs on your Mac with 8-bit MLX. Supports 14 languages.",
+                filename: "cohere-transcribe-2.0-8bit",
+                url: testState.cohereDownload
+                  ? "https://example.org/model/"
+                  : null,
+                size_mb: 2582,
+                is_downloaded: testState.cohereDownload !== "missing",
+                is_downloading: false,
+                partial_size: 0,
+                is_directory: true,
+                engine_type: "Cohere" as const,
+                accuracy_score: 0.85,
+                speed_score: 0.8,
+                supports_translation: false,
+                is_recommended: Boolean(testState.cohereDownload),
+                supported_languages: ["en", "fr"],
                 is_custom: false,
               },
               ...[
@@ -455,6 +585,11 @@ async function installBrowserMocks(
                   "Extremely fast.",
                 ],
                 [
+                  "soniox-stt-rt-v6",
+                  "Soniox STT v6 Live",
+                  "Realtime microphone dictation.",
+                ],
+                [
                   "elevenlabs-scribe-v3-live",
                   "ElevenLabs Scribe v3 Live",
                   "Realtime microphone dictation.",
@@ -464,10 +599,10 @@ async function installBrowserMocks(
                 name,
                 description,
                 is_downloaded: true,
-                supported_languages: id.startsWith("elevenlabs")
+                supported_languages: /^(elevenlabs|soniox)-/.test(id)
                   ? []
                   : ["en", "es"],
-                accuracy_score: id.startsWith("elevenlabs") ? 0 : 0.9,
+                accuracy_score: /^(elevenlabs|soniox)-/.test(id) ? 0 : 0.9,
                 speed_score: 0.98,
                 supports_translation: id.startsWith("groq"),
               })),
@@ -477,6 +612,9 @@ async function installBrowserMocks(
           case "get_app_settings":
             return {
               ...e2eState.settings,
+              soniox_live_dictation:
+                localStorage.getItem("mock-selected-model") ===
+                "soniox-stt-rt-v6",
               scribe_live_dictation:
                 localStorage.getItem("mock-selected-model") ===
                 "elevenlabs-scribe-v3-live",
@@ -488,18 +626,90 @@ async function installBrowserMocks(
             return e2eState.useSettingsIpc
               ? {
                   ...e2eState.installAccess,
-                  has_byok_secret: hasElevenLabsKey(),
+                  has_byok_secret:
+                    hasElevenLabsKey() ||
+                    localStorage.getItem("mock-soniox-saved") === "true",
                 }
               : e2eState.installAccess;
-          case "get_history_entries":
+          case "delete_history_entry":
+            e2eState.historyEntries = e2eState.historyEntries.filter(
+              (row) => row.id !== args.id,
+            );
+            dispatchTauriEvent("history-updated", args.id);
+            return null;
+          case "get_audio_file_path":
+            return args.fileName;
+          case "get_history_entry":
+          case "get_dictation_history":
+          case "get_meeting_history": {
+            const status = (
+              row: FullSystemAudioTestState["historyEntries"][number],
+            ) =>
+              row.recording_source === "full_system_audio"
+                ? (row.meeting ?? {
+                    audio: "ready",
+                    transcript: row.transcription_text
+                      ? "ready"
+                      : "unavailable",
+                    summary: row.post_processed_text ? "ready" : "unavailable",
+                    video: row.has_video ? "ready" : "unavailable",
+                  })
+                : null;
+            if (cmd === "get_history_entry") {
+              const row = e2eState.historyEntries.find(
+                (row) => row.id === args.id,
+              );
+              const detail = row
+                ? structuredClone({ ...row, meeting: status(row) })
+                : null;
+              if (window.__holdHistoryDetail) {
+                window.__holdHistoryDetail = false;
+                await new Promise<void>((resolve) => {
+                  window.__releaseHistoryDetail = resolve;
+                });
+              }
+              return detail;
+            }
+            const cursor = args.cursor as {
+              id: number;
+              timestamp: number;
+            } | null;
+            const meetings = cmd === "get_meeting_history";
+            const rows = e2eState.historyEntries
+              .filter(
+                (row) =>
+                  (row.recording_source === "full_system_audio") === meetings &&
+                  (!cursor ||
+                    row.timestamp < cursor.timestamp ||
+                    (row.timestamp === cursor.timestamp && row.id > cursor.id)),
+              )
+              .sort((a, b) => b.timestamp - a.timestamp || a.id - b.id);
+            const entries = rows.slice(0, 20).map((row) => {
+              const text = row.post_processed_text || row.transcription_text;
+              return {
+                id: row.id,
+                file_name: row.file_name,
+                timestamp: row.timestamp,
+                saved: row.saved,
+                display_text: meetings ? text.slice(0, 400) : text,
+                meeting: status(row),
+              };
+            });
+            const next =
+              rows.length > 20
+                ? { id: rows[19].id, timestamp: rows[19].timestamp }
+                : null;
             if (e2eState.historyDelayMs) {
               await new Promise((resolve) =>
                 setTimeout(resolve, e2eState.historyDelayMs),
               );
             }
-            return e2eState.historyEntries;
+            return meetings ? { entries, next } : entries;
+          }
           case "get_meeting_playback":
-            return e2eState.meetingPlayback?.[Number(args.id)] ?? null;
+            return structuredClone(
+              e2eState.meetingPlayback?.[Number(args.id)] ?? null,
+            );
           case "check_custom_sounds":
             return e2eState.customSounds;
           case "get_available_microphones":
@@ -556,8 +766,10 @@ async function installBrowserMocks(
             return { success: true, error: null };
           case "suspend_binding":
           case "resume_binding":
-          case "initialize_enigo":
-          case "initialize_shortcuts":
+          case "initialize_input":
+          case "complete_onboarding":
+          case "show_main_window":
+          case "log_frontend_startup":
           case "change_ptt_setting":
           case "change_audio_feedback_setting":
           case "change_audio_feedback_volume_setting":
@@ -633,6 +845,246 @@ async function installBrowserMocks(
   }, state);
 }
 
+test.describe("input startup", () => {
+  const calls = (page: Page) =>
+    page.evaluate(() => {
+      const mock: FullSystemAudioTestState = window.__testState;
+      return mock.invokedCommands.map(({ cmd, args }) =>
+        cmd === "log_frontend_startup"
+          ? String(args.message).split(" elapsed_ms=")[0]
+          : cmd,
+      );
+    });
+  const ready = async (page: Page) => {
+    await expect(page.getByTestId("home-workspace")).toBeVisible();
+    const invoked = await calls(page);
+    expect(
+      invoked.filter((cmd) => cmd === "post onboarding input init complete"),
+    ).toHaveLength(1);
+    return invoked;
+  };
+
+  test("first run installs Cohere before enabling input, with cancel and retry", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.useSettingsIpc = true;
+    state.settings.onboarding_completed = false;
+    state.cohereDownload = "missing";
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const download = page.getByRole("button", {
+      name: /Download and use Cohere Transcribe 2/,
+    });
+    await expect(download).toContainText("GB");
+    await expect(
+      page.getByRole("button", { name: /Download and use Parakeet V3/ }),
+    ).toContainText("478 MB");
+    await page.screenshot({ path: testInfo.outputPath("cohere-setup.png") });
+    await download.click();
+    await expect(page.getByText("Downloading 42%")).toBeVisible();
+    await page.getByRole("button", { name: "Cancel download" }).click();
+    await expect(download).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(await calls(page)).not.toContain("initialize_input");
+    await download.click();
+    await expect(page.getByText("Downloading 42%")).toBeVisible();
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-install")),
+    );
+    await expect(page.getByText(/Installing Cohere/)).toBeVisible();
+    expect(await calls(page)).not.toContain("set_active_model");
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-extraction")),
+    );
+    const invoked = await ready(page);
+    expect(
+      invoked.filter((cmd) =>
+        [
+          "set_active_model",
+          "complete_onboarding",
+          "initialize_input",
+        ].includes(cmd),
+      ),
+    ).toEqual(["set_active_model", "complete_onboarding", "initialize_input"]);
+    expect(
+      await page.evaluate(() => localStorage.getItem("mock-selected-model")),
+    ).toBe("cohere-transcribe-2.0");
+    await page.reload();
+    await expect(page.getByTestId("home-workspace")).toBeVisible();
+    expect(await calls(page)).not.toContain("download_model");
+  });
+
+  test("failed setup keeps the cloud option explicit and the download retryable", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    state.useSettingsIpc = true;
+    state.settings.onboarding_completed = false;
+    state.cohereDownload = "missing";
+    state.commandFailures = {
+      download_model: { error: "Could not verify the download." },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const download = page.getByRole("button", {
+      name: /Download and use Cohere/,
+    });
+    await download.click();
+    await expect(page.getByRole("alert")).toContainText("Could not verify");
+    await expect(download).toBeEnabled();
+    expect(await calls(page)).not.toContain("set_active_model");
+    await page.getByRole("button", { name: /Use Groq in the cloud/ }).click();
+    await ready(page);
+    expect(
+      await page.evaluate(() => localStorage.getItem("mock-selected-model")),
+    ).toBe("groq-whisper-large-v3");
+  });
+
+  test("Models installs Cohere without an API key and preserves the previous choice", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.useSettingsIpc = true;
+    state.cohereDownload = "missing";
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 1200, height: 1000 });
+    await page.goto("/");
+    await ready(page);
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "API Keys", exact: true }),
+    ).toHaveCount(0);
+    const cohere = page.getByRole("button", { name: /Cohere Transcribe 2/ });
+    await expect(cohere).toContainText("Recommended");
+    await page.screenshot({ path: testInfo.outputPath("cohere-download.png") });
+    await cohere.click();
+    await expect(page.getByText("Downloading 42%")).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("cohere-progress.png") });
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-install")),
+    );
+    await expect(page.getByText(/Installing Cohere/)).toBeVisible();
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-extraction")),
+    );
+    await expect(cohere).toContainText("Delete");
+    await expect(
+      page.getByRole("button", { name: /Parakeet V3/ }),
+    ).toContainText("Active");
+    expect(await calls(page)).not.toContain("set_active_model");
+    await cohere.click();
+    await expect(cohere).toContainText("Active");
+    await expect(cohere).not.toContainText("Delete");
+  });
+
+  test("shares settings and registers once on a confirmed returning launch", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    state.useSettingsIpc = true;
+    state.delayKeyStatus = true;
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const invoked = await ready(page);
+    await page.evaluate(() => window.dispatchEvent(new Event("resolve-keys")));
+    expect(invoked.filter((cmd) => cmd === "get_app_settings")).toHaveLength(1);
+    expect(invoked.filter((cmd) => cmd === "initialize_input")).toHaveLength(1);
+    expect(invoked).not.toContain("show_main_window");
+    expect(invoked).not.toContain("complete_onboarding");
+  });
+
+  test("shows hidden first-run recovery and waits for both current grants", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.settings.onboarding_completed = false;
+    Object.assign(state.settings, { start_hidden: true });
+    state.permissions = { accessibility: true, microphone: false };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const grant = page.getByRole("button", { name: "Grant Permission" });
+    await expect(grant).toHaveCount(1);
+    await page.screenshot({
+      path: testInfo.outputPath("missing-microphone.png"),
+    });
+    expect(await calls(page)).toContain("show_main_window");
+    expect(await calls(page)).not.toContain("initialize_input");
+    await grant.click();
+    await page.evaluate(() => {
+      window.__testState.permissions = {
+        accessibility: false,
+        microphone: true,
+      };
+    });
+    await expect(
+      page
+        .getByText("Accessibility Access", { exact: true })
+        .locator("..")
+        .getByRole("button"),
+    ).toBeVisible();
+    expect(await calls(page)).not.toContain("complete_onboarding");
+    await page.evaluate(() => {
+      window.__testState.permissions!.accessibility = true;
+    });
+    const invoked = await ready(page);
+    expect(
+      invoked.filter((cmd) =>
+        ["complete_onboarding", "initialize_input"].includes(cmd),
+      ),
+    ).toEqual(["complete_onboarding", "initialize_input"]);
+  });
+
+  for (const failure of [
+    "timeout",
+    "plugin:macos-permissions|check_microphone_permission",
+    "complete_onboarding",
+    "initialize_input",
+    "get_app_settings",
+  ]) {
+    test("recovers after " + failure, async ({ page }, testInfo) => {
+      const state = createTestState(false, true);
+      state.useSettingsIpc = true;
+      Object.assign(state.settings, {
+        start_hidden: true,
+        onboarding_completed: failure !== "complete_onboarding",
+      });
+      if (failure === "timeout")
+        state.permissions = { accessibility: true, microphone: "timeout" };
+      else
+        state.commandFailures = { [failure]: { error: "synthetic failure" } };
+      await installBrowserMocks(page, state);
+      await page.goto("/");
+      const retry = page.getByRole("button", { name: "Try again" });
+      await expect(retry).toBeVisible();
+      if (failure === "timeout") {
+        await page.screenshot({ path: testInfo.outputPath("timeout.png") });
+        await page.evaluate(() =>
+          window.dispatchEvent(new Event("resolve-mic")),
+        );
+      }
+      const before = await calls(page);
+      expect(before).toContain("show_main_window");
+      expect(before).not.toContain("post onboarding input init complete");
+      if (failure !== "initialize_input")
+        expect(before).not.toContain("initialize_input");
+      await page.evaluate(() => {
+        const mock: FullSystemAudioTestState = window.__testState;
+        mock.commandFailures = {};
+        mock.permissions = { accessibility: true, microphone: true };
+      });
+      await retry.click();
+      const after = await ready(page);
+      expect(after.filter((cmd) => cmd === "get_app_settings")).toHaveLength(
+        failure === "get_app_settings" ? 2 : 1,
+      );
+      expect(after.filter((cmd) => cmd === "initialize_input")).toHaveLength(
+        failure === "initialize_input" ? 2 : 1,
+      );
+    });
+  }
+});
+
 test.describe("full-system audio settings", () => {
   for (const persistedAlwaysOn of [false, true]) {
     test(`shows failed microphone updates and reconciles persisted value ${persistedAlwaysOn}`, async ({
@@ -670,7 +1122,7 @@ test.describe("full-system audio settings", () => {
     });
   }
 
-  for (const provider of ["groq", "openai", "elevenlabs"] as const) {
+  for (const provider of ["groq", "openai", "elevenlabs", "soniox"] as const) {
     test(`keeps the ${provider} API key draft and shows failed saves`, async ({
       page,
     }, testInfo) => {
@@ -704,60 +1156,83 @@ test.describe("full-system audio settings", () => {
     });
   }
 
-  test("selects Scribe before setup, saves and clears its key, and switches back", async ({
-    page,
-  }, testInfo) => {
-    const state = createTestState(false, true);
-    state.settings.debug_mode = true;
-    state.useSettingsIpc = true;
-    await page.setViewportSize({ width: 1510, height: 1115 });
-    await installBrowserMocks(page, state);
-    await page.goto("/");
-    const models = page.getByRole("button", { name: "Models", exact: true });
-    const keys = page.getByRole("button", { name: "API Keys", exact: true });
-    const scribe = page.getByRole("button", {
-      name: /ElevenLabs Scribe v3 Live/,
-    });
-    const groq = page.getByRole("button").filter({
-      has: page.getByRole("heading", {
-        name: "Groq Whisper Large V3",
-        exact: true,
-      }),
-    });
-    await models.click();
-    await expect(
-      groq.locator("xpath=following-sibling::*[1]").getByRole("heading"),
-    ).toHaveText("Groq Whisper Large V3 Turbo");
-    await expect(scribe).toContainText("Cloud");
-    await scribe.click();
-    await expect(scribe).toContainText("Active");
-    await scribe.scrollIntoViewIfNeeded();
-    await page.screenshot({ path: testInfo.outputPath("scribe-selected.png") });
+  for (const [provider, modelName] of [
+    ["ElevenLabs", "ElevenLabs Scribe v3 Live"],
+    ["Soniox", "Soniox STT v6 Live"],
+  ] as const) {
+    test(
+      "selects " +
+        provider +
+        " before setup, saves and clears its key, and switches back",
+      async ({ page }, testInfo) => {
+        const state = createTestState(false, true);
+        state.settings.debug_mode = true;
+        state.useSettingsIpc = true;
+        await page.setViewportSize({ width: 1510, height: 1115 });
+        await installBrowserMocks(page, state);
+        await page.goto("/");
+        const models = page.getByRole("button", {
+          name: "Models",
+          exact: true,
+        });
+        const keys = page.getByRole("button", {
+          name: "API Keys",
+          exact: true,
+        });
+        const live = page.getByRole("button", {
+          name: new RegExp(modelName),
+        });
+        const groq = page.getByRole("button").filter({
+          has: page.getByRole("heading", {
+            name: "Groq Whisper Large V3",
+            exact: true,
+          }),
+        });
+        await models.click();
+        await expect(
+          groq.locator("xpath=following-sibling::*[1]").getByRole("heading"),
+        ).toHaveText("Groq Whisper Large V3 Turbo");
+        await expect(live).toContainText("Cloud");
+        await live.click();
+        await expect(live).toContainText("Active");
+        await live.scrollIntoViewIfNeeded();
+        await page.screenshot({
+          path: testInfo.outputPath(provider + "-selected.png"),
+        });
 
-    await groq.click();
-    await keys.click();
-    const field = page.getByRole("region", { name: "ElevenLabs" });
-    const input = field.getByLabel("ElevenLabs API key");
-    await input.fill("synthetic-browser-test");
-    await field.getByRole("button", { name: "Save key" }).click();
-    await expect(input).toHaveValue("");
-    await expect(input).toHaveAttribute("placeholder", "Saved key");
-    await field.scrollIntoViewIfNeeded();
-    await page.screenshot({
-      path: testInfo.outputPath("elevenlabs-key-saved.png"),
-    });
-    await models.click();
-    await expect(groq).toContainText("Active");
+        await groq.click();
+        await keys.click();
+        const field = page.getByRole("region", { name: provider });
+        const input = field.getByLabel(provider + " API key");
+        await input.fill("synthetic-browser-test");
+        await field.getByRole("button", { name: "Save key" }).click();
+        await expect(input).toHaveValue("");
+        await expect(input).toHaveAttribute("placeholder", "Saved key");
+        await field.scrollIntoViewIfNeeded();
+        await page.screenshot({
+          path: testInfo.outputPath(provider + "-key-saved.png"),
+        });
+        await models.click();
+        await expect(groq).toContainText("Active");
 
-    await scribe.click();
-    await keys.click();
-    await field.getByRole("button", { name: "Clear key" }).click();
-    await expect(input).toHaveAttribute("placeholder", "ElevenLabs API key");
-    await models.click();
-    await expect(scribe).toContainText("Active");
-    await groq.click();
-    await expect(groq).toContainText("Active");
-  });
+        await live.click();
+        await keys.click();
+        await field.getByRole("button", { name: "Clear key" }).click();
+        await expect(input).toHaveAttribute(
+          "placeholder",
+          provider + " API key",
+        );
+        await models.click();
+        await expect(live).toContainText("Active");
+        await page.reload();
+        await models.click();
+        await expect(live).toContainText("Active");
+        await groq.click();
+        await expect(groq).toContainText("Active");
+        await expect(live).not.toContainText("Active");
+      },
+    );
+  }
 
   test("switches to Groq Turbo without a loading flash or a stale active card", async ({
     page,
@@ -829,6 +1304,34 @@ test.describe("full-system audio settings", () => {
     await page.reload();
     await page.getByRole("button", { name: "Models", exact: true }).click();
     await expect(scribe).toContainText("Active");
+  });
+
+  test("switches to installed Cohere Transcribe 2 locally and back to Parakeet", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.settings.debug_mode = true;
+    state.useSettingsIpc = true;
+    await page.setViewportSize({ width: 1300, height: 1130 });
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const models = page.getByRole("button", { name: "Models", exact: true });
+    const cohere = page.getByRole("button", { name: /Cohere Transcribe 2/ });
+    const parakeet = page.getByRole("button", { name: /Parakeet V3/ });
+    await models.click();
+    await expect(cohere).toContainText("Local");
+    await expect(cohere).not.toContainText("Delete");
+    await page.getByRole("button", { name: /Soniox STT v6 Live/ }).click();
+    await cohere.click();
+    await expect(cohere).toContainText("Active");
+    await page.reload();
+    await models.click();
+    await expect(cohere).toContainText("Active");
+    await cohere.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: testInfo.outputPath("cohere-local.png") });
+    await parakeet.click();
+    await expect(parakeet).toContainText("Active");
+    await expect(cohere).not.toContainText("Active");
   });
 
   test("restores the saved model when selecting Groq Turbo fails", async ({
@@ -1185,9 +1688,29 @@ test.describe("full-system audio settings", () => {
     await expect(
       page.getByText("Recording screen", { exact: true }),
     ).toBeVisible();
+    const meetingWave = () =>
+      page.evaluate(() => {
+        const commands = window.__testState.invokedCommands;
+        const target = commands.find(
+          ({ cmd, args }) =>
+            cmd === "plugin:event|listen" && args.event === "mic-level",
+        )?.args.target;
+        const active = commands
+          .filter(
+            ({ cmd, args }) =>
+              cmd === "plugin:event|emit" &&
+              args.event === "meeting-wave-active",
+          )
+          .at(-1)?.args.payload;
+        return { target, active };
+      });
+    const target = { kind: "AnyLabel", label: "main" };
+    await expect.poll(meetingWave).toEqual({ target, active: true });
     await page.screenshot({ path: testInfo.outputPath("live-feed.png") });
     await page.getByRole("button", { name: /Settings/i }).click();
+    await expect.poll(meetingWave).toEqual({ target, active: false });
     await page.getByRole("button", { name: /^Meetings$/i }).click();
+    await expect.poll(meetingWave).toEqual({ target, active: true });
     const copy = page.getByRole("button", { name: "Copy feed folder" });
     await copy.click();
     await expect(page.getByText("Feed folder copied")).toBeVisible();
@@ -1262,7 +1785,19 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
   });
 
-  test("starts each new meeting timer at zero", async ({ page }) => {
+  for (const failure of ["write", "refresh"] as const) {
+    test(`starts each new meeting timer at zero after a failed History ${failure}`, async ({
+      page,
+    }, testInfo) => {
+      await checkMeetingRelease(page, testInfo, failure);
+    });
+  }
+
+  async function checkMeetingRelease(
+    page: Page,
+    testInfo: TestInfo,
+    failure: "write" | "refresh",
+  ) {
     const state = createTestState(false, true);
     state.sessionWindowState = {
       stage: "active",
@@ -1283,6 +1818,7 @@ test.describe("full-system audio settings", () => {
       summaryText: "First session summary.",
       rawTranscriptText: "First session transcript.",
       historyEntryId: 42,
+      finishingOperationId: 9,
     };
     state.startFullSystemAudioSessionEvent = {
       stage: "active",
@@ -1294,6 +1830,28 @@ test.describe("full-system audio settings", () => {
       rawTranscriptText: null,
       historyEntryId: null,
     };
+    state.historyEntries = [
+      {
+        id: 42,
+        file_name: "session.wav",
+        timestamp: 1717200000,
+        saved: false,
+        title: "Session",
+        transcription_text: "",
+        post_processed_text: null,
+        post_process_prompt: null,
+        recording_source: "full_system_audio",
+        meeting: {
+          audio: "ready",
+          transcript: "pending",
+          summary: "pending",
+          video: "pending",
+        },
+      },
+    ];
+    state.meetingPlayback = {
+      42: { audio_path: meetingAudioUrl(), video_path: null, turns: [] },
+    };
     await installBrowserMocks(page, state);
 
     await page.goto("/");
@@ -1304,8 +1862,72 @@ test.describe("full-system audio settings", () => {
     });
     await workspace.getByRole("button", { name: /^Stop$/i }).click();
     await expect(
-      workspace.getByRole("button", { name: /^Start$/i }),
+      workspace.getByRole("button", { name: "Play recording" }),
+    ).toBeEnabled();
+    await expect(
+      workspace.getByRole("button", { name: /^Processing$/i }),
+    ).toBeDisabled();
+    await page.screenshot({
+      path: testInfo.outputPath("speech-pending.png"),
+    });
+    await page.getByRole("button", { name: /Settings/i }).click();
+    await page.getByRole("button", { name: /^Meetings$/i }).click();
+    await expect(
+      workspace.getByRole("button", { name: "Play recording" }),
+    ).toBeEnabled();
+    await workspace.getByRole("button", { name: "Play recording" }).click();
+    const dialog = page.getByRole("dialog");
+    const audio = dialog.locator("audio");
+    await audio.evaluate(async (media: HTMLAudioElement) => {
+      media.currentTime = 1;
+      await media.play();
+    });
+    await page.evaluate((failure) => {
+      const state = window.__testState;
+      if (failure === "refresh") {
+        state.commandFailures = {
+          get_history_entry: {
+            error: "synthetic refresh failure",
+            transport: true,
+          },
+        };
+      } else {
+        state.historyEntries[0].meeting!.transcript = "failed";
+        state.historyEntries[0].meeting!.summary = "interrupted";
+      }
+      window.__historyUpdated(42);
+      window.__meetingReleased(8);
+    }, failure);
+    await expect(
+      dialog.getByText(
+        failure === "write"
+          ? /Transcription failed. Summary interrupted. Audio saved./
+          : /Could not refresh meeting details./,
+      ),
     ).toBeVisible();
+    await expect(
+      workspace.getByRole("button", { name: /^Processing$/i }),
+    ).toBeDisabled();
+    await page.evaluate(() => window.__meetingReleased(9));
+    await expect(
+      workspace.getByRole("button", { name: /^Start$/i }),
+    ).toBeEnabled();
+    await expect(audio).toHaveJSProperty("paused", false);
+    expect(
+      await audio.evaluate((el: HTMLAudioElement) => el.currentTime),
+    ).toBeGreaterThanOrEqual(1);
+    await page.screenshot({
+      path: testInfo.outputPath("playing.png"),
+      animations: "disabled",
+    });
+    await dialog.getByRole("button", { name: "Close recording" }).click();
+    await expect(
+      workspace.getByRole("button", { name: "Play recording" }),
+    ).toBeEnabled();
+    await page.screenshot({
+      path: testInfo.outputPath("released.png"),
+      animations: "disabled",
+    });
 
     await page.evaluate(() => {
       const root = document.querySelector('[data-testid="home-workspace"]');
@@ -1357,7 +1979,21 @@ test.describe("full-system audio settings", () => {
         ),
       )
       .toBe("0:00");
-  });
+    await page.evaluate(() => {
+      const row = window.__testState.historyEntries[0];
+      row.meeting!.video = "ready";
+      row.meeting!.summary = "ready";
+      window.__meetingReleased(9);
+      window.__historyUpdated(42);
+    });
+    await expect(
+      workspace.getByRole("button", { name: /^Stop$/i }),
+    ).toBeVisible();
+    await page.screenshot({
+      path: testInfo.outputPath("next-meeting.png"),
+      animations: "disabled",
+    });
+  }
 
   test("shows saved session summary separately from the raw transcript", async ({
     page,
@@ -1737,6 +2373,17 @@ test.describe("full-system audio settings", () => {
         post_process_prompt: null,
         recording_source: "dictation",
       },
+      {
+        id: 9,
+        file_name: meetingAudioUrl(),
+        timestamp: 1_717_196_500,
+        saved: false,
+        title: "Dictation",
+        transcription_text: "",
+        post_processed_text: null,
+        post_process_prompt: null,
+        recording_source: "dictation",
+      },
     ];
     await installBrowserMocks(page, state);
 
@@ -1785,6 +2432,238 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
     await expect(page.getByText("normal dictation transcript")).toBeVisible();
     await expect(page.getByText(/Meeting summary/)).toHaveCount(0);
+    const failed = page.locator('[data-history-entry-id="9"]');
+    await expect(failed).toContainText(
+      "Transcription failed. Play the recording below.",
+    );
+    await expect(
+      failed.getByTitle("Copy transcription to clipboard"),
+    ).toBeDisabled();
+    await expect(failed.getByTitle("Save transcription")).toBeEnabled();
+    await expect(failed.getByTitle("Delete entry")).toBeEnabled();
+    await failed.getByRole("button", { name: "Play" }).click();
+    await expect(failed.getByRole("button", { name: "Pause" })).toBeVisible();
+    await expect(failed.locator("audio")).not.toHaveJSProperty(
+      "currentTime",
+      0,
+    );
+    await page.screenshot({
+      path: testInfo.outputPath("failed-dictation.png"),
+    });
+  });
+
+  test("active turns match a full scan for overlaps, gaps, boundaries and backward seeks", () => {
+    const turns = [
+      [0, 30000],
+      [5000, 7000],
+      [5000, 6000],
+      [9000, 14000],
+      [33000, 34000],
+    ].map(([start_ms, end_ms]) => ({ start_ms, end_ms }));
+    const activeAt = indexTurns(turns);
+    for (const time of [
+      0, 5000, 5500, 6000, 7000, 14000, 30000, 33000, 34000, 6500, 3000, 9000,
+      0,
+    ]) {
+      const expected = turns.flatMap((turn, index) =>
+        turn.start_ms <= time && time < turn.end_ms ? [index] : [],
+      );
+      expect(activeAt(time)).toEqual(new Set(expected));
+    }
+  });
+
+  test("keeps playing saved audio when speech and video arrive, ignoring stale updates", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState(false, true);
+    state.historyEntries = [
+      {
+        id: 7,
+        file_name: "session.wav",
+        timestamp: 1717200000,
+        saved: false,
+        title: "Session",
+        transcription_text: "",
+        post_processed_text: null,
+        post_process_prompt: null,
+        recording_source: "full_system_audio",
+        meeting: {
+          audio: "ready",
+          transcript: "pending",
+          summary: "unavailable",
+          video: "pending",
+        },
+      },
+    ];
+    state.meetingPlayback = {
+      7: {
+        audio_path: meetingAudioUrl(),
+        video_path: null,
+        turns: [],
+      },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    await expect(
+      page.getByText(/Audio saved · Finishing transcript/),
+    ).toBeVisible();
+    await page.screenshot({ path: testInfo.outputPath("pending-history.png") });
+    await page
+      .getByRole("button", { name: "Meeting recording" })
+      .press("Enter");
+    await page.getByRole("button", { name: "Play recording" }).click();
+    const dialog = page.getByRole("dialog");
+    const audio = dialog.locator("audio");
+    await audio.evaluate(async (media: HTMLAudioElement) => {
+      media.currentTime = 1;
+      await media.play();
+      window.__historyUpdated(8);
+      window.__holdHistoryDetail = true;
+      window.__historyUpdated(7);
+    });
+    await page.waitForFunction(() => !!window.__releaseHistoryDetail);
+    const detailCalls = await page.evaluate(() => {
+      const mock = window.__testState;
+      const row = mock.historyEntries[0];
+      row.transcription_text = "Me: Welcome.\nThem: Hello.";
+      row.meeting = {
+        audio: "ready",
+        transcript: "ready",
+        summary: "interrupted",
+        video: "ready",
+      };
+      const playback = mock.meetingPlayback![7];
+      playback.video_path = "/tests/e2e/fixtures/meeting.webm";
+      playback.turns = [
+        {
+          source: "microphone",
+          start_ms: 0,
+          end_ms: 9000,
+          approximate: false,
+          text: "Welcome.",
+        },
+        {
+          source: "system_audio",
+          start_ms: 2000,
+          end_ms: 3000,
+          approximate: false,
+          text: "Hello.",
+        },
+      ];
+      const calls = mock.invokedCommands.filter(
+        (c) => c.cmd === "get_history_entry",
+      ).length;
+      window.__historyUpdated(7);
+      return calls;
+    });
+    expect(detailCalls).toBe(2);
+    await expect(
+      dialog.getByText(/Summary interrupted. Audio saved./),
+    ).toBeVisible();
+    await page.evaluate(() => window.__releaseHistoryDetail?.());
+    await expect(audio).toHaveJSProperty("paused", false);
+    expect(
+      await audio.evaluate((el: HTMLAudioElement) => el.currentTime),
+    ).toBeGreaterThanOrEqual(1);
+    await expect(dialog.locator("video")).toHaveCount(0);
+    await expect(
+      dialog.getByRole("button", { name: "Close raw transcript" }),
+    ).toBeFocused();
+    await page.evaluate(() => {
+      window.__testState.commandFailures = {
+        get_meeting_playback: { error: "Temporary IPC error", transport: true },
+      };
+      window.__testState.historyEntries[0].meeting!.summary = "failed";
+      window.__historyUpdated(7);
+    });
+    await expect(
+      dialog.getByText(/Summary failed. Audio saved./),
+    ).toBeVisible();
+    await expect(audio).toHaveJSProperty("paused", false);
+    await audio.evaluate((el: HTMLAudioElement) => {
+      window.__testState.commandFailures = {};
+      el.pause();
+    });
+    for (const [position, active] of [
+      [2.5, 2],
+      [4, 1],
+      [9.5, 0],
+      [2, 2],
+      [1, 1],
+    ]) {
+      await audio.evaluate((el: HTMLAudioElement, t) => {
+        el.currentTime = t;
+      }, position);
+      await expect(dialog.locator('[aria-current="time"]')).toHaveCount(active);
+    }
+    await page.screenshot({
+      path: testInfo.outputPath("refreshed-playback.png"),
+    });
+    await page.keyboard.press("Escape");
+    await page
+      .getByRole("button", { name: "Raw transcript and video" })
+      .click();
+    await expect(dialog.locator("video")).toHaveJSProperty("duration", 6);
+    await page.evaluate(() => {
+      window.__testState.historyEntries = [];
+      window.__historyUpdated(7);
+    });
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText("No meetings yet.")).toBeVisible();
+  });
+
+  test("copies full text beyond the preview and rejects late details after deletion", async ({
+    page,
+  }) => {
+    const state = createTestState(false, true);
+    const text = "Review ".repeat(80) + "Complete.";
+    state.historyEntries = [
+      "full_system_audio",
+      "full_system_audio",
+      "dictation",
+    ].map((recording_source, i) => ({
+      id: i + 1,
+      file_name: `session-${i}.wav`,
+      timestamp: 1717200000,
+      saved: i === 2,
+      title: "Session",
+      transcription_text: i === 1 ? "Other meeting" : text,
+      post_processed_text: "",
+      post_process_prompt: null,
+      recording_source,
+    }));
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    const row = page.locator('[data-history-entry-id="1"]');
+    await expect(row).toBeVisible();
+    await expect(row).not.toContainText("Complete.");
+    const copies = () =>
+      page.evaluate(() =>
+        window.__testState.invokedCommands
+          .filter((c) => c.cmd === "plugin:clipboard-manager|write_text")
+          .map((c) => c.args.text),
+      );
+    const copy = row.getByTitle("Copy transcription to clipboard");
+    await copy.press("Enter");
+    await expect.poll(copies).toEqual([text]);
+    await page.evaluate(() => {
+      window.__holdHistoryDetail = true;
+    });
+    await copy.press("Enter");
+    await page.waitForFunction(() => !!window.__releaseHistoryDetail);
+    await row.getByTitle("Delete entry").press("Enter");
+    await expect(row).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Other meeting" }),
+    ).toBeFocused();
+    await page.evaluate(() => window.__releaseHistoryDetail?.());
+    await page.getByRole("button", { name: "Transcriptions" }).click();
+    await page
+      .getByRole("button", { name: /Review .*Complete/ })
+      .press("Enter");
+    await expect.poll(copies).toEqual([text, text]);
   });
 
   test("does not cap Meetings history at the transcription preview limit", async ({
@@ -1815,9 +2694,26 @@ test.describe("full-system audio settings", () => {
     await expect(
       workspace.getByRole("button", { name: "Meeting summary 21" }),
     ).toBeVisible();
+    const oldest = workspace.getByRole("button", {
+      name: "Meeting summary 1",
+      exact: true,
+    });
+    await workspace
+      .getByRole("button", { name: "Older meetings" })
+      .press("Enter");
+    await expect(oldest).toBeVisible();
+    await expect(oldest).toBeFocused();
+    await oldest.press("Enter");
+    const back = workspace.getByRole("button", { name: "Back to history" });
+    await expect(back).toBeFocused();
+    await back.press("Enter");
+    await expect(oldest).toBeFocused();
+    await workspace
+      .getByRole("button", { name: "Newer meetings" })
+      .press("Enter");
     await expect(
-      workspace.getByRole("button", { name: "Meeting summary 1", exact: true }),
-    ).toBeVisible();
+      workspace.getByRole("button", { name: "Meeting summary 21" }),
+    ).toBeFocused();
     await expect(workspace.getByText(/Showing latest/)).toHaveCount(0);
   });
 

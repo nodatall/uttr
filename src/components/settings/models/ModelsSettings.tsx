@@ -11,7 +11,7 @@ import {
   getLocalizedLanguages,
   getLocalizedLanguageLabel,
 } from "@/lib/constants/languages.ts";
-import { isCloudModel } from "@/lib/constants/models";
+import { GROQ_MODEL_ID, isCloudModel } from "@/lib/constants/models";
 import type { ModelInfo } from "@/bindings";
 import { useSettings } from "@/hooks/useSettings";
 import { shouldShowModelControls } from "@/lib/utils/premiumFeatures";
@@ -29,7 +29,8 @@ const useModelsSettingsController = () => {
     Boolean(
       settings?.byok_enabled ||
         settings?.debug_mode ||
-        settings?.scribe_live_dictation,
+        settings?.scribe_live_dictation ||
+        settings?.soniox_live_dictation,
     );
   const [languageFilter, setLanguageFilter] = useState("all");
   const [languageDropdownOpen, setLanguageDropdownOpen] = useState(false);
@@ -119,7 +120,7 @@ const useModelsSettingsController = () => {
     if (pendingModel === modelId && !isCloudModel(modelId)) {
       return "switching";
     }
-    if (modelId === currentModel) {
+    if (modelId === currentModel && currentModelInfo?.is_downloaded) {
       return "active";
     }
     if (isCloudModel(modelId)) {
@@ -155,7 +156,10 @@ const useModelsSettingsController = () => {
   };
 
   const handleModelDownload = async (modelId: string) => {
-    await downloadModel(modelId);
+    if (!(await downloadModel(modelId))) {
+      const error = useModelStore.getState().error;
+      if (error) toast.error(error);
+    }
   };
 
   const handleModelDelete = async (modelId: string) => {
@@ -191,12 +195,11 @@ const useModelsSettingsController = () => {
   };
 
   const cloudModels = useMemo(() => {
-    if (!showModelControls) {
-      return [];
-    }
-
+    // Keep the original built-in cloud route available after switching to local.
     return models
-      .filter((model) => isCloudModel(model.id))
+      .filter((model) =>
+        showModelControls ? isCloudModel(model.id) : model.id === GROQ_MODEL_ID,
+      )
       .sort((a, b) => a.id.localeCompare(b.id));
   }, [showModelControls, models]);
 
@@ -239,14 +242,15 @@ const useModelsSettingsController = () => {
 
     return {
       downloadedModels: downloaded,
-      availableModels: available,
+      availableModels: available.sort(
+        (a, b) => Number(b.is_recommended) - Number(a.is_recommended),
+      ),
     };
   }, [filteredLocalModels, downloadingModels, extractingModels, currentModel]);
 
   return {
     t,
     loading,
-    showModelControls,
     currentModelInfo,
     filteredLocalModels,
     languageDropdownRef,
@@ -276,7 +280,6 @@ export const ModelsSettings: React.FC = () => {
   const {
     t,
     loading,
-    showModelControls,
     currentModelInfo,
     filteredLocalModels,
     languageDropdownRef,
@@ -316,10 +319,6 @@ export const ModelsSettings: React.FC = () => {
     );
   }
 
-  if (!showModelControls) {
-    return null;
-  }
-
   return (
     <div className="mx-auto w-full max-w-3xl space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
@@ -331,7 +330,7 @@ export const ModelsSettings: React.FC = () => {
             {t("settings.models.description")}
           </p>
         </div>
-        {currentModelInfo && (
+        {currentModelInfo?.is_downloaded && (
           <div className="rounded-full border border-white/8 bg-white/[0.03] px-3 py-2 text-sm text-text/62">
             <span className="mr-2 text-text/40">
               {t("modelSelector.active", { defaultValue: "Active" })}
@@ -462,16 +461,12 @@ export const ModelsSettings: React.FC = () => {
             ))}
           </div>
 
-          {cloudModels.length > 0 && (
+          {availableModels.length > 0 && (
             <div className="space-y-3">
-              <div className="flex items-center justify-between gap-4">
-                <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
-                  {t("settings.models.groq.cloudModelsTitle", {
-                    defaultValue: "Cloud Models",
-                  })}
-                </h2>
-              </div>
-              {cloudModels.map((model: ModelInfo) => (
+              <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
+                {t("settings.models.availableModels")}
+              </h2>
+              {availableModels.map((model: ModelInfo) => (
                 <ModelCard
                   key={model.id}
                   model={model}
@@ -482,18 +477,22 @@ export const ModelsSettings: React.FC = () => {
                   onCancel={handleModelCancel}
                   downloadProgress={getDownloadProgress(model.id)}
                   downloadSpeed={getDownloadSpeed(model.id)}
-                  showRecommended={false}
+                  showRecommended={model.engine_type === "Cohere"}
                 />
               ))}
             </div>
           )}
 
-          {availableModels.length > 0 && (
+          {cloudModels.length > 0 && (
             <div className="space-y-3">
-              <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
-                {t("settings.models.availableModels")}
-              </h2>
-              {availableModels.map((model: ModelInfo) => (
+              <div className="flex items-center justify-between gap-4">
+                <h2 className="text-[11px] font-medium uppercase tracking-[0.18em] text-text/34">
+                  {t("settings.models.groq.cloudModelsTitle", {
+                    defaultValue: "Cloud Models",
+                  })}
+                </h2>
+              </div>
+              {cloudModels.map((model: ModelInfo) => (
                 <ModelCard
                   key={model.id}
                   model={model}

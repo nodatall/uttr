@@ -1,3 +1,4 @@
+use super::cohere;
 use crate::settings::{get_settings, write_settings};
 use anyhow::Result;
 use flate2::read::GzDecoder;
@@ -20,6 +21,7 @@ use tauri::{AppHandle, Emitter, Manager};
 pub enum EngineType {
     Whisper,
     Parakeet,
+    Cohere,
     Moonshine,
     MoonshineStreaming,
     SenseVoice,
@@ -29,16 +31,25 @@ pub const GROQ_MODEL_WHISPER_LARGE_V3_TURBO: &str = "groq-whisper-large-v3-turbo
 pub const GROQ_MODEL_WHISPER_LARGE_V3: &str = "groq-whisper-large-v3";
 pub const OPENAI_MODEL_GPT_4O_TRANSCRIBE: &str = "openai-gpt-4o-transcribe";
 pub const ELEVENLABS_MODEL_SCRIBE_V3_LIVE: &str = "elevenlabs-scribe-v3-live";
+pub const SONIOX_MODEL_RT_V6: &str = "soniox-stt-rt-v6";
+pub const COHERE_MODEL_ID: &str = "cohere-transcribe-2.0";
 pub const DEFAULT_LOCAL_MODEL_ID: &str = "parakeet-tdt-0.6b-v3";
 
 pub fn is_cloud_model_id(model_id: &str) -> bool {
     model_id.starts_with("groq-")
         || model_id.starts_with("openai-")
-        || model_id == ELEVENLABS_MODEL_SCRIBE_V3_LIVE
+        || is_live_dictation_model(model_id)
+}
+
+pub fn is_live_dictation_model(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        ELEVENLABS_MODEL_SCRIBE_V3_LIVE | SONIOX_MODEL_RT_V6
+    )
 }
 
 fn is_user_visible_model_id(model_id: &str) -> bool {
-    is_cloud_model_id(model_id) || model_id == DEFAULT_LOCAL_MODEL_ID
+    is_cloud_model_id(model_id) || matches!(model_id, DEFAULT_LOCAL_MODEL_ID | COHERE_MODEL_ID)
 }
 
 pub fn groq_api_model_name(model_id: &str) -> Option<&'static str> {
@@ -311,28 +322,33 @@ impl ModelManager {
             },
         );
 
-        available_models.insert(
-            ELEVENLABS_MODEL_SCRIBE_V3_LIVE.to_string(),
-            ModelInfo {
-                id: ELEVENLABS_MODEL_SCRIBE_V3_LIVE.to_string(),
-                name: "ElevenLabs Scribe v3 Live".to_string(),
-                description: "Realtime microphone dictation.".to_string(),
-                filename: ELEVENLABS_MODEL_SCRIBE_V3_LIVE.to_string(),
-                url: None,
-                size_mb: 0,
-                is_downloaded: true,
-                is_downloading: false,
-                partial_size: 0,
-                is_directory: false,
-                engine_type: EngineType::Whisper,
-                accuracy_score: 0.0,
-                speed_score: 0.98,
-                supports_translation: false,
-                is_recommended: false,
-                supported_languages: Vec::new(),
-                is_custom: false,
-            },
-        );
+        for (id, name) in [
+            (ELEVENLABS_MODEL_SCRIBE_V3_LIVE, "ElevenLabs Scribe v3 Live"),
+            (SONIOX_MODEL_RT_V6, "Soniox STT v6 Live"),
+        ] {
+            available_models.insert(
+                id.to_string(),
+                ModelInfo {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: "Realtime microphone dictation.".to_string(),
+                    filename: id.to_string(),
+                    url: None,
+                    size_mb: 0,
+                    is_downloaded: true,
+                    is_downloading: false,
+                    partial_size: 0,
+                    is_directory: false,
+                    engine_type: EngineType::Whisper,
+                    accuracy_score: 0.0,
+                    speed_score: 0.98,
+                    supports_translation: false,
+                    is_recommended: false,
+                    supported_languages: Vec::new(),
+                    is_custom: false,
+                },
+            );
+        }
 
         // Add NVIDIA Parakeet models (directory-based)
         available_models.insert(
@@ -368,6 +384,7 @@ impl ModelManager {
         .map(String::from)
         .collect();
 
+        let supports_cohere = cohere::supported();
         available_models.insert(
             "parakeet-tdt-0.6b-v3".to_string(),
             ModelInfo {
@@ -385,11 +402,37 @@ impl ModelManager {
                 accuracy_score: 0.80,
                 speed_score: 0.85,
                 supports_translation: false,
-                is_recommended: true,
+                is_recommended: !supports_cohere,
                 supported_languages: parakeet_v3_languages,
                 is_custom: false,
             },
         );
+
+        if supports_cohere {
+            available_models.insert(
+                COHERE_MODEL_ID.to_string(),
+                ModelInfo {
+                    id: COHERE_MODEL_ID.to_string(),
+                    name: "Cohere Transcribe 2".to_string(),
+                    description: "Runs on your Mac with 8-bit MLX. Supports 14 languages."
+                        .to_string(),
+                    filename: cohere::install::MANAGED.to_string(),
+                    url: Some(cohere::install::weights_url()),
+                    size_mb: cohere::install::size_bytes().div_ceil(1024 * 1024),
+                    is_downloaded: false,
+                    is_downloading: false,
+                    partial_size: 0,
+                    is_directory: true,
+                    engine_type: EngineType::Cohere,
+                    accuracy_score: 0.85,
+                    speed_score: 0.80,
+                    supports_translation: false,
+                    is_recommended: true,
+                    supported_languages: cohere::languages(),
+                    is_custom: false,
+                },
+            );
+        }
 
         available_models.insert(
             "moonshine-base".to_string(),
@@ -554,6 +597,17 @@ impl ModelManager {
             .collect()
     }
 
+    // The picker hides older engines that can still be installed and usable.
+    pub(super) fn downloaded_local_models(&self) -> Vec<ModelInfo> {
+        self.available_models
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|model| model.is_downloaded && !is_cloud_model_id(&model.id))
+            .cloned()
+            .collect()
+    }
+
     pub fn get_model_info(&self, model_id: &str) -> Option<ModelInfo> {
         let models = self.available_models.lock().unwrap();
         models.get(model_id).cloned()
@@ -594,6 +648,17 @@ impl ModelManager {
                 model.is_downloaded = true;
                 model.is_downloading = false;
                 model.partial_size = 0;
+                continue;
+            }
+
+            if model.id == COHERE_MODEL_ID {
+                let app = self.app_handle.path().app_data_dir()?;
+                let installation = cohere::install::paths(&app);
+                model.is_downloaded = installation.is_some();
+                let directory = installation.map_or(cohere::install::MANAGED, |i| i.directory);
+                model.filename = directory.to_owned();
+                model.url =
+                    (directory == cohere::install::MANAGED).then(cohere::install::weights_url);
                 continue;
             }
 
@@ -655,6 +720,13 @@ impl ModelManager {
             let exists = models.contains_key(&settings.selected_model);
             let is_visible = is_user_visible_model_id(&settings.selected_model);
             drop(models);
+
+            // Losing the optional runtime must never reset an explicit offline
+            // choice to the cloud default on the next settings load.
+            if !exists && settings.selected_model == COHERE_MODEL_ID {
+                warn!("Cohere is unavailable. Reinstall it or select another model.");
+                return Ok(());
+            }
 
             if !exists || !is_visible {
                 info!(
@@ -802,6 +874,10 @@ impl ModelManager {
 
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+
+        if model_id == COHERE_MODEL_ID {
+            return self.download_cohere().await;
+        }
 
         let url = model_info
             .url
@@ -952,8 +1028,8 @@ impl ModelManager {
                     flags.remove(model_id);
                 }
 
-                // Keep partial file for resume functionality
-                return Ok(());
+                // A cancelled setup must not attempt to select an incomplete model.
+                return Err(anyhow::anyhow!("Download cancelled"));
             }
 
             let chunk = chunk.map_err(|e| {
@@ -1144,6 +1220,61 @@ impl ModelManager {
         Ok(())
     }
 
+    async fn download_cohere(&self) -> Result<()> {
+        let id = COHERE_MODEL_ID;
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut models = self.available_models.lock().unwrap();
+            let model = models
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("Unsupported Mac"))?;
+            anyhow::ensure!(!model.is_downloading, "Cohere is already downloading");
+            if model.is_downloaded {
+                let _ = self.app_handle.emit("model-download-complete", id);
+                return Ok(());
+            }
+            self.cancel_flags
+                .lock()
+                .unwrap()
+                .insert(id.to_owned(), cancel.clone());
+            model.is_downloading = true;
+        }
+        let total = cohere::install::size_bytes();
+        let result = cohere::install::install(
+            &self.models_dir,
+            &cancel,
+            |downloaded| {
+                let _ = self.app_handle.emit(
+                    "model-download-progress",
+                    DownloadProgress {
+                        model_id: id.into(),
+                        downloaded,
+                        total,
+                        percentage: downloaded as f64 * 100.0 / total as f64,
+                    },
+                );
+            },
+            || {
+                let _ = self.app_handle.emit("model-extraction-started", id);
+            },
+        )
+        .await;
+        self.cancel_flags.lock().unwrap().remove(id);
+        {
+            let mut models = self.available_models.lock().unwrap();
+            let model = models.get_mut(id).unwrap();
+            model.is_downloading = false;
+            model.is_downloaded = result.is_ok();
+        }
+        if let Err(error) = result {
+            let _ = self.app_handle.emit("model-download-cancelled", id);
+            return Err(error);
+        }
+        let _ = self.app_handle.emit("model-extraction-completed", id);
+        let _ = self.app_handle.emit("model-download-complete", id);
+        Ok(())
+    }
+
     pub fn delete_model(&self, model_id: &str) -> Result<()> {
         debug!("ModelManager: delete_model called for: {}", model_id);
 
@@ -1160,6 +1291,13 @@ impl ModelManager {
 
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
+
+        if model_id == COHERE_MODEL_ID {
+            anyhow::ensure!(
+                model_info.url.is_some() && !model_info.is_downloading,
+                "Only a completed Uttr installation can be removed"
+            );
+        }
 
         debug!("ModelManager: Found model info: {:?}", model_info);
 
@@ -1283,6 +1421,11 @@ impl ModelManager {
             } else {
                 warn!("No active download found for: {}", model_id);
             }
+        }
+
+        // The Cohere installer owns the staging directory until its task exits.
+        if model_id == COHERE_MODEL_ID {
+            return Ok(());
         }
 
         // Update state immediately for UI responsiveness

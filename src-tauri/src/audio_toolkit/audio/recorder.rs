@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     io::Error,
+    ops::Range,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -15,6 +16,7 @@ use cpal::{
     Device, Sample, SizedSample,
 };
 use rubato::Resampler;
+use tokio::sync::oneshot;
 
 use crate::audio_toolkit::{
     audio::{AudioVisualiser, DictationAnalysis, FrameResampler},
@@ -46,6 +48,11 @@ enum Cmd {
         offset: usize,
         limit: usize,
         reply: mpsc::Sender<Result<Vec<f32>, ()>>,
+    },
+    ReadLocalChunk {
+        binding_id: String,
+        operation_id: u64,
+        request: LocalChunkRequest,
     },
     Stop(mpsc::Sender<(Vec<f32>, usize)>),
     Shutdown,
@@ -171,6 +178,29 @@ fn resample_samples(
     Ok(resampled)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waveform {
+    Dictation,
+    Meeting,
+}
+
+struct LevelCallback {
+    active: fn(Waveform) -> bool,
+    emit: Box<dyn Fn(Waveform, Vec<f32>) + Send + Sync>,
+}
+
+impl LevelCallback {
+    fn new(
+        active: fn(Waveform) -> bool,
+        emit: impl Fn(Waveform, Vec<f32>) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            active,
+            emit: Box::new(emit),
+        })
+    }
+}
+
 pub struct AudioRecorder {
     device: Option<Device>,
     input_device_name: Option<String>,
@@ -178,7 +208,7 @@ pub struct AudioRecorder {
     worker_handle: Option<std::thread::JoinHandle<()>>,
     stream_failed: Arc<AtomicBool>,
     vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
-    level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
+    level_cb: Option<Arc<LevelCallback>>,
 }
 
 impl AudioRecorder {
@@ -199,11 +229,11 @@ impl AudioRecorder {
         self
     }
 
-    pub fn with_level_callback<F>(mut self, cb: F) -> Self
+    pub(crate) fn with_level_callback<F>(mut self, active: fn(Waveform) -> bool, cb: F) -> Self
     where
-        F: Fn(Vec<f32>) + Send + Sync + 'static,
+        F: Fn(Waveform, Vec<f32>) + Send + Sync + 'static,
     {
-        self.level_cb = Some(Arc::new(cb));
+        self.level_cb = Some(LevelCallback::new(active, cb));
         self
     }
 
@@ -508,6 +538,26 @@ impl AudioRecorder {
         Some(rx)
     }
 
+    /// One operation-bound read. The consumer replies as soon as all samples
+    /// are retained, including when the requested range is already buffered.
+    pub(crate) fn request_local_chunk(
+        &self,
+        binding_id: &str,
+        operation_id: u64,
+        range: Range<usize>,
+    ) -> Option<oneshot::Receiver<Vec<f32>>> {
+        let (reply, receiver) = oneshot::channel();
+        self.cmd_tx
+            .as_ref()?
+            .send(Cmd::ReadLocalChunk {
+                binding_id: binding_id.to_owned(),
+                operation_id,
+                request: LocalChunkRequest { range, reply },
+            })
+            .ok()?;
+        Some(receiver)
+    }
+
     pub fn drain(&self) -> Result<DrainResult, Box<dyn std::error::Error>> {
         let (resp_tx, resp_rx) = mpsc::channel();
         let tx = self.cmd_tx.as_ref().ok_or_else(|| {
@@ -721,12 +771,31 @@ impl PreRollBuffer {
     }
 }
 
+struct LocalChunkRequest {
+    range: Range<usize>,
+    reply: oneshot::Sender<Vec<f32>>,
+}
+
 struct RecordingObservation {
     analysis: DictationAnalysis,
     raw_samples: usize,
+    // Dropped with the operation on Stop, replacement, or shutdown.
+    local_chunk: Option<LocalChunkRequest>,
 }
 
 impl RecordingObservation {
+    fn send_ready_chunk(&mut self, retained: &[f32]) {
+        let Some(request) = self
+            .local_chunk
+            .take_if(|chunk| retained.len() >= chunk.range.end)
+        else {
+            return;
+        };
+        if !request.reply.is_closed() {
+            let _ = request.reply.send(retained[request.range].to_vec());
+        }
+    }
+
     fn frame(&mut self, samples: &[f32], valid: Option<usize>) {
         self.analysis.observe(samples, valid);
         self.raw_samples = self.raw_samples.saturating_add(valid.unwrap_or(0));
@@ -796,7 +865,7 @@ fn drain_recording(
     }
 }
 
-fn frame_has_quiet_speech_energy(samples: &[f32]) -> bool {
+pub(super) fn frame_has_quiet_speech_energy(samples: &[f32]) -> bool {
     if samples.is_empty() {
         return false;
     }
@@ -826,7 +895,7 @@ fn run_consumer(
     vad: Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
     sample_rx: mpsc::Receiver<MonoPacket>,
     cmd_rx: mpsc::Receiver<Cmd>,
-    level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
+    level_cb: Option<Arc<LevelCallback>>,
 ) {
     const SPEECH_SAMPLE_RATE: usize = crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE as usize;
     // Recorder-local pre-roll only helps while upstream microphone streaming is already warm.
@@ -854,6 +923,7 @@ fn run_consumer(
     // ---------- spectrum visualisation setup ---------------------------- //
     const BUCKETS: usize = 16;
     const WINDOW_SIZE: usize = 512;
+    let mut last_waveform = None;
     let mut visualizer = AudioVisualiser::new(
         in_sample_rate,
         WINDOW_SIZE,
@@ -868,37 +938,39 @@ fn run_consumer(
         vad: &Option<Arc<Mutex<Box<dyn vad::VoiceActivityDetector>>>>,
         out_buf: &mut Vec<f32>,
         startup_passthrough_remaining: &mut usize,
-    ) -> bool {
+        silence_run_samples: &mut usize,
+    ) {
         if !recording {
-            return false;
+            return;
         }
 
-        // For the first slice after start, bypass VAD gating to avoid clipping
-        // initial words while the detector stabilizes.
+        // Keep the first slice intact while the detector stabilizes.
         if *startup_passthrough_remaining > 0 {
             out_buf.extend_from_slice(samples);
             *startup_passthrough_remaining =
                 startup_passthrough_remaining.saturating_sub(samples.len());
-            return true;
-        }
-
-        if let Some(vad_arc) = vad {
+        } else if let Some(vad_arc) = vad {
             let mut det = vad_arc.lock().unwrap();
             match det.push_frame(samples).unwrap_or(VadFrame::Speech(samples)) {
                 VadFrame::Speech(buf) => {
-                    out_buf.extend_from_slice(buf);
-                    true
+                    // SmoothedVad can return up to 24 prior frames on onset.
+                    // Only the gap since our last write is still unpublished.
+                    // This also covers hangover and quiet frames retained below.
+                    let unseen = silence_run_samples.saturating_add(samples.len());
+                    out_buf.extend_from_slice(&buf[buf.len().saturating_sub(unseen)..]);
                 }
                 VadFrame::Noise if frame_has_quiet_speech_energy(samples) => {
                     out_buf.extend_from_slice(samples);
-                    true
                 }
-                VadFrame::Noise => false,
+                VadFrame::Noise => {
+                    *silence_run_samples = silence_run_samples.saturating_add(samples.len());
+                    return;
+                }
             }
         } else {
             out_buf.extend_from_slice(samples);
-            true
         }
+        *silence_run_samples = 0;
     }
 
     fn handle_cmd(
@@ -942,6 +1014,7 @@ fn run_consumer(
                     *observation = Some(RecordingObservation {
                         analysis,
                         raw_samples: pre_roll.len(),
+                        local_chunk: None,
                     });
                 }
                 handle_start(
@@ -990,6 +1063,7 @@ fn run_consumer(
                     *observation = next.map(|analysis| RecordingObservation {
                         analysis,
                         raw_samples: 0,
+                        local_chunk: None,
                     });
                 } else {
                     // Finish this utterance before returning the microphone.
@@ -1009,6 +1083,7 @@ fn run_consumer(
                             vad,
                             processed_samples,
                             startup_passthrough_remaining,
+                            silence_run_samples,
                         );
                         let real = valid.unwrap_or(frame.len());
                         let padding = (frame.len() - real).min(processed_samples.len() - before);
@@ -1035,6 +1110,27 @@ fn run_consumer(
                 route.accept_from_ns = boundary_ns;
                 if let Some(v) = vad {
                     v.lock().unwrap().reset();
+                }
+                false
+            }
+            Cmd::ReadLocalChunk {
+                binding_id,
+                operation_id,
+                request,
+            } => {
+                if let Some(observer) = observation.as_mut() {
+                    if *recording
+                        && observer.analysis.matches(&binding_id, operation_id)
+                        && !request.range.is_empty()
+                        && request.range.start <= processed_samples.len()
+                        && observer
+                            .local_chunk
+                            .as_ref()
+                            .is_none_or(|pending| pending.reply.is_closed())
+                    {
+                        observer.local_chunk = Some(request);
+                        observer.send_ready_chunk(processed_samples);
+                    }
                 }
                 false
             }
@@ -1096,8 +1192,14 @@ fn run_consumer(
                     }
                     let before = processed_samples.len();
                     // we still want to process the last few frames
-                    let _ =
-                        handle_frame(frame, true, vad, processed_samples, &mut flush_passthrough);
+                    handle_frame(
+                        frame,
+                        true,
+                        vad,
+                        processed_samples,
+                        &mut flush_passthrough,
+                        silence_run_samples,
+                    );
                     let appended = processed_samples.len() - before;
                     if appended != 0 {
                         trailing_padding = valid
@@ -1156,14 +1258,6 @@ fn run_consumer(
             Err(mpsc::RecvTimeoutError::Disconnected) => break, // stream closed
         };
 
-        // ---------- spectrum processing ---------------------------------- //
-        if let Some(buckets) = visualizer.feed(&packet.samples) {
-            if let Some(cb) = &level_cb {
-                cb(buckets);
-            }
-        }
-
-        // ---------- existing pipeline ------------------------------------ //
         // The meeting owns raw input (including silence), never the dictation
         // pre-roll, VAD output or borrowed samples. Transfer the existing packet.
         // CPAL and commands travel on separate queues. Reject packets captured
@@ -1171,10 +1265,36 @@ fn run_consumer(
         if packet.capture_ns < route.accept_from_ns {
             continue;
         }
+        // Resolve sample ownership before visualization, including delayed
+        // packets from a private borrow. Never gate pre-roll or VAD on UI state.
+        if let Some(cb) = &level_cb {
+            let source = if route.meeting.is_some() && !route.borrowed {
+                Waveform::Meeting
+            } else {
+                Waveform::Dictation
+            };
+            if (cb.active)(source) {
+                if last_waveform != Some(source) {
+                    visualizer.reset();
+                    last_waveform = Some(source);
+                }
+                if let Some(levels) = visualizer.feed(&packet.samples) {
+                    (cb.emit)(source, levels);
+                }
+            } else {
+                last_waveform = None;
+            }
+        }
+
         if let Some(tap) = &route.meeting {
             if !route.borrowed {
                 tap.lock().unwrap().push(packet);
                 continue;
+            }
+        }
+        if route.meeting.is_none() {
+            if let Some(observer) = &observation {
+                observer.analysis.observe_fn_tail(&packet);
             }
         }
         frame_resampler.push_with_validity(&packet.samples, &mut |frame: &[f32], valid| {
@@ -1188,25 +1308,20 @@ fn run_consumer(
                 return;
             }
             let before = processed_samples.len();
-            let saw_speech = handle_frame(
+            handle_frame(
                 frame,
                 recording,
                 &vad,
                 &mut processed_samples,
                 &mut startup_passthrough_remaining,
+                &mut silence_run_samples,
             );
-            if let Some(observer) = observation.as_ref() {
+            if let Some(observer) = observation.as_mut() {
                 observer.retained(processed_samples.len() - before, frame.len(), valid);
+                observer.send_ready_chunk(&processed_samples);
             }
-            if recording {
-                if saw_speech {
-                    silence_run_samples = 0;
-                } else {
-                    silence_run_samples = silence_run_samples.saturating_add(frame.len());
-                    if silence_run_samples >= PAUSE_THRESHOLD_SAMPLES {
-                        saw_pause_since_last_drain = true;
-                    }
-                }
+            if recording && silence_run_samples >= PAUSE_THRESHOLD_SAMPLES {
+                saw_pause_since_last_drain = true;
             }
         });
 
@@ -1236,9 +1351,125 @@ fn run_consumer(
 mod tests {
     use super::{
         drain_recording, frame_has_quiet_speech_energy, handle_start, normalize_transcription_pcm,
-        AudioRecorder, DrainResult, PreRollBuffer,
+        AudioRecorder, DrainResult, LevelCallback, PreRollBuffer, Waveform,
     };
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn speech_resuming_after_quiet_frames_never_replays_retained_audio() {
+        use super::{run_consumer, MonoPacket};
+        use crate::audio_toolkit::vad::{SmoothedVad, VadFrame, VoiceActivityDetector};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        struct Detector;
+        impl VoiceActivityDetector for Detector {
+            fn push_frame<'a>(&'a mut self, frame: &'a [f32]) -> anyhow::Result<VadFrame<'a>> {
+                Ok(if frame[0] > 0.02 {
+                    VadFrame::Speech(frame)
+                } else {
+                    VadFrame::Noise
+                })
+            }
+        }
+
+        let vad = SmoothedVad::new(Box::new(Detector), 24, 12, 1);
+        let (input, samples) = mpsc::sync_channel(0);
+        let (commands, control) = mpsc::channel();
+        let mut recorder = AudioRecorder::new().unwrap();
+        recorder.cmd_tx = Some(commands);
+        recorder.worker_handle = Some(std::thread::spawn(move || {
+            run_consumer(
+                16_000,
+                Some(Arc::new(Mutex::new(Box::new(vad)))),
+                samples,
+                control,
+                None,
+            );
+        }));
+        recorder
+            .start_with_analysis(
+                Some(crate::audio_toolkit::DictationAnalysis::test_local_fn()),
+                None,
+            )
+            .unwrap();
+        recorder.drain().unwrap();
+        let send = |values: &[f32]| {
+            let frames: Vec<f32> = values.iter().flat_map(|&v| vec![v; 480]).collect();
+            input
+                .send(MonoPacket {
+                    capture_ns: 1,
+                    sample_rate: 16_000,
+                    samples: frames.clone(),
+                })
+                .unwrap();
+            frames
+        };
+        let mut opening = vec![0.03; 22]; // Startup passthrough
+        opening.push(0.04);
+        opening.extend([0.0; 12]); // Hangover
+        opening.extend([0.003, 0.004]); // Below VAD, retained by the energy check
+        let mut expected = send(&opening);
+        assert_eq!(recorder.drain().unwrap().samples.len(), expected.len());
+        let resumed = send(&[0.0, 0.0, 0.05, 0.05]);
+        let delta = recorder.drain().unwrap();
+        assert_eq!(delta.samples.len(), resumed.len());
+        assert_eq!(delta.samples, resumed);
+        let read = |operation| {
+            recorder
+                .request_dictation_samples("transcribe", operation, expected.len(), resumed.len())
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+        };
+        assert!(read(41).is_err());
+        assert_eq!(read(42).unwrap(), resumed);
+        assert_eq!(read(42).unwrap(), resumed); // Retry after a lost reply.
+        expected.extend(resumed);
+        let (actual, boundary) = recorder.stop_with_sample_boundary().unwrap();
+        assert_eq!(boundary, expected.len());
+        assert!(actual[..boundary] == expected);
+        recorder.close().unwrap();
+    }
+
+    #[test]
+    fn inactive_waveform_preserves_the_first_words_without_level_callbacks() {
+        use super::{run_consumer, MonoPacket};
+        use std::sync::mpsc;
+
+        // A rendezvous ensures both warm packets have reached the consumer
+        // before Start, without relying on a level callback to synchronize.
+        let (input, samples) = mpsc::sync_channel(0);
+        let (commands, control) = mpsc::channel();
+        let mut recorder = AudioRecorder::new().unwrap();
+        recorder.cmd_tx = Some(commands);
+        recorder.worker_handle = Some(std::thread::spawn(move || {
+            run_consumer(
+                16_000,
+                None,
+                samples,
+                control,
+                Some(LevelCallback::new(
+                    |_| false,
+                    |_, _| panic!("idle waveform emitted levels"),
+                )),
+            );
+        }));
+        for amplitude in [0.1, 0.2] {
+            input
+                .send(MonoPacket {
+                    capture_ns: crate::meeting_feed::host_time_ns(),
+                    sample_rate: 16_000,
+                    samples: vec![amplitude; 960],
+                })
+                .unwrap();
+        }
+        recorder.start().unwrap();
+        assert_eq!(
+            recorder.stop().unwrap(),
+            [vec![0.1; 960], vec![0.2; 960]].concat()
+        );
+        recorder.close().unwrap();
+    }
 
     #[test]
     fn meeting_microphone_keeps_recording_after_a_timed_out_borrow() {
@@ -1280,10 +1511,7 @@ mod tests {
     #[test]
     fn meeting_microphone_keeps_raw_silence_and_excludes_preroll_and_borrowed_audio() {
         use super::{run_consumer, Cmd, MeetingMicrophone, MonoPacket};
-        use std::{
-            sync::{mpsc, Arc},
-            time::Duration,
-        };
+        use std::{sync::mpsc, time::Duration};
         let (input, samples) = mpsc::channel();
         let (commands, control) = mpsc::channel();
         let (seen, processed) = mpsc::channel();
@@ -1294,10 +1522,13 @@ mod tests {
                 None,
                 samples,
                 control,
-                Some(Arc::new(move |_| seen.send(()).unwrap())),
+                Some(LevelCallback::new(
+                    |_| true,
+                    move |waveform, _| seen.send(waveform).unwrap(),
+                )),
             );
         });
-        let send = |capture_ns, value| {
+        let send = |capture_ns, value, expected| {
             input
                 .send(MonoPacket {
                     capture_ns,
@@ -1305,7 +1536,12 @@ mod tests {
                     samples: vec![value; 960],
                 })
                 .unwrap();
-            processed.recv_timeout(Duration::from_secs(1)).unwrap();
+            if let Some(expected) = expected {
+                assert_eq!(
+                    processed.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    expected
+                );
+            }
         };
         let boundary = |borrowed| {
             let (tx, rx) = mpsc::sync_channel(0);
@@ -1314,23 +1550,35 @@ mod tests {
                 .unwrap();
             rx.recv_timeout(Duration::from_secs(1)).unwrap()
         };
-        send(0, 0.1); // warm, before Start
+        send(0, 0.1, Some(Waveform::Dictation)); // warm, before Start
         commands.send(Cmd::Start(Some(tap.clone()))).unwrap();
         let (tx, rx) = mpsc::channel();
         commands.send(Cmd::Drain(tx)).unwrap();
         rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        send(crate::meeting_feed::host_time_ns(), 0.0);
+        send(
+            crate::meeting_feed::host_time_ns(),
+            0.0,
+            Some(Waveform::Meeting),
+        );
         boundary(true);
-        send(crate::meeting_feed::host_time_ns(), 0.9);
+        send(
+            crate::meeting_feed::host_time_ns(),
+            0.9,
+            Some(Waveform::Dictation),
+        );
         assert_eq!(boundary(false).samples, vec![0.9; 960]);
-        send(0, 0.8); // queued before Restore, delivered after it
+        send(0, 0.8, None); // queued before Restore, delivered after it
         let resumed = crate::meeting_feed::host_time_ns();
-        send(resumed, 0.2);
+        send(resumed, 0.2, Some(Waveform::Meeting));
 
         // Even if the caller has stopped waiting for dictation samples,
         // a queued restore must still return the microphone to the meeting.
         boundary(true);
-        send(crate::meeting_feed::host_time_ns(), 0.7);
+        send(
+            crate::meeting_feed::host_time_ns(),
+            0.7,
+            Some(Waveform::Dictation),
+        );
         let (tx, rx) = mpsc::sync_channel(0);
         drop(rx);
         commands
@@ -1339,7 +1587,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         commands.send(Cmd::Drain(tx)).unwrap();
         rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        send(crate::meeting_feed::host_time_ns(), 0.3);
+        send(
+            crate::meeting_feed::host_time_ns(),
+            0.3,
+            Some(Waveform::Meeting),
+        );
         commands.send(Cmd::Shutdown).unwrap();
         worker.join().unwrap();
         let packets = tap.lock().unwrap();
@@ -1352,10 +1604,7 @@ mod tests {
 
     fn test_recorder(sample_rate: u32) -> (AudioRecorder, impl Fn(u64, f32, usize)) {
         use super::{run_consumer, MonoPacket};
-        use std::{
-            sync::{mpsc, Arc},
-            time::Duration,
-        };
+        use std::{sync::mpsc, time::Duration};
 
         let (input, samples) = mpsc::channel();
         let (commands, control) = mpsc::channel();
@@ -1366,7 +1615,10 @@ mod tests {
                 None,
                 samples,
                 control,
-                Some(Arc::new(move |_| seen.send(()).unwrap())),
+                Some(LevelCallback::new(
+                    |_| true,
+                    move |waveform, _| seen.send(waveform).unwrap(),
+                )),
             );
         });
         let send = move |capture_ns, value, len| {
@@ -1377,12 +1629,90 @@ mod tests {
                     samples: vec![value; len],
                 })
                 .unwrap();
-            processed.recv_timeout(Duration::from_secs(1)).unwrap();
+            // Stale packets are dropped before both visualization and audio.
+            if capture_ns != 0 {
+                processed.recv_timeout(Duration::from_secs(1)).unwrap();
+            }
         };
         let mut recorder = AudioRecorder::new().unwrap();
         recorder.cmd_tx = Some(commands);
         recorder.worker_handle = Some(worker);
         (recorder, send)
+    }
+
+    #[tokio::test]
+    async fn local_chunk_is_delivered_at_the_retained_boundary_without_polling() {
+        use crate::audio_toolkit::DictationAnalysis;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let (mut recorder, send) = test_recorder(16_000);
+        recorder
+            .start_with_analysis(Some(DictationAnalysis::test_local_fn()), None)
+            .unwrap();
+        let mut window = recorder
+            .request_local_chunk("transcribe", 42, 0..160_000)
+            .unwrap();
+        recorder.drain().unwrap(); // Wait until the read is registered.
+        send(1, 0.2, 333 * 480);
+        assert_eq!(recorder.drain().unwrap().total_speech_samples, 159_840);
+        assert_eq!(window.try_recv(), Err(TryRecvError::Empty));
+
+        // No timer, drain or other command after crossing 10 s.
+        send(2, 0.3, 960);
+        let pcm = tokio::time::timeout(std::time::Duration::from_secs(1), window)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pcm.len(), 160_000);
+        assert!(pcm[..159_840].iter().all(|&x| x == 0.2));
+        assert!(pcm[159_840..].iter().all(|&x| x == 0.3));
+
+        // A late request must complete immediately, even without more packets.
+        let ready = recorder
+            .request_local_chunk("transcribe", 42, 136_000..160_800)
+            .unwrap();
+        let pcm = tokio::time::timeout(std::time::Duration::from_secs(1), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pcm.len(), 24_800);
+        let mut pending = recorder
+            .request_local_chunk("transcribe", 42, 136_000..320_000)
+            .unwrap();
+        let mut stale = recorder
+            .request_local_chunk("transcribe", 43, 0..100)
+            .unwrap();
+        recorder.drain().unwrap();
+        assert_eq!(stale.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(pending.try_recv(), Err(TryRecvError::Empty));
+        let (_, boundary) = recorder.stop_with_sample_boundary().unwrap();
+        assert_eq!(boundary, 160_800);
+        assert_eq!(pending.try_recv(), Err(TryRecvError::Closed));
+        recorder.close().unwrap();
+    }
+
+    #[test]
+    fn adaptive_fn_sees_raw_native_packets_and_never_writes_padding_to_recording() {
+        let observer =
+            crate::audio_toolkit::SpeechObserver::new("resources/models/silero_vad_v4.onnx".into());
+        let analysis = observer.begin("transcribe", 7);
+        let (mut recorder, send) = test_recorder(48_000);
+        recorder
+            .start_with_analysis(Some(analysis.clone()), None)
+            .unwrap();
+        recorder.drain().unwrap();
+        let up = 1_000_000_000;
+        assert!(!analysis.arm_fn_tail(up));
+        analysis.enable_local_fn();
+        assert!(analysis.arm_fn_tail(up));
+        assert!(!analysis.arm_fn_tail(up));
+        send(up, 0.0, 1920);
+        recorder.drain().unwrap();
+        assert!(analysis.try_early_fn_release(up + 40_000_000));
+        let (_, boundary) = recorder.stop_with_sample_boundary().unwrap();
+        assert!(boundary <= 640);
+        assert!(!analysis.try_early_fn_release(up + 40_000_000));
+        recorder.close().unwrap();
     }
 
     #[test]

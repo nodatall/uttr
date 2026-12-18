@@ -46,7 +46,8 @@ typedef struct {
 
 typedef void (*UttrFullSystemAudioLevelCallback)(const float *levels, uintptr_t count);
 
-void uttr_full_system_audio_set_level_callback(UttrFullSystemAudioLevelCallback callback);
+typedef int32_t (*UttrFullSystemAudioLevelsActive)(void);
+void uttr_full_system_audio_set_level_callback(UttrFullSystemAudioLevelCallback callback, UttrFullSystemAudioLevelsActive active);
 int32_t uttr_full_system_audio_is_supported(void);
 UttrFullSystemAudioPermissionState uttr_full_system_audio_preflight_permission(void);
 UttrFullSystemAudioPermissionState uttr_full_system_audio_request_permission(void);

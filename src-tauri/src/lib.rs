@@ -43,7 +43,6 @@ use signal_hook::consts::SIGUSR2;
 use signal_hook::iterator::Signals;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use tauri::image::Image;
 pub use transcription_coordinator::TranscriptionCoordinator;
 
 use tauri::tray::TrayIconBuilder;
@@ -154,16 +153,11 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn initialize_core_logic(app_handle: &AppHandle) {
-    // Note: Enigo (keyboard/mouse simulation) is NOT initialized here.
-    // The frontend is responsible for calling the `initialize_enigo` command
-    // after onboarding completes. This avoids triggering permission dialogs
-    // on macOS before the user is ready.
-
+    // Input and the always-on microphone wait for confirmed onboarding.
     // Initialize the managers
     let recording_manager = Arc::new(
         AudioRecordingManager::new(app_handle).expect("Failed to initialize recording manager"),
     );
-    recording_manager.start_recovery_monitor();
     let full_system_audio_manager = Arc::new(FullSystemAudioSessionManager::new(
         recording_manager.clone(),
     ));
@@ -183,17 +177,19 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
 
+    app_handle.listen("meeting-wave-active", |event| {
+        overlay::set_meeting_wave_active(event.payload() == "true");
+    });
     full_system_audio_bridge::set_live_level_callback({
         let app_handle = app_handle.clone();
         move |levels| {
-            utils::emit_levels(&app_handle, &levels);
+            utils::emit_levels(
+                &app_handle,
+                audio_toolkit::audio::Waveform::Meeting,
+                &levels,
+            );
         }
     });
-
-    // Note: Shortcuts are NOT initialized here.
-    // The frontend is responsible for calling the `initialize_shortcuts` command
-    // after permissions are confirmed (on macOS) or after onboarding completes.
-    // This matches the pattern used for Enigo initialization.
 
     #[cfg(unix)]
     if signal_handle::signal_toggle_enabled() {
@@ -218,22 +214,8 @@ fn initialize_core_logic(app_handle: &AppHandle) {
             let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
         }
     }
-    // Get the current theme to set the appropriate initial icon
-    let initial_theme = tray::get_current_theme(app_handle);
-
-    // Choose the appropriate initial icon based on theme
-    let initial_icon_path = tray::get_icon_path(initial_theme, tray::TrayIconState::Idle);
-
     let tray = TrayIconBuilder::new()
-        .icon(
-            Image::from_path(
-                app_handle
-                    .path()
-                    .resolve(initial_icon_path, tauri::path::BaseDirectory::Resource)
-                    .unwrap(),
-            )
-            .unwrap(),
-        )
+        .icon(tray::initialize_tray_icon(app_handle))
         .show_menu_on_left_click(true)
         .icon_as_template(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -277,7 +259,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.manage(tray);
 
     // Initialize tray menu with idle state
-    utils::update_tray_menu(app_handle, &utils::TrayIconState::Idle, None);
+    tray::refresh_tray(app_handle);
 
     // Apply show_tray_icon setting
     let settings = settings::get_settings(app_handle);
@@ -288,7 +270,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     // Refresh tray menu when model state changes
     let app_handle_for_listener = app_handle.clone();
     app_handle.listen("model-state-changed", move |_| {
-        tray::update_tray_menu(&app_handle_for_listener, &tray::TrayIconState::Idle, None);
+        tray::refresh_tray(&app_handle_for_listener);
     });
 
     // Get the autostart manager and configure based on user setting
@@ -317,19 +299,24 @@ fn release_smoke_enabled() -> bool {
         .unwrap_or(false)
 }
 
+// Long fixture runs must be able to verify History without typing into
+// whichever window is active at Stop. macOS forces the normal paste method.
+struct HistoryOnlySmoke;
+
 fn initialize_release_smoke_input(app_handle: &AppHandle) {
     if !release_smoke_enabled() {
         return;
     }
 
-    log::info!("Release smoke initializing input from backend");
-
-    if let Err(err) = commands::initialize_enigo(app_handle.clone()) {
-        log::warn!("Release smoke failed to initialize Enigo: {}", err);
+    if std::env::var("UTTR_RELEASE_SMOKE_HISTORY_ONLY").as_deref() == Ok("1") {
+        app_handle.manage(HistoryOnlySmoke);
+        log::info!("Release smoke history-only mode active");
     }
 
-    if let Err(err) = commands::initialize_shortcuts(app_handle.clone()) {
-        log::warn!("Release smoke failed to initialize shortcuts: {}", err);
+    log::info!("Release smoke initializing input from backend");
+
+    if let Err(err) = commands::start_input(app_handle) {
+        log::warn!("Release smoke failed to initialize input: {}", err);
     }
 }
 
@@ -404,6 +391,7 @@ pub fn run() {
         commands::show_main_window,
         commands::get_app_dir_path,
         commands::log_frontend_startup,
+        commands::get_app_language,
         commands::get_app_settings,
         commands::get_post_process_api_key_statuses,
         commands::get_default_settings,
@@ -421,8 +409,7 @@ pub fn run() {
         commands::access::get_install_access_snapshot,
         commands::access::set_dev_install_access_override,
         commands::check_apple_intelligence_available,
-        commands::initialize_enigo,
-        commands::initialize_shortcuts,
+        commands::initialize_input,
         commands::models::get_available_models,
         commands::models::get_model_info,
         commands::models::download_model,
@@ -460,7 +447,9 @@ pub fn run() {
         commands::transcription::unload_model_manually,
         commands::transcription::clear_file_transcription_history,
         commands::transcription::transcribe_audio_file,
-        commands::history::get_history_entries,
+        commands::history::get_dictation_history,
+        commands::history::get_meeting_history,
+        commands::history::get_history_entry,
         commands::history::toggle_history_entry_saved,
         commands::history::get_audio_file_path,
         commands::history::get_meeting_playback,
@@ -568,8 +557,7 @@ pub fn run() {
             }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 log::info!("Theme changed to: {:?}", theme);
-                // Update tray icon to match new theme, maintaining idle state
-                utils::change_tray_icon(&window.app_handle(), utils::TrayIconState::Idle);
+                tray::refresh_tray(window.app_handle());
             }
             _ => {}
         })

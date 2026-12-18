@@ -314,8 +314,7 @@ const installInitialNavigation = () => {
       case "get_transcription_model_status":
         return "parakeet-tdt-0.6b-v3";
       case "has_any_models_available":
-      case "initialize_enigo":
-      case "initialize_shortcuts":
+      case "initialize_input":
       case "is_recording":
         return cmd === "is_recording"
           ? review.sessionWindowState?.stage === "active"
@@ -369,8 +368,44 @@ const installInitialNavigation = () => {
           support: review.fullSystemAudio.supportStatus,
           readiness: review.fullSystemAudio.readinessStatus,
         };
-      case "get_history_entries":
-        return review.historyEntries;
+      case "get_history_entry":
+      case "get_dictation_history":
+      case "get_meeting_history": {
+        const rows = review.historyEntries.map(
+          (entry: (typeof sampleHistoryEntries)[number]) => {
+            const summary =
+              reviewState === "missing-summary"
+                ? null
+                : entry.post_processed_text;
+            return {
+              ...entry,
+              post_processed_text: summary,
+              display_text: summary || entry.transcription_text,
+              meeting:
+                entry.recording_source === "full_system_audio"
+                  ? {
+                      audio: "ready",
+                      transcript: "ready",
+                      summary: summary ? "ready" : "unavailable",
+                      video: "unavailable",
+                    }
+                  : null,
+            };
+          },
+        );
+        if (cmd === "get_history_entry")
+          return (
+            rows.find((entry: { id: number }) => entry.id === args.id) ?? null
+          );
+        if (cmd === "get_dictation_history")
+          return rows.filter((entry: { meeting: unknown }) => !entry.meeting);
+        return {
+          entries: rows.filter((entry: { meeting: unknown }) => entry.meeting),
+          next: null,
+        };
+      }
+      case "get_meeting_playback":
+        return null;
       case "get_audio_file_path":
         return `/tmp/${args.fileName || "uttr-review.wav"}`;
       case "start_full_system_audio_session":
@@ -388,13 +423,13 @@ const installInitialNavigation = () => {
         review.historyEntries = review.historyEntries.map((entry: any) =>
           entry.id === args.id ? { ...entry, saved: !entry.saved } : entry,
         );
-        dispatchTauriEvent("history-updated", null);
+        dispatchTauriEvent("history-updated", args.id);
         return null;
       case "delete_history_entry":
         review.historyEntries = review.historyEntries.filter(
           (entry: any) => entry.id !== args.id,
         );
-        dispatchTauriEvent("history-updated", null);
+        dispatchTauriEvent("history-updated", args.id);
         return null;
       default:
         throw new Error(`Unhandled Tauri command in UX review mock: ${cmd}`);

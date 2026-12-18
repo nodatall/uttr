@@ -98,6 +98,12 @@ pub fn log_frontend_startup(message: String) {
 
 #[tauri::command]
 #[specta::specta]
+pub fn get_app_language(app: AppHandle) -> String {
+    get_settings(&app).app_language
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn get_app_settings(app: AppHandle) -> Result<AppSettings, String> {
     let mut settings = get_settings(&app);
     match crate::byok_secrets::migrate_plaintext_api_keys(&app, &mut settings) {
@@ -118,7 +124,10 @@ pub fn get_post_process_api_key_statuses(app: AppHandle) -> Result<HashMap<Strin
         .post_process_providers
         .iter()
         .map(|provider| provider.id.as_str())
-        .chain(std::iter::once(crate::byok_secrets::ELEVENLABS_SECRET_KEY));
+        .chain([
+            crate::byok_secrets::ELEVENLABS_SECRET_KEY,
+            crate::byok_secrets::SONIOX_SECRET_KEY,
+        ]);
     Ok(provider_ids
         .map(|provider_id| {
             let has_key = crate::byok_secrets::load_provider_api_key(&app, &settings, provider_id)
@@ -138,13 +147,14 @@ pub fn get_default_settings() -> Result<AppSettings, String> {
 #[tauri::command]
 #[specta::specta]
 pub fn complete_onboarding(app: AppHandle) -> Result<(), String> {
-    let mut settings = get_settings(&app);
-    crate::settings::ensure_default_selected_transcription_model(&mut settings);
-    if !settings.onboarding_completed {
-        settings.onboarding_completed = true;
-    }
-    write_settings(&app, settings);
-    Ok(())
+    use crate::managers::model::{ModelManager, COHERE_MODEL_ID};
+    let cohere_ready = app
+        .state::<std::sync::Arc<ModelManager>>()
+        .get_model_info(COHERE_MODEL_ID)
+        .is_some_and(|model| model.is_recommended && model.is_downloaded);
+    crate::settings::update_settings(&app, |settings| {
+        crate::settings::finish_onboarding(settings, cohere_ready);
+    })
 }
 
 #[tauri::command]
@@ -293,11 +303,7 @@ pub fn check_apple_intelligence_available() -> bool {
     }
 }
 
-/// Try to initialize Enigo (keyboard/mouse simulation).
-/// On macOS, this will return an error if accessibility permissions are not granted.
-#[specta::specta]
-#[tauri::command]
-pub fn initialize_enigo(app: AppHandle) -> Result<(), String> {
+fn initialize_enigo(app: &AppHandle) -> Result<(), String> {
     use crate::input::EnigoState;
 
     // Check if already initialized
@@ -330,24 +336,41 @@ pub fn initialize_enigo(app: AppHandle) -> Result<(), String> {
 /// Marker state to track if shortcuts have been initialized.
 pub struct ShortcutsInitialized;
 
-/// Initialize keyboard shortcuts.
-/// On macOS, this should be called after accessibility permissions are granted.
-/// This is idempotent - calling it multiple times is safe.
 #[specta::specta]
 #[tauri::command]
-pub fn initialize_shortcuts(app: AppHandle) -> Result<(), String> {
-    // Check if already initialized
+pub async fn initialize_input(app: AppHandle) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    if !get_settings(&app).onboarding_completed {
+        return Err("Onboarding is incomplete".into());
+    }
+    // Check again at registration. Either grant can change while onboarding saves.
+    #[cfg(target_os = "macos")]
+    if !tauri_plugin_macos_permissions::check_accessibility_permission().await
+        || !tauri_plugin_macos_permissions::check_microphone_permission().await
+    {
+        return Err("Input permissions are missing".into());
+    }
+    // The OS checks are synchronous inside the plugin's async functions.
+    // Reject a late result before it can enable a hidden, timed-out launch.
+    if started.elapsed() > std::time::Duration::from_millis(1500) {
+        return Err("Input permission check timed out".into());
+    }
+    start_input(&app)
+}
+
+// The isolated release smoke also starts input here, before its webview loads.
+pub(super) fn start_input(app: &AppHandle) -> Result<(), String> {
+    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = STARTING.lock().map_err(|_| "Input initialization failed")?;
     if app.try_state::<ShortcutsInitialized>().is_some() {
-        log::debug!("Shortcuts already initialized");
         return Ok(());
     }
-
-    // Initialize shortcuts
-    crate::shortcut::init_shortcuts(&app);
-
-    // Mark as initialized
+    initialize_enigo(app)?;
+    crate::shortcut::init_shortcuts(app)?;
     app.manage(ShortcutsInitialized);
-
+    // The monitor checks immediately and opens a warm stream only in always-on mode.
+    app.state::<std::sync::Arc<crate::managers::audio::AudioRecordingManager>>()
+        .start_recovery_monitor();
     log::info!("Shortcuts initialized successfully");
     Ok(())
 }

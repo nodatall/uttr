@@ -8,6 +8,7 @@ import ScreenCaptureKit
 private let activeSessionLock = NSLock()
 private var activeSession: AnyObject?
 private var liveLevelCallback: UttrFullSystemAudioLevelCallback?
+private var liveLevelsActive: UttrFullSystemAudioLevelsActive?
 
 private final class LockedBool: @unchecked Sendable {
     private let lock = NSLock()
@@ -122,7 +123,7 @@ private func makePcmBuffer(
 }
 
 private func emitLiveLevels(samples: [Float]) {
-    guard let liveLevelCallback, !samples.isEmpty else {
+    guard let liveLevelCallback, !samples.isEmpty, liveLevelsActive?() == 1 else {
         return
     }
 
@@ -427,8 +428,10 @@ private final class FullSystemAudioCaptureSession: NSObject, SCStreamOutput, SCS
 
 @_cdecl("uttr_full_system_audio_set_level_callback")
 public func uttrFullSystemAudioSetLevelCallback(
-    _ callback: UttrFullSystemAudioLevelCallback?
+    _ callback: UttrFullSystemAudioLevelCallback?,
+    _ active: UttrFullSystemAudioLevelsActive?
 ) {
+    liveLevelsActive = active
     liveLevelCallback = callback
 }
 

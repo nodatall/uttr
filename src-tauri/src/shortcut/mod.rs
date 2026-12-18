@@ -23,6 +23,7 @@ use tauri_plugin_autostart::ManagerExt;
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::full_system_audio::FullSystemAudioSessionManager;
 use crate::managers::model::{GROQ_MODEL_WHISPER_LARGE_V3, OPENAI_MODEL_GPT_4O_TRANSCRIBE};
+use crate::managers::transcription::TranscriptionManager;
 use crate::settings::{
     self, get_settings, normalize_custom_vocabulary_terms, AutoSubmitKey, ByokValidationState,
     ClipboardHandling, KeyboardImplementation, OverlayPosition, PasteMethod, ShortcutBinding,
@@ -33,30 +34,75 @@ use crate::tray;
 
 // Note: Commands are accessed via shortcut::handy_keys:: in lib.rs
 
-/// Initialize shortcuts using the configured implementation
-pub fn init_shortcuts(app: &AppHandle) {
-    let user_settings = settings::load_or_create_app_settings(app);
+// Older releases could save Tauri as a fallback even when it rejected the
+// dictation binding. Keep valid choices, including a Tauri shortcut that is
+// temporarily unavailable, and only return a backend that actually registered.
+fn register_startup_backend(
+    saved: KeyboardImplementation,
+    primary: &str,
+    mut register: impl FnMut(KeyboardImplementation) -> Result<(), String>,
+) -> Result<KeyboardImplementation, String> {
+    use KeyboardImplementation::{HandyKeys, Tauri};
 
-    // Check which implementation to use
-    match user_settings.keyboard_implementation {
-        KeyboardImplementation::Tauri => {
-            tauri_impl::init_shortcuts(app);
+    let supports_tauri = tauri_impl::validate_shortcut(primary).is_ok();
+    let preferred =
+        if saved == Tauri && !supports_tauri && handy_keys::validate_shortcut(primary).is_ok() {
+            HandyKeys
+        } else {
+            saved
+        };
+    match register(preferred) {
+        Ok(()) => Ok(preferred),
+        Err(error) if preferred == HandyKeys && supports_tauri => {
+            warn!("Failed to initialize handy-keys, trying Tauri: {error}");
+            register(Tauri)?;
+            Ok(Tauri)
         }
-        KeyboardImplementation::HandyKeys => {
-            if let Err(e) = handy_keys::init_shortcuts(app) {
-                error!("Failed to initialize handy-keys shortcuts: {}", e);
-                // Fall back to Tauri implementation and persist this fallback
-                warn!("Falling back to Tauri global shortcut implementation and saving fallback to settings");
+        Err(error) => Err(error),
+    }
+}
 
-                // Update settings to persist the fallback so we don't retry HandyKeys on next launch
-                let mut settings = settings::get_settings(app);
-                settings.keyboard_implementation = KeyboardImplementation::Tauri;
-                settings::write_settings(app, settings);
-
-                tauri_impl::init_shortcuts(app);
+pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
+    let settings = settings::get_settings(app);
+    let saved = settings.keyboard_implementation;
+    let active = register_startup_backend(
+        saved,
+        &settings.bindings["transcribe"].current_binding,
+        |implementation| match implementation {
+            KeyboardImplementation::Tauri => tauri_impl::init_shortcuts(app),
+            KeyboardImplementation::HandyKeys => handy_keys::init_shortcuts(app),
+        },
+    )?;
+    if active != saved {
+        if let Err(error) = save_backend(app, active, &[]) {
+            // A retry must not encounter leftover registrations or a second listener.
+            match active {
+                KeyboardImplementation::Tauri => unregister_all_shortcuts(app, active),
+                KeyboardImplementation::HandyKeys => drop_handy_keys(app),
             }
+            return Err(error);
         }
     }
+    Ok(())
+}
+
+fn save_backend(
+    app: &AppHandle,
+    implementation: KeyboardImplementation,
+    reset_bindings: &[String],
+) -> Result<(), String> {
+    settings::update_settings(app, |settings| {
+        settings.keyboard_implementation = implementation
+    })?;
+    let _ = app.emit(
+        "settings-changed",
+        serde_json::json!({
+            "setting": "keyboard_implementation",
+            "value": implementation,
+            "reset_bindings": reset_bindings
+        }),
+    );
+    Ok(())
 }
 
 /// Refresh shortcut registrations for the active implementation.
@@ -72,7 +118,7 @@ pub fn refresh_shortcuts(app: &AppHandle) -> Result<(), String> {
     match implementation {
         KeyboardImplementation::Tauri => {
             unregister_all_shortcuts(app, implementation);
-            let _ = register_all_shortcuts_for_implementation(app, implementation);
+            register_all_shortcuts_for_implementation(app, implementation)?;
             Ok(())
         }
         KeyboardImplementation::HandyKeys => {
@@ -82,8 +128,8 @@ pub fn refresh_shortcuts(app: &AppHandle) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            restart_handy_keys_with_rollback(app)?;
-            Ok(())
+            drop_handy_keys(app);
+            init_shortcuts(app)
         }
     }
 }
@@ -196,7 +242,7 @@ pub fn change_binding(
             b.current_binding = binding;
             settings.bindings.insert(id.clone(), b.clone());
             settings::write_settings(&app, settings);
-            tray::update_tray_menu(&app, &tray::TrayIconState::Idle, None);
+            tray::refresh_tray(&app);
             return Ok(BindingResponse {
                 success: true,
                 binding: Some(b.clone()),
@@ -244,7 +290,7 @@ pub fn change_binding(
 
     // Save the settings
     settings::write_settings(&app, settings);
-    tray::update_tray_menu(&app, &tray::TrayIconState::Idle, None);
+    tray::refresh_tray(&app);
 
     // Return the updated binding
     Ok(BindingResponse {
@@ -331,42 +377,34 @@ pub fn change_keyboard_implementation_setting(
         });
     }
 
-    info!(
-        "Switching keyboard implementation from {:?} to {:?}",
-        current_impl, new_impl
-    );
-
-    // Unregister all shortcuts from the current implementation
+    // Reject incompatible dictation shortcuts before touching a working listener.
+    validate_shortcut_for_implementation(
+        &current_settings.bindings["transcribe"].current_binding,
+        new_impl,
+    )?;
     unregister_all_shortcuts(&app, current_impl);
 
-    // Update the setting
-    let mut settings = settings::get_settings(&app);
-    settings.keyboard_implementation = new_impl;
-    settings::write_settings(&app, settings);
-
-    // Initialize new implementation if needed (HandyKeys needs state)
-    if new_impl == KeyboardImplementation::HandyKeys {
-        if initialize_handy_keys_with_rollback(&app)? {
-            // Shortcuts already registered during init
-            return Ok(ImplementationChangeResult {
-                success: true,
-                reset_bindings: vec![],
-            });
+    let registration = if new_impl == KeyboardImplementation::HandyKeys
+        && app.try_state::<handy_keys::HandyKeysState>().is_none()
+    {
+        handy_keys::init_shortcuts(&app).map(|()| Vec::new())
+    } else {
+        register_all_shortcuts_for_implementation(&app, new_impl)
+    };
+    let reset_bindings = match registration {
+        Ok(reset_bindings) => {
+            if let Err(error) = save_backend(&app, new_impl, &reset_bindings) {
+                unregister_all_shortcuts(&app, new_impl);
+                register_all_shortcuts_for_implementation(&app, current_impl)?;
+                return Err(error);
+            }
+            reset_bindings
         }
-    }
-
-    // Register all shortcuts with new implementation, resetting invalid ones
-    let reset_bindings = register_all_shortcuts_for_implementation(&app, new_impl);
-
-    // Emit event to notify frontend of the change
-    let _ = app.emit(
-        "settings-changed",
-        serde_json::json!({
-            "setting": "keyboard_implementation",
-            "value": implementation,
-            "reset_bindings": reset_bindings
-        }),
-    );
+        Err(error) => {
+            register_all_shortcuts_for_implementation(&app, current_impl)?;
+            return Err(error);
+        }
+    };
 
     info!("Keyboard implementation switched to {:?}", new_impl);
 
@@ -445,9 +483,14 @@ fn unregister_all_shortcuts(app: &AppHandle, implementation: KeyboardImplementat
 fn register_all_shortcuts_for_implementation(
     app: &AppHandle,
     implementation: KeyboardImplementation,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut reset_bindings = Vec::new();
-    let default_bindings = settings::get_default_settings().bindings;
+    // Fail before registering any secondary shortcuts so rollback is safe.
+    let mut default_bindings = settings::get_default_settings()
+        .bindings
+        .into_iter()
+        .collect::<Vec<_>>();
+    default_bindings.sort_by_key(|(id, _)| id != "transcribe");
     let mut current_settings = settings::get_settings(app);
 
     for (id, default_binding) in &default_bindings {
@@ -486,6 +529,11 @@ fn register_all_shortcuts_for_implementation(
         };
 
         if let Err(e) = result {
+            // A failed switch must roll back. During refresh or restoration
+            // keep registering the other shortcuts even if dictation is busy.
+            if id == "transcribe" && implementation != current_settings.keyboard_implementation {
+                return Err(e);
+            }
             error!(
                 "Failed to register shortcut '{}' for {:?}: {}",
                 id, implementation, e
@@ -498,55 +546,12 @@ fn register_all_shortcuts_for_implementation(
         settings::write_settings(app, current_settings);
     }
 
-    reset_bindings
+    Ok(reset_bindings)
 }
 
-/// Initialize HandyKeys if not already initialized, with rollback on failure
-fn initialize_handy_keys_with_rollback(app: &AppHandle) -> Result<bool, String> {
-    if app.try_state::<handy_keys::HandyKeysState>().is_some() {
-        return Ok(false); // Already initialized, caller should continue
-    }
-
-    if let Err(e) = handy_keys::init_shortcuts(app) {
-        error!("Failed to initialize HandyKeys: {}", e);
-        // Rollback to Tauri
-        let mut settings = settings::get_settings(app);
-        settings.keyboard_implementation = KeyboardImplementation::Tauri;
-        settings::write_settings(app, settings);
-        tauri_impl::init_shortcuts(app);
-        return Err(format!(
-            "Failed to initialize HandyKeys: {}. Reverted to Tauri.",
-            e
-        ));
-    }
-
-    // init_shortcuts already registered shortcuts
-    Ok(true)
-}
-
-fn restart_handy_keys_with_rollback(app: &AppHandle) -> Result<(), String> {
-    if app.try_state::<handy_keys::HandyKeysState>().is_some() {
-        info!("Restarting handy-keys state during shortcut refresh");
-        #[allow(deprecated)]
-        {
-            let old_state = app.unmanage::<handy_keys::HandyKeysState>();
-            drop(old_state);
-        }
-    }
-
-    if let Err(e) = handy_keys::init_shortcuts(app) {
-        error!("Failed to restart HandyKeys: {}", e);
-        let mut settings = settings::get_settings(app);
-        settings.keyboard_implementation = KeyboardImplementation::Tauri;
-        settings::write_settings(app, settings);
-        tauri_impl::init_shortcuts(app);
-        return Err(format!(
-            "Failed to restart HandyKeys: {}. Reverted to Tauri.",
-            e
-        ));
-    }
-
-    Ok(())
+#[allow(deprecated)]
+fn drop_handy_keys(app: &AppHandle) {
+    drop(app.unmanage::<handy_keys::HandyKeysState>());
 }
 
 // ============================================================================
@@ -611,6 +616,9 @@ pub fn change_translate_to_english_setting(app: AppHandle, enabled: bool) -> Res
 #[specta::specta]
 pub fn change_selected_language_setting(app: AppHandle, language: String) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
+    if settings.selected_language != language {
+        app.state::<Arc<TranscriptionManager>>().reset_groq_health();
+    }
     settings.selected_language = language;
     settings::write_settings(&app, settings);
     Ok(())
@@ -713,6 +721,7 @@ pub fn change_update_checks_setting(app: AppHandle, enabled: bool) -> Result<(),
     let mut settings = settings::get_settings(&app);
     settings.update_checks_enabled = enabled;
     settings::write_settings(&app, settings);
+    tray::refresh_tray(&app);
 
     let _ = app.emit(
         "settings-changed",
@@ -954,7 +963,7 @@ fn maybe_select_first_api_key_transcription_model(
     api_key: &str,
     already_had_api_key: bool,
 ) -> bool {
-    if api_key.trim().is_empty() || already_had_api_key || settings.scribe_live_dictation {
+    if api_key.trim().is_empty() || already_had_api_key || settings.live_dictation_enabled() {
         return false;
     }
 
@@ -974,7 +983,10 @@ pub fn change_post_process_api_key_setting(
     api_key: String,
 ) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
-    if provider_id != crate::byok_secrets::ELEVENLABS_SECRET_KEY {
+    if !matches!(
+        provider_id.as_str(),
+        crate::byok_secrets::ELEVENLABS_SECRET_KEY | crate::byok_secrets::SONIOX_SECRET_KEY
+    ) {
         validate_provider_exists(&settings, &provider_id)?;
     }
     let trimmed_api_key = api_key.trim();
@@ -993,6 +1005,7 @@ pub fn change_post_process_api_key_setting(
     }
 
     if provider_id == "groq" {
+        app.state::<Arc<TranscriptionManager>>().reset_groq_health();
         settings.byok_validation_state = ByokValidationState::Unknown;
         settings.byok_enabled = false;
     }
@@ -1135,7 +1148,7 @@ pub fn change_app_language_setting(app: AppHandle, language: String) -> Result<(
     settings::write_settings(&app, settings);
 
     // Refresh the tray menu with the new language
-    tray::update_tray_menu(&app, &tray::TrayIconState::Idle, Some(&language));
+    tray::refresh_tray(&app);
 
     Ok(())
 }
@@ -1157,6 +1170,68 @@ pub fn change_show_tray_icon_setting(app: AppHandle, enabled: bool) -> Result<()
 mod tests {
     use super::*;
     use crate::managers::model::DEFAULT_LOCAL_MODEL_ID;
+
+    #[test]
+    fn saved_tauri_fn_recovers_only_after_handy_keys_registration_succeeds() {
+        use KeyboardImplementation::{HandyKeys, Tauri};
+        let mut settings = settings::get_default_settings();
+        settings.keyboard_implementation = Tauri;
+        settings
+            .bindings
+            .get_mut("transcribe")
+            .unwrap()
+            .current_binding = "fn".into();
+        let mut attempts = Vec::new();
+        for available in [false, true] {
+            let registered = register_startup_backend(
+                settings.keyboard_implementation,
+                &settings.bindings["transcribe"].current_binding,
+                |backend| {
+                    attempts.push(backend);
+                    if available {
+                        Ok(())
+                    } else {
+                        Err("listener unavailable".into())
+                    }
+                },
+            );
+            assert_eq!(registered.is_ok(), available);
+            if let Ok(backend) = registered {
+                settings.keyboard_implementation = backend;
+            }
+            assert_eq!(
+                settings.keyboard_implementation,
+                if available { HandyKeys } else { Tauri }
+            );
+            assert_eq!(settings.bindings["transcribe"].current_binding, "fn");
+        }
+        assert_eq!(attempts, [HandyKeys, HandyKeys]);
+    }
+
+    #[test]
+    fn backend_recovery_preserves_valid_choices_and_rejects_incompatible_fallbacks() {
+        use KeyboardImplementation::{HandyKeys, Tauri};
+        for (saved, binding, accepted, expected) in [
+            (Tauri, "ctrl+space", Some(Tauri), vec![Tauri]),
+            (Tauri, "ctrl+space", None, vec![Tauri]),
+            (HandyKeys, "fn", None, vec![HandyKeys]),
+            (HandyKeys, "shift+fn", Some(HandyKeys), vec![HandyKeys]),
+            (HandyKeys, "ctrl+space", Some(Tauri), vec![HandyKeys, Tauri]),
+            (HandyKeys, "ctrl+space", None, vec![HandyKeys, Tauri]),
+        ] {
+            let mut attempts = Vec::new();
+            let result = register_startup_backend(saved, binding, |backend| {
+                attempts.push(backend);
+                if Some(backend) == accepted {
+                    Ok(())
+                } else {
+                    Err("registration failed".into())
+                }
+            });
+            assert_eq!(attempts, expected);
+            assert_eq!(result.ok(), accepted);
+        }
+    }
 
     #[test]
     fn first_groq_api_key_selects_groq_transcription_model() {
@@ -1189,6 +1264,8 @@ mod tests {
     #[test]
     fn saving_keys_preserves_explicit_live_and_compatible_model_choices() {
         for (live, provider) in [
+            (false, "soniox"),
+            (true, "soniox"),
             (false, "elevenlabs"),
             (true, "elevenlabs"),
             (true, "groq"),

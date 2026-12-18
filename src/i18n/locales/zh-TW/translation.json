@@ -41,6 +41,12 @@
     "subtitle": "首先，請選擇一種模型",
     "recommended": "推薦",
     "download": "下載",
+    "setupTitle": "設定聽寫",
+    "setupDescription": "這台 Mac 預設使用 Cohere。只需下載一次模型，即可在裝置上將語音轉為文字。",
+    "downloadAndUse": "下載並使用 {{model}}",
+    "useModel": "使用 {{model}}",
+    "useCloud": "改用雲端的 Groq",
+    "installingCohere": "正在這台 Mac 上安裝 Cohere…",
     "downloading": "下載中...",
     "customModelDescription": "官方不支援",
     "downloadFailed": "下載失敗，請重試",
@@ -117,7 +123,9 @@
       "granted": "已授予",
       "waiting": "等待中...",
       "allGranted": "全部完成！",
+      "retry": "重試",
       "errors": {
+        "startupFailed": "Uttr 無法啟動聽寫。請檢查權限後再試一次。",
         "checkFailed": "檢查權限失敗，請重試",
         "requestFailed": "請求權限失敗，請重試"
       },

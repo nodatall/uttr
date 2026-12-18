@@ -1,12 +1,14 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use rubato::{FftFixedIn, Resampler};
 use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::default::{get_codecs, get_probe};
@@ -24,37 +26,56 @@ pub struct ImportedAudioFile {
     pub samples: Vec<f32>,
 }
 
+/// Only microphone smoke fixtures need the whole recording in memory.
 pub fn import_audio_file(path: impl AsRef<Path>) -> Result<ImportedAudioFile> {
     let path = path.as_ref();
-    validate_audio_path(path)?;
-
-    let (samples, input_sample_rate) = decode_audio_file(path)?;
-    if samples.is_empty() {
-        return Err(anyhow!(
-            "The selected audio file did not contain any audio samples."
-        ));
-    }
-
-    let samples = if input_sample_rate == TARGET_SAMPLE_RATE {
-        samples
-    } else {
-        resample_samples(&samples, input_sample_rate, TARGET_SAMPLE_RATE)?
-    };
-
-    if samples.is_empty() {
-        return Err(anyhow!(
-            "The selected audio file did not contain any usable audio."
-        ));
-    }
-
+    let mut staged = stage_audio_file(path, || false)?;
     Ok(ImportedAudioFile {
         path: path.to_path_buf(),
         sample_rate: TARGET_SAMPLE_RATE,
-        samples,
+        samples: staged.read_samples(0..staged.sample_count(), || false)?,
     })
 }
 
-fn validate_audio_path(path: &Path) -> Result<()> {
+#[derive(Debug)]
+pub struct StagedAudioFile {
+    file: File,
+    sample_count: usize,
+}
+
+impl StagedAudioFile {
+    pub fn sample_count(&self) -> usize {
+        self.sample_count
+    }
+
+    pub fn read_samples(
+        &mut self,
+        range: Range<usize>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Vec<f32>> {
+        ensure!(
+            range.start <= range.end && range.end <= self.sample_count,
+            "Invalid audio range"
+        );
+        ensure!(!cancelled(), "Transcription cancelled");
+        self.file.seek(SeekFrom::Start(range.start as u64 * 4))?;
+        let mut samples = Vec::with_capacity(range.len());
+        let mut buffer = [0u8; 64 * 1024];
+        while samples.len() < range.len() {
+            ensure!(!cancelled(), "Transcription cancelled");
+            let bytes = buffer.len().min((range.len() - samples.len()) * 4);
+            self.file.read_exact(&mut buffer[..bytes])?;
+            samples.extend(
+                buffer[..bytes]
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
+            );
+        }
+        Ok(samples)
+    }
+}
+
+fn open_audio_file(path: &Path) -> Result<(File, u64)> {
     if !path.exists() {
         return Err(anyhow!("The selected audio file could not be found."));
     }
@@ -63,8 +84,9 @@ fn validate_audio_path(path: &Path) -> Result<()> {
         return Err(anyhow!("The selected path is not a file."));
     }
 
-    let metadata = path.metadata()?;
-    if metadata.len() > MAX_AUDIO_IMPORT_BYTES {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > MAX_AUDIO_IMPORT_BYTES {
         return Err(anyhow!(
             "The selected audio file is too large. Choose a file under 512 MB."
         ));
@@ -77,7 +99,7 @@ fn validate_audio_path(path: &Path) -> Result<()> {
         return Err(anyhow!(unsupported_format_message(Some(&extension))));
     }
 
-    Ok(())
+    Ok((file, size))
 }
 
 fn max_decoded_samples_for_rate(sample_rate: u32) -> usize {
@@ -104,8 +126,13 @@ fn unsupported_format_message(extension: Option<&str>) -> String {
     }
 }
 
-fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let file = File::open(path)?;
+pub fn stage_audio_file(
+    path: impl AsRef<Path>,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<StagedAudioFile> {
+    let path = path.as_ref();
+    ensure!(!cancelled(), "Transcription cancelled");
+    let (file, size) = open_audio_file(path)?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
 
     let mut hint = Hint::new();
@@ -127,13 +154,15 @@ fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32)> {
 
     let track_id = track.id;
     let mut decoder = get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
-    let mut samples = Vec::new();
-    let mut sample_rate = track
+    // WAV data length is exact. Compressed tracks may only report an estimate.
+    let wav_frames = track
         .codec_params
-        .sample_rate
-        .ok_or_else(|| anyhow!("The selected audio file is missing a sample rate."))?;
-
+        .n_frames
+        .filter(|_| normalized_extension(path).as_deref() == Some("wav"));
+    let mut writer = None;
+    let mut mono = Vec::new();
     loop {
+        ensure!(!cancelled(), "Transcription cancelled");
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(SymphoniaError::ResetRequired) => {
@@ -169,16 +198,33 @@ fn decode_audio_file(path: &Path) -> Result<(Vec<f32>, u32)> {
             Err(err) => return Err(err.into()),
         };
 
-        sample_rate = decoded.spec().rate;
-        append_mono_samples(decoded, &mut samples);
-        if samples.len() > max_decoded_samples_for_rate(sample_rate) {
-            return Err(anyhow!(
-                "The selected audio file is too long. Choose a file under 2 hours."
-            ));
-        }
+        // The decoded rate can come from codec-specific configuration rather
+        // than the container. Keep it fixed across packets.
+        let rate = decoded.spec().rate;
+        let writer = match &mut writer {
+            Some(writer) => writer,
+            None => writer.insert(AudioWriter::new(rate)?),
+        };
+        ensure!(
+            rate == writer.input_rate,
+            "The selected audio file changed sample rate."
+        );
+        mono.clear();
+        append_mono_samples(decoded, &mut mono);
+        writer.push(&mono)?;
     }
-
-    Ok((samples, sample_rate))
+    ensure!(!cancelled(), "Transcription cancelled");
+    ensure!(
+        format.into_inner().byte_len() == Some(size),
+        "The selected audio file changed during import."
+    );
+    let writer = writer
+        .ok_or_else(|| anyhow!("The selected audio file did not contain any audio samples."))?;
+    ensure!(
+        wav_frames.is_none_or(|frames| writer.input_count as u64 == frames),
+        "The selected WAV file is incomplete."
+    );
+    writer.finish()
 }
 
 fn append_mono_samples(decoded: AudioBufferRef<'_>, output: &mut Vec<f32>) {
@@ -199,44 +245,115 @@ fn append_mono_samples(decoded: AudioBufferRef<'_>, output: &mut Vec<f32>) {
     }
 }
 
-fn resample_samples(
-    samples: &[f32],
-    input_sample_rate: u32,
-    output_sample_rate: u32,
-) -> Result<Vec<f32>> {
-    if samples.is_empty() {
-        return Ok(Vec::new());
-    }
+struct AudioWriter {
+    file: BufWriter<File>,
+    input_rate: u32,
+    input_count: usize,
+    output_count: usize,
+    resampler: Option<FftFixedIn<f32>>,
+    pending: Vec<f32>,
+    bytes: Vec<u8>,
+}
 
-    let mut resampler = FftFixedIn::<f32>::new(
-        input_sample_rate as usize,
-        output_sample_rate as usize,
-        RESAMPLER_CHUNK_SIZE,
-        1,
-        1,
-    )?;
-    let mut resampled = Vec::new();
-    let mut offset = 0usize;
-
-    while offset < samples.len() {
-        let end = (offset + RESAMPLER_CHUNK_SIZE).min(samples.len());
-        let mut chunk = samples[offset..end].to_vec();
-        if chunk.len() < RESAMPLER_CHUNK_SIZE {
-            chunk.resize(RESAMPLER_CHUNK_SIZE, 0.0);
+impl AudioWriter {
+    fn new(input_rate: u32) -> Result<Self> {
+        let resampler = if input_rate == TARGET_SAMPLE_RATE {
+            None
+        } else {
+            Some(FftFixedIn::new(
+                input_rate as usize,
+                TARGET_SAMPLE_RATE as usize,
+                RESAMPLER_CHUNK_SIZE,
+                1,
+                1,
+            )?)
+        };
+        // Linux O_TMPFILE can inherit broader permissions than the named-file fallback.
+        // Restrict the anonymous file before writing any audio to it.
+        let file = tempfile::tempfile()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-
-        let processed = resampler
-            .process(&[&chunk], None)
-            .map_err(|err| anyhow!("Failed to resample audio: {}", err))?;
-        resampled.extend_from_slice(&processed[0]);
-        offset = end;
+        Ok(Self {
+            file: BufWriter::new(file),
+            input_rate,
+            input_count: 0,
+            output_count: 0,
+            resampler,
+            pending: Vec::with_capacity(RESAMPLER_CHUNK_SIZE),
+            bytes: Vec::new(),
+        })
     }
 
-    let expected_length = ((samples.len() as f64) * output_sample_rate as f64
-        / input_sample_rate as f64)
-        .round() as usize;
-    resampled.truncate(expected_length);
-    Ok(resampled)
+    fn push(&mut self, mut samples: &[f32]) -> Result<()> {
+        ensure!(
+            samples.len() <= max_decoded_samples_for_rate(self.input_rate) - self.input_count,
+            "The selected audio file is too long. Choose a file under 2 hours."
+        );
+        self.input_count += samples.len();
+        if self.resampler.is_none() {
+            return self.write_samples(samples);
+        }
+        while !samples.is_empty() {
+            let take = (RESAMPLER_CHUNK_SIZE - self.pending.len()).min(samples.len());
+            self.pending.extend_from_slice(&samples[..take]);
+            samples = &samples[take..];
+            if self.pending.len() == RESAMPLER_CHUNK_SIZE {
+                self.process_block(usize::MAX)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_block(&mut self, limit: usize) -> Result<()> {
+        let output = self
+            .resampler
+            .as_mut()
+            .unwrap()
+            .process(&[&self.pending], None)?;
+        self.pending.clear();
+        self.write_samples(&output[0][..output[0].len().min(limit)])
+    }
+
+    fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
+        self.bytes.clear();
+        self.bytes
+            .extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        self.file.write_all(&self.bytes)?;
+        self.output_count += samples.len();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<StagedAudioFile> {
+        ensure!(
+            self.input_count > 0,
+            "The selected audio file did not contain any audio samples."
+        );
+        let expected = (self.input_count as f64 * TARGET_SAMPLE_RATE as f64
+            / self.input_rate as f64)
+            .round() as usize;
+        ensure!(
+            expected > 0,
+            "The selected audio file did not contain any usable audio."
+        );
+        // The FFT can retain frames even after an exact 1024-sample block.
+        // Only pad at EOF, draining until the original duration is covered.
+        while self.output_count < expected {
+            self.pending.resize(RESAMPLER_CHUNK_SIZE, 0.0);
+            self.process_block(expected - self.output_count)?;
+        }
+        let file = self.file.into_inner()?;
+        ensure!(
+            file.metadata()?.len() == expected as u64 * 4,
+            "Incomplete staged audio"
+        );
+        Ok(StagedAudioFile {
+            file,
+            sample_count: expected,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +371,8 @@ mod tests {
     #[test]
     fn rejects_files_over_import_size_limit_before_decoding() {
         let fixture = tempfile::NamedTempFile::with_suffix(".wav").expect("fixture");
+        fixture.as_file().set_len(MAX_AUDIO_IMPORT_BYTES).unwrap();
+        open_audio_file(fixture.path()).unwrap();
         fixture
             .as_file()
             .set_len(MAX_AUDIO_IMPORT_BYTES + 1)
@@ -265,10 +384,131 @@ mod tests {
         assert!(err.to_string().contains("too large"));
     }
 
+    fn stereo_wav(rate: u32, frames: usize) -> (tempfile::NamedTempFile, Vec<f32>) {
+        let file = tempfile::NamedTempFile::with_suffix(".wav").unwrap();
+        let mut wav = hound::WavWriter::create(
+            file.path(),
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        let mut mono = Vec::new();
+        for i in 0..frames {
+            let left = ((i % 41) as i16 - 20) * 1024;
+            let right = ((i % 13) as i16 - 6) * 1024;
+            wav.write_sample(left).unwrap();
+            wav.write_sample(right).unwrap();
+            mono.push(f32::from(left + right) / 65_536.0);
+        }
+        wav.finalize().unwrap();
+        (file, mono)
+    }
+
     #[test]
     fn resamples_audio_to_target_rate() {
-        let source = vec![0.0; 44_100];
-        let output = resample_samples(&source, 44_100, TARGET_SAMPLE_RATE).expect("resample");
-        assert_eq!(output.len(), TARGET_SAMPLE_RATE as usize);
+        for (rate, frames) in [
+            (44_100, 44_100),
+            (44_100, 8192),
+            (48_000, 16_315),
+            (8000, 2011),
+        ] {
+            let (wav, mut mono) = stereo_wav(rate, frames);
+            let mut staged = stage_audio_file(wav.path(), || false).unwrap();
+            let count = (frames as f64 * 16_000.0 / rate as f64).round() as usize;
+            assert_eq!(staged.sample_count(), count);
+
+            // Reference blocks ignore packet boundaries. Both exact and partial
+            // last blocks can leave input in the FFT after one zero padding.
+            let mut reference = FftFixedIn::new(rate as usize, 16_000, 1024, 1, 1).unwrap();
+            mono.resize(frames + 3072, 0.0);
+            let expected: Vec<_> = mono
+                .chunks_exact(1024)
+                .flat_map(|chunk| reference.process(&[chunk], None).unwrap().remove(0))
+                .take(count)
+                .collect();
+            assert_eq!(staged.read_samples(0..count, || false).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_decode_and_range_reads_between_blocks() {
+        let (wav, mono) = stereo_wav(16_000, 50_000);
+        let mut polls = 0;
+        let result = stage_audio_file(wav.path(), || {
+            polls += 1;
+            polls == 5
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Transcription cancelled");
+
+        let mut staged = stage_audio_file(wav.path(), || false).unwrap();
+        let mut polls = 0;
+        let result = staged.read_samples(0..mono.len(), || {
+            polls += 1;
+            polls == 3
+        });
+        assert_eq!(result.unwrap_err().to_string(), "Transcription cancelled");
+        for range in [0..40_000, 8000..50_000] {
+            assert_eq!(
+                staged.read_samples(range.clone(), || false).unwrap(),
+                mono[range]
+            );
+        }
+        assert!(staged.read_samples(0..mono.len() + 1, || false).is_err());
+    }
+
+    #[test]
+    fn rejects_incomplete_audio_before_a_range_can_be_read() {
+        let (wav, _) = stereo_wav(16_000, 5000);
+        let mut polls = 0;
+        let error = stage_audio_file(wav.path(), || {
+            polls += 1;
+            if polls == 3 {
+                wav.as_file().set_len(MAX_AUDIO_IMPORT_BYTES + 1).unwrap();
+            }
+            false
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("changed during import"));
+
+        wav.as_file().set_len(12_000).unwrap();
+        let error = stage_audio_file(wav.path(), || false).unwrap_err();
+        assert!(error.to_string().contains("incomplete"));
+
+        // Simulate a late write error while flushing the final buffered block.
+        let mut writer = AudioWriter::new(16_000).unwrap();
+        writer.file = BufWriter::new(File::open(wav.path()).unwrap());
+        writer.push(&[0.5]).unwrap();
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn duration_is_checked_on_input_frames_before_resampling_or_rounding() {
+        for rate in [16_000, 44_100, 48_000] {
+            let mut writer = AudioWriter::new(rate).unwrap();
+            writer.input_count = rate as usize * 7200 - 1;
+            writer.push(&[0.5]).unwrap();
+            assert!(writer
+                .push(&[0.5])
+                .unwrap_err()
+                .to_string()
+                .contains("too long"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_has_no_directory_entry_even_before_completion_or_cancellation() {
+        use std::os::unix::fs::MetadataExt;
+        let mut writer = AudioWriter::new(16_000).unwrap();
+        writer.push(&[0.5]).unwrap();
+        let metadata = writer.file.get_ref().metadata().unwrap();
+        assert_eq!(metadata.nlink(), 0);
+        assert_eq!(metadata.mode() & 0o077, 0);
+        let staged = writer.finish().unwrap();
+        assert_eq!(staged.file.metadata().unwrap().nlink(), 0);
     }
 }

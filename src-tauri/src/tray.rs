@@ -2,20 +2,21 @@ use crate::managers::history::{HistoryEntry, HistoryManager};
 use crate::settings;
 use crate::tray_i18n::get_tray_translations;
 use log::{error, info, warn};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIcon;
 use tauri::{AppHandle, Manager, Theme};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrayIconState {
     Idle,
     Recording,
     Transcribing,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AppTheme {
     Dark,
     Light,
@@ -59,29 +60,127 @@ pub fn get_icon_path(theme: AppTheme, state: TrayIconState) -> &'static str {
     }
 }
 
-pub fn change_tray_icon(app: &AppHandle, icon: TrayIconState) {
-    let tray = app.state::<TrayIcon>();
-    let theme = get_current_theme(app);
-
-    let icon_path = get_icon_path(theme, icon.clone());
-
-    let _ = tray.set_icon(Some(
-        Image::from_path(
-            app.path()
-                .resolve(icon_path, tauri::path::BaseDirectory::Resource)
-                .expect("failed to resolve"),
-        )
-        .expect("failed to set icon"),
-    ));
-
-    // Update menu based on state
-    update_tray_menu(app, &icon, None);
+#[derive(PartialEq)]
+struct MenuKey {
+    theme: AppTheme,
+    locale: String,
+    model: String,
+    shortcut: Option<String>,
+    updates: bool,
 }
 
-pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState, locale: Option<&str>) {
-    let settings = settings::get_settings(app);
+#[derive(Default)]
+struct TrayCache {
+    icons: HashMap<&'static str, Image<'static>>,
+    current_icon: Option<&'static str>,
+    key: Option<MenuKey>,
+    menus: [Option<Menu<tauri::Wry>>; 2],
+    current_menu: Option<usize>,
+}
 
-    let locale = locale.unwrap_or(&settings.app_language);
+struct TrayState {
+    requested: Mutex<TrayIconState>,
+    cache: Mutex<TrayCache>,
+}
+
+fn menu_index(state: TrayIconState) -> usize {
+    usize::from(state != TrayIconState::Idle)
+}
+
+impl TrayCache {
+    fn update_key(&mut self, key: MenuKey) {
+        if self.key.as_ref() != Some(&key) {
+            self.menus = [None, None];
+            self.current_menu = None;
+            self.key = Some(key);
+        }
+    }
+
+    fn icon(&mut self, app: &AppHandle, path: &'static str) -> Image<'static> {
+        self.icons
+            .entry(path)
+            .or_insert_with(|| {
+                Image::from_path(
+                    app.path()
+                        .resolve(path, tauri::path::BaseDirectory::Resource)
+                        .expect("failed to resolve tray icon"),
+                )
+                .expect("failed to decode tray icon")
+            })
+            .clone()
+    }
+}
+
+pub fn initialize_tray_icon(app: &AppHandle) -> Image<'static> {
+    let state = TrayIconState::Idle;
+    let path = get_icon_path(get_current_theme(app), state);
+    let mut cache = TrayCache::default();
+    let icon = cache.icon(app, path);
+    cache.current_icon = Some(path);
+    app.manage(TrayState {
+        requested: Mutex::new(state),
+        cache: Mutex::new(cache),
+    });
+    icon
+}
+
+pub fn change_tray_icon(app: &AppHandle, icon: TrayIconState) {
+    *app.state::<TrayState>().requested.lock().unwrap() = icon;
+    render_tray(app, false);
+}
+
+pub fn refresh_tray(app: &AppHandle) {
+    render_tray(app, true);
+}
+
+fn render_tray(app: &AppHandle, refresh_settings: bool) {
+    // Read the latest requested state on the UI thread. Settings and theme
+    // refreshes must never replace an active Cancel menu with the idle menu.
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(tray) = handle.try_state::<TrayIcon>() else {
+            return;
+        };
+        let state = handle.state::<TrayState>();
+        let requested = *state.requested.lock().unwrap();
+        // Keep all native calls (including menu destruction) outside locks.
+        let mut cache = std::mem::take(&mut *state.cache.lock().unwrap());
+        let theme = get_current_theme(&handle);
+        let path = get_icon_path(theme, requested);
+        if cache.current_icon != Some(path)
+            && tray.set_icon(Some(cache.icon(&handle, path))).is_ok()
+        {
+            cache.current_icon = Some(path);
+        }
+
+        if refresh_settings || cache.key.as_ref().is_none_or(|key| key.theme != theme) {
+            let settings = settings::get_settings(&handle);
+            cache.update_key(MenuKey {
+                theme,
+                model: settings.dictation_model_id().to_owned(),
+                locale: settings.app_language,
+                shortcut: settings
+                    .bindings
+                    .get("copy_last_transcript")
+                    .map(|b| b.current_binding.clone()),
+                updates: settings.update_checks_enabled,
+            });
+        }
+        let index = menu_index(requested);
+        if cache.current_menu != Some(index) {
+            let menu = cache.menus[index]
+                .get_or_insert_with(|| build_menu(&handle, requested, cache.key.as_ref().unwrap()));
+            if tray.set_menu(Some(menu.clone())).is_ok() {
+                cache.current_menu = Some(index);
+            }
+        }
+        let old = std::mem::replace(&mut *state.cache.lock().unwrap(), cache);
+        drop(old);
+    });
+}
+
+fn build_menu(app: &AppHandle, state: TrayIconState, key: &MenuKey) -> Menu<tauri::Wry> {
+    let locale = &key.locale;
     let strings = get_tray_translations(Some(locale.to_string()));
     let settings_label = "Open Uttr";
 
@@ -90,10 +189,7 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState, locale: Option<&
     let (settings_accelerator, quit_accelerator) = (Some("Cmd+,"), Some("Cmd+Q"));
     #[cfg(not(target_os = "macos"))]
     let (settings_accelerator, quit_accelerator) = (Some("Ctrl+,"), Some("Ctrl+Q"));
-    let copy_last_transcript_shortcut = settings
-        .bindings
-        .get("copy_last_transcript")
-        .map(|binding| tray_shortcut_display(&binding.current_binding));
+    let copy_last_transcript_shortcut = key.shortcut.as_deref().map(tray_shortcut_display);
 
     // Create common menu items
     let version_label = if cfg!(debug_assertions) {
@@ -109,7 +205,7 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState, locale: Option<&
         app,
         "check_updates",
         &strings.check_updates,
-        settings.update_checks_enabled,
+        key.updates,
         None::<&str>,
     )
     .expect("failed to create check updates item");
@@ -137,7 +233,7 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState, locale: Option<&
         .expect("failed to create quit item");
     let separator = || PredefinedMenuItem::separator(app).expect("failed to create separator");
 
-    let menu = match state {
+    match state {
         TrayIconState::Recording | TrayIconState::Transcribing => {
             let cancel_i = MenuItem::with_id(app, "cancel", &strings.cancel, true, None::<&str>)
                 .expect("failed to create cancel item");
@@ -171,19 +267,15 @@ pub fn update_tray_menu(app: &AppHandle, state: &TrayIconState, locale: Option<&
             ],
         )
         .expect("failed to create menu"),
-    };
-
-    let tray = app.state::<TrayIcon>();
-    let _ = tray.set_menu(Some(menu));
-    // Keep full-color tray icon for uttr branding in the macOS menu bar.
-    let _ = tray.set_icon_as_template(false);
+    }
 }
 
-fn last_transcript_text(entry: &HistoryEntry) -> &str {
-    entry
+fn last_transcript_text(entry: &HistoryEntry) -> Option<&str> {
+    let text = entry
         .post_processed_text
         .as_deref()
-        .unwrap_or(&entry.transcription_text)
+        .unwrap_or(&entry.transcription_text);
+    (!text.trim().is_empty()).then_some(text)
 }
 
 pub fn set_tray_visibility(app: &AppHandle, visible: bool) {
@@ -208,8 +300,11 @@ pub fn copy_last_transcript(app: &AppHandle) {
             return;
         }
     };
-    let text = last_transcript_text(&entry).to_string();
-    let text_for_paste = text.clone();
+    // An audio-only recovery row must never trigger paste or auto-submit.
+    let Some(text) = last_transcript_text(&entry) else {
+        return;
+    };
+    let text_for_paste = text.to_owned();
     let app_handle = app.clone();
 
     if let Err(err) = app.run_on_main_thread(move || {
@@ -231,7 +326,7 @@ pub fn copy_last_transcript(app: &AppHandle) {
             "Failed to schedule last transcript paste on main thread: {:?}",
             err
         );
-        if let Err(copy_err) = crate::clipboard::copy_text_for_manual_paste(&text, app) {
+        if let Err(copy_err) = crate::clipboard::copy_text_for_manual_paste(text, app) {
             error!(
                 "Failed to copy last transcript to clipboard after scheduling error: {}",
                 copy_err
@@ -304,7 +399,75 @@ fn tray_shortcut_display(binding: &str) -> TrayShortcutDisplay {
 
 #[cfg(test)]
 mod tests {
-    use super::tray_shortcut_display;
+    use super::*;
+
+    #[test]
+    fn cancel_menu_survives_stop_and_invalidates_when_configuration_changes() {
+        let key = || MenuKey {
+            theme: AppTheme::Dark,
+            locale: "en".into(),
+            model: "small".into(),
+            shortcut: None,
+            updates: true,
+        };
+        let mut cache = TrayCache::default();
+        cache.update_key(key());
+        cache.current_menu = Some(menu_index(TrayIconState::Recording));
+        cache.update_key(key());
+        assert_eq!(
+            cache.current_menu,
+            Some(menu_index(TrayIconState::Transcribing))
+        );
+        assert_ne!(cache.current_menu, Some(menu_index(TrayIconState::Idle)));
+        for changed in [
+            MenuKey {
+                theme: AppTheme::Light,
+                ..key()
+            },
+            MenuKey {
+                locale: "fr".into(),
+                ..key()
+            },
+            MenuKey {
+                shortcut: Some("cmd+c".into()),
+                ..key()
+            },
+            MenuKey {
+                model: "large".into(),
+                ..key()
+            },
+            MenuKey {
+                updates: false,
+                ..key()
+            },
+        ] {
+            cache.update_key(key());
+            cache.current_menu = Some(menu_index(TrayIconState::Recording));
+            cache.update_key(changed);
+            assert_eq!(cache.current_menu, None);
+        }
+    }
+
+    #[test]
+    fn empty_fallback_cannot_be_pasted_by_copy_last() {
+        let mut entry = HistoryEntry {
+            id: 1,
+            file_name: "sample.wav".into(),
+            timestamp: 0,
+            saved: false,
+            title: String::new(),
+            transcription_text: String::new(),
+            post_processed_text: None,
+            post_process_prompt: None,
+            recording_source: "dictation".into(),
+            meeting: None,
+        };
+        assert_eq!(last_transcript_text(&entry), None);
+        entry.transcription_text = "test".into();
+        assert_eq!(last_transcript_text(&entry), Some("test"));
+        entry.post_processed_text = Some("Test.".into());
+        assert_eq!(last_transcript_text(&entry), Some("Test."));
+    }
 
     #[test]
     fn maps_copy_last_transcript_binding_to_tray_accelerator() {

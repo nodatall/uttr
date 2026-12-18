@@ -117,11 +117,10 @@ export const changeAppLanguage = async (
 };
 
 // Sync language from app settings
-export const syncLanguageFromSettings = async () => {
+export const syncLanguageFromSettings = async (language?: string) => {
   try {
-    const result = await commands.getAppSettings();
-    if (result.status === "ok" && result.data.app_language) {
-      await changeAppLanguage(result.data.app_language);
+    if (language) {
+      await changeAppLanguage(language);
     } else {
       // Fall back to system locale detection if no saved preference
       const systemLocale = await locale();
@@ -132,8 +131,12 @@ export const syncLanguageFromSettings = async () => {
   }
 };
 
-// Run language sync on init
-syncLanguageFromSettings();
+// Panels run in separate webviews. Never fetch a full settings snapshot there.
+export const syncPanelLanguage = () =>
+  commands
+    .getAppLanguage()
+    .then(syncLanguageFromSettings)
+    .catch(() => console.warn("Failed to read panel language"));
 
 // Listen for language changes to update HTML dir and lang attributes
 i18n.on("languageChanged", (lng) => {

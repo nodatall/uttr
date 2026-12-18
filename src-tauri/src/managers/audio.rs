@@ -7,6 +7,7 @@ use crate::helpers::clamshell;
 use crate::settings::{get_settings, AppSettings};
 use crate::utils;
 use log::{debug, error, info, warn};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -142,16 +143,16 @@ fn create_audio_recorder(
     let recorder = AudioRecorder::new()
         .map_err(|e| anyhow::anyhow!("Failed to create AudioRecorder: {}", e))?
         .with_vad(Box::new(smoothed_vad))
-        .with_level_callback({
+        .with_level_callback(utils::waveform_active, {
             let app_handle = app_handle.clone();
-            move |levels| {
+            move |waveform, levels| {
                 if !levels.is_empty() && !FIRST_AUDIO_LEVEL_LOGGED.swap(true, Ordering::Relaxed) {
                     info!(
                         "[latency] first audio level callback received band_count={}",
                         levels.len()
                     );
                 }
-                utils::emit_levels(&app_handle, &levels);
+                utils::emit_levels(&app_handle, waveform, &levels);
             }
         });
 
@@ -190,6 +191,42 @@ pub struct AudioRecordingManager {
     dictation_analysis: Arc<Mutex<Option<DictationAnalysis>>>,
 }
 
+pub(super) struct LocalChunkReader<'a> {
+    manager: &'a AudioRecordingManager,
+    binding_id: &'a str,
+    operation_id: u64,
+    fixture: Option<Vec<f32>>,
+}
+
+impl LocalChunkReader<'_> {
+    pub(super) async fn read(&self, range: Range<usize>) -> Option<Vec<f32>> {
+        if let Some(audio) = &self.fixture {
+            let started = self.manager.current_recording_started_at(self.binding_id)?;
+            let Some(samples) = audio.get(range.clone()) else {
+                // The fixture ends before the next window. Only Stop can finish it.
+                return std::future::pending().await;
+            };
+            let due = Duration::from_secs_f64(
+                range.end as f64 / crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE as f64,
+            );
+            tokio::time::sleep(due.saturating_sub(started.elapsed())).await;
+            self.manager
+                .dictation_analysis(self.binding_id, self.operation_id)?;
+            return Some(samples.to_vec());
+        }
+
+        // Enqueue once. Never hold a recorder lock while waiting for audio.
+        let receiver = self
+            .manager
+            .recorder
+            .lock()
+            .ok()?
+            .as_ref()?
+            .request_local_chunk(self.binding_id, self.operation_id, range)?;
+        receiver.await.ok()
+    }
+}
+
 impl AudioRecordingManager {
     /* ---------- construction ------------------------------------------------ */
 
@@ -209,7 +246,7 @@ impl AudioRecordingManager {
             lifecycle: Arc::new(Mutex::new(())),
             recovery_enabled: Arc::new(AtomicBool::new(true)),
             state: Arc::new(Mutex::new(RecordingState::Idle)),
-            mode: Arc::new(Mutex::new(mode.clone())),
+            mode: Arc::new(Mutex::new(mode)),
             app_handle: app.clone(),
 
             recorder: Arc::new(Mutex::new(None)),
@@ -220,15 +257,6 @@ impl AudioRecordingManager {
             speech_observer: SpeechObserver::new(observer_model_path),
             dictation_analysis: Arc::new(Mutex::new(None)),
         };
-
-        // Always-on?  Open immediately.
-        if matches!(mode, MicrophoneMode::AlwaysOn) {
-            if let Err(err) = manager.start_microphone_stream() {
-                warn!(
-                    "Failed to initialize always-on microphone stream; will retry in the background: {err}"
-                );
-            }
-        }
 
         Ok(manager)
     }
@@ -384,11 +412,6 @@ impl AudioRecordingManager {
         }
     }
 
-    pub fn start_microphone_stream(&self) -> Result<(), anyhow::Error> {
-        let _lifecycle = self.lifecycle.lock().unwrap();
-        self.start_microphone_stream_locked()
-    }
-
     // Callers hold lifecycle across stream transitions and recording state changes.
     fn start_microphone_stream_locked(&self) -> Result<(), anyhow::Error> {
         let mut open_flag = self.is_open.lock().unwrap();
@@ -531,6 +554,15 @@ impl AudioRecordingManager {
             previous.invalidate();
         }
         handle
+    }
+
+    pub(crate) fn arm_local_fn_release(&self) -> Option<DictationAnalysis> {
+        self.dictation_analysis
+            .try_lock()
+            .ok()?
+            .as_ref()
+            .filter(|handle| handle.arm_fn_tail(crate::meeting_feed::host_time_ns()))
+            .cloned()
     }
 
     pub fn dictation_analysis(
@@ -862,6 +894,23 @@ impl AudioRecordingManager {
         }
 
         *self.recording_started_at.lock().unwrap()
+    }
+
+    /// Release smoke uses a file in place of the microphone. Expose it at
+    /// capture speed only to local chunking, never to a live provider.
+    pub(super) fn local_chunk_reader<'a>(
+        &'a self,
+        binding_id: &'a str,
+        operation_id: u64,
+    ) -> LocalChunkReader<'a> {
+        LocalChunkReader {
+            manager: self,
+            binding_id,
+            operation_id,
+            fixture: release_smoke_audio_file()
+                .and_then(|path| import_audio_file(&path).ok())
+                .map(|audio| audio.samples),
+        }
     }
 
     pub(crate) fn read_dictation_samples(
