@@ -56,6 +56,7 @@ const useGlobalShortcutInputController = ({
       if (cleanup) return;
       if (e.repeat) return; // ignore auto-repeat
       if (e.key === "Escape") {
+        e.preventDefault();
         // Cancel recording and restore original binding
         if (editingShortcutId && originalBindingRef.current) {
           try {
@@ -183,15 +184,15 @@ const useGlobalShortcutInputController = ({
       }
     };
 
-    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("keyup", handleKeyUp);
-    window.addEventListener("click", handleClickOutside);
+    window.addEventListener("click", handleClickOutside, true);
 
     return () => {
       cleanup = true;
-      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("keyup", handleKeyUp);
-      window.removeEventListener("click", handleClickOutside);
+      window.removeEventListener("click", handleClickOutside, true);
     };
   }, [recordedKeys, editingShortcutId, bindings, updateBinding, osType, t]);
 

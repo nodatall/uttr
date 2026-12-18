@@ -29,7 +29,7 @@ type FullSystemAudioTestState = {
     selected_output_device: string;
     push_to_talk: boolean;
     onboarding_completed: boolean;
-    keyboard_implementation: "tauri";
+    keyboard_implementation: "tauri" | "handy_keys";
     post_process_enabled: boolean;
     byok_enabled: boolean;
     debug_mode: boolean;
@@ -422,6 +422,7 @@ async function installBrowserMocks(
             eventListeners.delete(Number(args.eventId));
             return null;
           case "plugin:clipboard-manager|write_text":
+          case "plugin:window|close":
           case "plugin:process|exit":
             return null;
           case "copy_latest_transcript":
@@ -778,6 +779,8 @@ async function installBrowserMocks(
             return { success: true, error: null };
           case "reset_binding":
             return { success: true, error: null };
+          case "start_handy_keys_recording":
+          case "stop_handy_keys_recording":
           case "suspend_binding":
           case "resume_binding":
           case "initialize_input":
@@ -859,7 +862,7 @@ async function installBrowserMocks(
   }, state);
 }
 
-test("tray opens Settings at the top from any section without hijacking focus changes", async ({
+test("the tray show-settings event opens Settings at the top without hijacking focus changes", async ({
   page,
 }, testInfo) => {
   await page.setViewportSize({ width: 920, height: 760 });
@@ -882,6 +885,60 @@ test("tray opens Settings at the top from any section without hijacking focus ch
   await page.screenshot({ path: testInfo.outputPath("tray-settings.png") });
 });
 
+test("Escape dismisses the open dropdown before closing the main window", async ({
+  page,
+}) => {
+  await installBrowserMocks(page, createTestState(true, true));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dropdown = page.locator(".dropdown-trigger").first();
+  await dropdown.click();
+  await expect(dropdown).toHaveAttribute("aria-expanded", "true");
+  const windowActions = () =>
+    page.evaluate(() =>
+      window.__testState.invokedCommands.filter(({ cmd }) =>
+        ["plugin:window|close", "plugin:process|exit"].includes(cmd),
+      ),
+    );
+  await page.keyboard.press("Escape");
+  await expect(dropdown).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Shift+Escape");
+  expect(await windowActions()).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect
+    .poll(windowActions)
+    .toEqual([{ cmd: "plugin:window|close", args: { label: "main" } }]);
+});
+
+for (const keyboard of ["tauri", "handy_keys"] as const) {
+  test(`Escape cancels ${keyboard} shortcut editing without closing Uttr`, async ({
+    page,
+  }) => {
+    const state = createTestState(true, true);
+    state.settings.keyboard_implementation = keyboard;
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const shortcut = page.getByRole("main").getByRole("button", {
+      name: "Ctrl + Space",
+      exact: true,
+    });
+    await shortcut.click();
+    await expect(
+      page.getByText("Press keys...", { exact: true }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(shortcut).toBeVisible();
+    expect(
+      await page.evaluate(() =>
+        window.__testState.invokedCommands.some(
+          ({ cmd }) => cmd === "plugin:window|close",
+        ),
+      ),
+    ).toBe(false);
+  });
+}
+
 test("desktop title bar shows the configured shortcut, copies afresh and quits", async ({
   page,
 }, testInfo) => {
@@ -901,6 +958,7 @@ test("desktop title bar shows the configured shortcut, copies afresh and quits",
   const header = page.getByRole("banner");
   const copy = header.getByRole("button", { name: "Copy latest transcript" });
   await expect(copy.locator("kbd")).toHaveText(["⌘", "fn"]);
+  await expect(header).toHaveCSS("padding-left", "52px");
   await page.screenshot({
     animations: "disabled",
     path: testInfo.outputPath("desktop-titlebar.png"),
@@ -2194,6 +2252,13 @@ test.describe("full-system audio settings", () => {
     });
 
     await page.keyboard.press("Escape");
+    expect(
+      await page.evaluate(() =>
+        window.__testState.invokedCommands.some(
+          ({ cmd }) => cmd === "plugin:window|close",
+        ),
+      ),
+    ).toBe(false);
     await expect(dialog).toBeHidden();
   });
 

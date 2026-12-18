@@ -15,6 +15,8 @@ mod groq_client;
 mod helpers;
 mod input;
 mod llm_client;
+#[cfg(target_os = "macos")]
+mod macos_window;
 mod managers;
 mod meeting_displays;
 mod meeting_feed;
@@ -139,40 +141,69 @@ fn show_tray_settings(app: &AppHandle) {
     show_main_window(app);
 }
 
-#[cfg(target_os = "macos")]
-fn window_fade_duration(visible: bool, minimized: bool, reduce_motion: bool) -> Option<f64> {
-    ((!visible || minimized) && !reduce_motion).then_some(0.12)
+fn should_dismiss(visible: bool, minimized: bool, closing: bool) -> bool {
+    visible && !minimized && !closing
 }
 
-#[cfg(target_os = "macos")]
-fn prepare_window_fade(window: &tauri::WebviewWindow) -> Option<impl FnOnce()> {
-    use tauri_nspanel::objc2::{rc::Retained, MainThreadMarker};
-    use tauri_nspanel::objc2_app_kit::{
-        NSAnimatablePropertyContainer, NSAnimationContext, NSWindow, NSWorkspace,
+fn toggle_tray_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        log::error!("Main window not found.");
+        return;
     };
+    #[cfg(target_os = "macos")]
+    let closing = macos_window::is_closing();
+    #[cfg(not(target_os = "macos"))]
+    let closing = false;
+    if should_dismiss(
+        window.is_visible().unwrap_or(false),
+        window.is_minimized().unwrap_or(false),
+        closing,
+    ) {
+        // Share CloseRequested with Escape and the native close button.
+        if let Err(e) = window.close() {
+            log::error!("Failed to close Uttr from the tray: {e}");
+        }
+    } else {
+        show_tray_settings(app);
+    }
+}
 
-    MainThreadMarker::new()?;
-    let ptr = window.ns_window().ok()?;
-    // Tauri supplies a borrowed NSWindow. Retain it on the main thread through show().
-    let native = unsafe { Retained::retain(ptr.cast::<NSWindow>()) }?;
-    let duration = window_fade_duration(
-        native.isVisible(),
-        native.isMiniaturized(),
-        NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
-    )?;
-    native.setAlphaValue(0.0);
-    Some(move || {
-        NSAnimationContext::beginGrouping();
-        NSAnimationContext::currentContext().setDuration(duration);
-        native.animator().setAlphaValue(1.0);
-        NSAnimationContext::endGrouping();
-    })
+fn dismiss_main_window(window: &tauri::Window) {
+    let app = window.app_handle();
+    let quit = !get_settings(app).show_tray_icon;
+    let main = window.clone();
+    let finish = move || {
+        if quit {
+            main.app_handle().exit(0);
+            return;
+        }
+        if let Err(e) = main.hide() {
+            log::error!("Failed to hide main window: {e}");
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(e) = main
+            .app_handle()
+            .set_activation_policy(tauri::ActivationPolicy::Accessory)
+        {
+            log::error!("Failed to set activation policy to Accessory: {e}");
+        }
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(native) = app
+        .get_webview_window("main")
+        .as_ref()
+        .and_then(macos_window::native)
+    {
+        return macos_window::dismiss(native, finish);
+    }
+    finish();
 }
 
 fn show_main_window(app: &AppHandle) {
     if let Some(main_window) = app.get_webview_window("main") {
         #[cfg(target_os = "macos")]
-        let fade = prepare_window_fade(&main_window);
+        let fade = macos_window::native(&main_window).and_then(macos_window::prepare_show);
         #[cfg(target_os = "macos")]
         if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
             log::error!("Failed to set activation policy to Regular: {}", e);
@@ -567,6 +598,14 @@ pub fn run() {
             FILE_LOG_LEVEL.store(file_log_level.to_level_filter() as u8, Ordering::Relaxed);
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
 
+            #[cfg(target_os = "macos")]
+            if let Some(native) = app_handle
+                .get_webview_window("main")
+                .as_ref()
+                .and_then(macos_window::native)
+            {
+                macos_window::configure_buttons(&native);
+            }
             initialize_core_logic(&app_handle);
             initialize_release_smoke_input(&app_handle);
 
@@ -578,24 +617,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::CloseRequested { api, .. } => {
-                let settings = get_settings(&window.app_handle());
-                // If tray icon is hidden, quit the app
-                if !settings.show_tray_icon {
-                    window.app_handle().exit(0);
-                    return;
-                }
+            tauri::WindowEvent::CloseRequested { api, .. } if window.label() == "main" => {
                 api.prevent_close();
-                let _res = window.hide();
-                #[cfg(target_os = "macos")]
-                {
-                    let res = window
-                        .app_handle()
-                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
-                    if let Err(e) = res {
-                        log::error!("Failed to set activation policy: {}", e);
-                    }
-                }
+                dismiss_main_window(window);
             }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 log::info!("Theme changed to: {:?}", theme);
@@ -626,16 +650,10 @@ pub fn run() {
     });
 }
 
-#[cfg(all(test, target_os = "macos"))]
-mod tests {
-    use super::window_fade_duration;
-
-    #[test]
-    fn window_fades_only_when_opening_and_motion_is_allowed() {
-        assert_eq!(window_fade_duration(false, false, false), Some(0.12));
-        assert_eq!(window_fade_duration(true, true, false), Some(0.12));
-        assert_eq!(window_fade_duration(true, false, false), None);
-        assert_eq!(window_fade_duration(false, false, true), None);
-        assert_eq!(window_fade_duration(true, true, true), None);
-    }
+#[test]
+fn tray_only_dismisses_an_open_window() {
+    assert!(should_dismiss(true, false, false));
+    assert!(!should_dismiss(false, false, false));
+    assert!(!should_dismiss(true, true, false));
+    assert!(!should_dismiss(true, false, true));
 }

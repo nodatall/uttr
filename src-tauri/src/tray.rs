@@ -136,7 +136,7 @@ pub fn handle_click(tray: &TrayIcon, event: TrayIconEvent) {
     {
         match (button, button_state) {
             (MouseButton::Left, MouseButtonState::Up) => {
-                crate::show_tray_settings(tray.app_handle())
+                crate::toggle_tray_window(tray.app_handle())
             }
             #[cfg(target_os = "macos")]
             (MouseButton::Right, MouseButtonState::Down) => show_menu(tray.app_handle()),
@@ -151,7 +151,7 @@ pub fn connect_status_button(tray: &TrayIcon) {
     if let Err(e) = tray.with_inner_tray_icon(move |icon| {
         if let Some(item) = icon.ns_status_item() {
             macos::bind(&item, move |action| match action {
-                macos::Action::Settings => crate::show_tray_settings(&app),
+                macos::Action::Toggle => crate::toggle_tray_window(&app),
                 macos::Action::Menu => show_menu(&app),
             });
         }

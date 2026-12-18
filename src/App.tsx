@@ -11,6 +11,7 @@ import { flushSync } from "react-dom";
 import { Toaster, toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./App.css";
 import "./Desktop.css";
 import { useInputStartup } from "./components/onboarding/useInputStartup";
@@ -447,6 +448,29 @@ function App() {
       void unlisten.then((stop) => stop());
     };
   }, [selectSection]);
+
+  useEffect(() => {
+    if (onboardingStep !== "done") return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.repeat ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        document.querySelector('dialog[open], [role="dialog"]')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      void getCurrentWindow().close().catch(console.error);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onboardingStep]);
 
   // Still checking onboarding status
   if (onboardingStep === null) {

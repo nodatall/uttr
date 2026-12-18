@@ -118,9 +118,11 @@ Do not nest cards inside cards. A settings group may contain rows; a modal may c
 
 ## Navigation
 
-A primary tray click opens Settings at the top. A secondary click opens the menu. On macOS, fade in the window over 120 ms when opening or restoring it. Skip the fade if the window is already visible or Reduce Motion is on.
+A primary tray click opens Settings at the top when the window is hidden or minimized. A second click closes the visible window. A secondary click opens the menu. Escape closes the window after any open dialog, dropdown or shortcut editor has handled Escape first.
 
-Keep native window controls and reserve space for them on macOS. Place the tray icon and Uttr name at left, then **Copy latest transcript** with the configured shortcut and **Quit** at right. Leave the space between them draggable. Show a check on copy success and a message when no text is available or copying fails.
+On macOS, keep only the red close button. Fade the main window in and out over 120 ms. Reopening during a fade-out cancels the pending close. Skip animations for Reduce Motion and avoid replaying the fade on ordinary focus changes.
+
+Reserve space for the native close button on macOS. Place the tray icon and Uttr name at left, then **Copy latest transcript** with the configured shortcut and **Quit** at right. Leave the space between them draggable. Show a check on copy success and a message when no text is available or copying fails.
 
 Use a gray selection with an accented icon for the current sidebar page. Keep subscription controls, updates and version information at the bottom.
 

@@ -45,7 +45,7 @@ export function DesktopTitleBar() {
     <header
       data-tauri-drag-region
       dir="ltr"
-      className={`desktop-titlebar flex h-[54px] shrink-0 items-center gap-[9px] border-b border-(--rule) pr-[17px] text-mid-gray ${os === "macos" ? "pl-[95px]" : "pl-5"}`}
+      className={`desktop-titlebar flex h-[54px] shrink-0 items-center gap-[9px] border-b border-(--rule) pr-[17px] text-mid-gray ${os === "macos" ? "pl-[52px]" : "pl-5"}`}
     >
       <span className="pointer-events-none flex shrink-0 items-center gap-[7px] text-[16px] font-[550] tracking-[-0.03em] text-text max-[580px]:hidden">
         <img src={trayIcon} width={20} height={20} alt="" />

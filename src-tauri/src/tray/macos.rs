@@ -11,14 +11,14 @@ use tauri_nspanel::objc2_app_kit::{
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Action {
-    Settings,
+    Toggle,
     Menu,
 }
 
 fn action_for_event(event: Option<NSEventType>) -> Action {
     match event {
         Some(NSEventType::RightMouseDown | NSEventType::RightMouseUp) => Action::Menu,
-        _ => Action::Settings, // Includes keyboard and accessibility activation.
+        _ => Action::Toggle, // Includes keyboard and accessibility activation.
     }
 }
 
@@ -78,9 +78,9 @@ mod tests {
     fn only_secondary_activation_opens_the_menu() {
         assert_eq!(
             action_for_event(Some(NSEventType::LeftMouseUp)),
-            Action::Settings
+            Action::Toggle
         );
-        assert_eq!(action_for_event(None), Action::Settings);
+        assert_eq!(action_for_event(None), Action::Toggle);
         assert_eq!(
             action_for_event(Some(NSEventType::RightMouseDown)),
             Action::Menu
