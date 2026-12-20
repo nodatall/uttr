@@ -1,8 +1,6 @@
 import type {
   AppSettings as Settings,
   AudioDevice,
-  FullSystemAudioReadinessStatus,
-  FullSystemAudioSupportStatus,
   InstallAccessSnapshot,
 } from "@/bindings";
 import type { SessionWindowState } from "@/components/workspace/HomeWorkspace";
@@ -14,10 +12,6 @@ export type BrowserE2ETestState = {
   audioDevices?: AudioDevice[];
   outputDevices?: AudioDevice[];
   customSounds?: { start: boolean; stop: boolean };
-  fullSystemAudio?: {
-    supportStatus?: FullSystemAudioSupportStatus | null;
-    readinessStatus?: FullSystemAudioReadinessStatus | null;
-  };
   sessionWindowState?: Partial<SessionWindowState>;
 };
 

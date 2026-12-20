@@ -75,7 +75,7 @@ Use graphite for the canvas, lighter surfaces for rows and the control color for
 
 Use locally bundled Inter in the desktop window. Reserve JetBrains Mono for code, paths, logs and other fixed-width technical text.
 
-- Set page titles at 16px and the API Keys title at 14px.
+- Set page titles at 16px. Settings, Models, API Keys and History use the selected sidebar label instead of a page title.
 - Use 14px body text and model names with a 20px line height.
 - Use 13px settings and provider labels, with 12px controls and supporting text.
 - Keep overlay labels at 12–15px, medium or semibold depending on state.
@@ -118,23 +118,29 @@ Do not nest cards inside cards. A settings group may contain rows; a modal may c
 
 ## Navigation
 
-A primary tray click opens Settings at the top when the window is hidden, minimized or on another Space or display. On macOS, open on the active Space of the clicked display. Center the window when changing displays and preserve its position on the same display. A second click closes the window when it is visible on that Space. A secondary click opens the menu. Escape closes the window after any open dialog, dropdown or shortcut editor has handled Escape first.
+Open **Record** on first launch. Restore the last sidebar page across launches, falling back to **Record** if that page is unavailable. Reopening a hidden window preserves the current view and scroll position.
 
-On macOS, keep only the red close button. Fade the main window in and out over 120 ms. Reopening during a fade-out cancels the pending close. Skip animations for Reduce Motion and avoid replaying the fade on ordinary focus changes.
+A primary tray click restores the window when it is hidden, minimized, in the background or on another Space or display. On macOS, open on the active Space of the clicked display. Center the window when changing displays and preserve its position on the same display. A second click closes the window when it is focused on that Space. A secondary click opens the menu. Escape closes the window after any open dialog, dropdown or shortcut editor has handled Escape first.
+
+On macOS, keep only the red close button. Show the restored page and scroll position on the first visible frame. Fade the main window in and out over 120 ms. Reopening during a fade-out cancels the pending close. Skip animations for Reduce Motion and avoid replaying the fade on ordinary focus changes.
 
 Reserve space for the native close button on macOS. Show the Uttr icon and name on the left and keep the full title bar draggable. Keep the copy shortcut and Quit in the tray menu.
 
-Use a gray selection with an accented icon for the current sidebar page. Keep subscription controls, updates and version information at the bottom.
+Keep the macOS tray icon still when idle. During recording and transcription, alternate a soft highlight between the left and right sides of the icon every 0.9 seconds. Keep each state's color and skip the pulse for Reduce Motion.
+
+Put **Record** first in the sidebar, followed by **Settings**, **Models**, **API Keys**, **Files** and **History**. Use a gray selection with an accented icon for the current sidebar page. Keep subscription controls, updates and version information at the bottom.
 
 If macOS input permissions are missing, show both grant states even on a hidden launch. Recheck while the user grants access. If checks time out or startup fails, show a retry action. Wait for confirmed access before enabling shortcuts.
 
 ## Settings Groups
 
+List **Dictation Shortcut** and **Recording Shortcut** together at the top. Recording has no enable switch. Only an explicit start or screen selection may request screen recording access. Keep the dictation limit and auto-delete controls under **Dictations**.
+
 Settings groups are single rounded containers with internal row dividers. Each row has label content on the left and the control on the right. Descriptions should be short and only visible when they help the user decide.
 
 On supported Apple Silicon Macs, show Cohere first with the download size and a primary action during setup. Offer Parakeet and cloud dictation as alternatives. Reuse the model card for progress and cancellation.
 
-In Models, group compact single-line rows under **Local Models**, **Available to Download** and **Cloud Models**. Mark the active choice once on its row. Keep downloads accessible without an API key. Show progress while a local engine loads. Mark cloud choices active immediately and restore the saved choice with an error if saving fails.
+In Models, group compact single-line rows under **Local Models**, **Available to Download** and **Cloud Models**. Mark the active choice once on its row. Under **Language models**, show DeepSeek V4 Flash with a saved Surplus key and GPT-6 Luna when Codex is enabled. Put the Codex CLI toggle under **Language models** in API Keys, or in Settings when API Keys is hidden. Enabling a provider leaves the active model unchanged. Use the same Active badge and let users click the active row again to turn it off independently of transcription. Keep downloads accessible without an API key. Show progress while a local engine loads. Mark cloud choices active immediately and restore the saved choice with an error if saving fails.
 
 Keep provider names and links on API Keys. Use an in-field key label with **Save key** beside the empty field and **Clear key** beside the masked saved value. Keep Models and API Keys accessible after clearing a live model’s key.
 
@@ -182,19 +188,23 @@ Position the Ask Selection panel near the cursor or selection. Prefer below-righ
 
 ## Session Workspace
 
-A full-system session window should prioritize the live summary and meeting/session output. Raw transcript is available on request, not the default focus. Use a full-window working layout, not a boxed mockup inside another box.
+Show raw speech during capture. When a recording language model is active, show a pending indicator while the title and three-sentence summary are generated after recording. Place the editable title, fixed date and summary in a card above the transcript on Record and in History detail. Keep the Copy button on the transcript only. Use the summary in the History list when available, otherwise show a transcript excerpt.
 
-Meeting raw transcripts may show compact source labels when source information is available. Use `Me` for local microphone audio and `Them` for captured system audio. Keep older unlabeled transcripts readable as plain text.
+Keep the transcript, Copy action and inline player available throughout generation. Prefer saved video when available and fall back to audio.
 
-Keep **Start** and the **Record** / **History** tabs at equal height. Use the meeting waveform to show input activity.
+Show one **Transcript** in Record and History. Timed phrases seek the recording. Show words without timestamps inline and keep older unlabeled transcripts readable as plain text. Use `Me` for local microphone audio and `Them` for captured system audio.
 
-Copy the full raw meeting transcript from History and meeting detail, even when a summary exists. When playback includes saved video, append a blank line and `Video: <local path>` and mention the path in the Copy tooltip. Leave the clipboard unchanged if raw text is unavailable.
+Use **Record** in the sidebar as the page label. Put **Start** above the iris-to-aqua bars, centered together in the recording panel. During capture, the button widens in place, fades to red and shows **Stop** with the elapsed time on its right. Follow individual syllables with a quick rise and a softer fall, keeping the motion slightly gentler than the dictation bar. Let speech move the peaks across the bars, sometimes raising both sides while the center dips. Keep the three bars at either end at their idle heights. Skip motion for Reduce Motion. Keep the screen switch visible and locked during capture. Show live text below the controls once speech arrives, then make room for playback on completion.
 
-Show a small video icon beside the meeting date when a video is saved. Open saved meetings within History, with a way back to the list. Keep recording controls on Record.
+**History** lists **Recordings** first and **Dictations** second. It starts on **Dictations** and remembers the last manually selected tab across visits and restarts.
 
-Keep previously starred entries in the latest 20 dictations. Omit star controls in both lists and the count note in Transcriptions. Keep Copy and Delete accessible. Page through meetings with **Newer meetings** and **Older meetings**. Restore keyboard focus on return or move it to a neighboring entry after deletion.
+Copy the full raw meeting transcript from History and meeting detail, even when a summary exists. When playback includes saved video, append a blank line and `Video: <local path>` and mention the path in the Copy tooltip. For a silent video, offer **Copy video path** in the detail view. History copy still requires raw text.
 
-Use the same progress messages in History and the saved meeting view. Offer playback as soon as audio is saved. Name pending, failed or interrupted work separately for transcription, summary and video. Keep partial text and playable audio available. Enable a new Start when the current operation releases, even if summary or video is still pending.
+Show a small video icon beside the meeting date when a video is saved. Open saved meetings within History. Place an icon-only back arrow immediately to the right of the Recordings heading on the same line.
+
+Keep previously starred entries in the latest 20 dictations. Omit star controls in both lists and the count note in Dictations. Keep Copy and Delete accessible. Page through meetings with **Newer recordings** and **Older recordings**. Restore keyboard focus on return or move it to a neighboring entry after deletion.
+
+Use the same progress messages in History and the saved meeting view. Offer playback as soon as audio is saved. Name pending, failed or interrupted work separately for transcription and video. Keep partial text and playable audio available. Enable a new Start when the current operation releases, even if video is still pending.
 
 Keep the open player's source, position and focus through updates. Offer newly finished video on reopen. Highlight all active phrases, including overlaps, and clear highlights in gaps. Keep timed phrases keyboard accessible even in long transcripts.
 
@@ -204,7 +214,7 @@ On macOS 15 or later, start each meeting with **Record screen** off. Turning it 
 
 Show the chosen name and offer **Change…** for multiple monitors. Cancel keeps the previous choice, including audio only. Apply the choice to one **Start**. Shortcut starts always use audio only.
 
-Keep screen status and **Copy feed folder** beside **Live summary**. If capture pauses, fails or loses its monitor, say what happened and that audio continues. If video fails while the feed still captures screenshots, make clear that screenshots and audio continue. In History, let a click or keyboard selection on a timed phrase seek the recording and play from that point.
+Keep screen status and **Copy feed folder** below the recording panel. If capture pauses, fails or loses its monitor, say what happened and that audio continues. If video fails while the feed still captures screenshots, make clear that screenshots and audio continue. In History, let a click or keyboard selection on a timed phrase seek the recording and play from that point.
 
 # Do's and Don'ts
 

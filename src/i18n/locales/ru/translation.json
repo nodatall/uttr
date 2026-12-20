@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "Записать",
     "files": "Files",
     "settings": "Settings"
   },
@@ -204,7 +204,7 @@
         "pressKeys": "Нажимайте клавиши...",
         "bindings": {
           "transcribe": {
-            "name": "Горячая клавиша транскрипции",
+            "name": "Горячая клавиша диктовки",
             "description": "Сочетание клавиш для записи и транскрибирования вашего голоса."
           },
           "edit_mode": {
@@ -220,8 +220,8 @@
             "description": "Необязательно: отдельная горячая клавиша, которая включает или выключает постобработку ИИ."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "Горячая клавиша записи",
+            "description": "Начать или остановить запись системного звука и микрофона."
           }
         },
         "errors": {
@@ -268,16 +268,6 @@
       "volume": {
         "title": "Объем",
         "description": "Отрегулируйте громкость звуков звуковой обратной связи"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -286,7 +276,7 @@
         "app": "Приложение",
         "output": "Вывод",
         "transcription": "Транскрипция",
-        "history": "История",
+        "history": "Диктовки",
         "experimental": "Экспериментальное"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "Не удалось удалить запись. Пожалуйста, попробуйте еще раз.",
       "eyebrow": "Архив",
       "showingLatest": "Показаны последние {{count}} записей (более старые записи по-прежнему хранятся).",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "Диктовки",
+      "sessions": "Записи",
+      "openSession": "Открыть запись",
+      "emptySessions": "Записей пока нет.",
+      "emptyDictations": "Диктовок пока нет."
     },
     "debug": {
       "title": "Отлаживать",
@@ -488,15 +478,15 @@
         "description": "Чувствительность к пользовательским исправлениям слов"
       },
       "historyLimit": {
-        "title": "Предел истории",
+        "title": "Лимит диктовок",
         "description": "Максимальное количество записей истории, которые можно сохранить",
         "entries": "записи"
       },
       "recordingRetention": {
-        "title": "Автоматическое удаление записей",
+        "title": "Автоудаление диктовок",
         "description": "Автоматически удаляйте старые записи для экономии места",
         "never": "Никогда",
-        "preserveLimit": "Сохраняйте последнюю версию {{count}}",
+        "preserveLimit": "Хранить последние диктовки ({{count}})",
         "days3": "Через 3 дня",
         "weeks2": "Через 2 недели",
         "months3": "Через 3 месяца",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "Языковые модели",
       "eyebrow": "Облачный доступ",
       "title": "Ключи API",
       "description": "Управляйте ключами API облачных провайдеров, используемых для транскрибации и постобработки.",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "Название записи",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "Создаём заголовок и краткое содержание…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

@@ -251,10 +251,12 @@ fn build_full_system_audio_bridge() {
     const STUB_SWIFT_FILE: &str = "swift/full_system_audio_stub.swift";
     const SCREEN_CAPTURE: &str = "swift/meeting_screen.swift";
     const DISPLAY_PICKER: &str = "swift/meeting_displays.swift";
+    const TRAY_PULSE: &str = "swift/tray_pulse.swift";
     const BRIDGE_HEADER: &str = "swift/full_system_audio_bridge.h";
 
     println!("cargo:rerun-if-changed={SCREEN_CAPTURE}");
     println!("cargo:rerun-if-changed={DISPLAY_PICKER}");
+    println!("cargo:rerun-if-changed={TRAY_PULSE}");
     println!("cargo:rerun-if-changed={REAL_SWIFT_FILE}");
     println!("cargo:rerun-if-changed={STUB_SWIFT_FILE}");
     println!("cargo:rerun-if-changed={BRIDGE_HEADER}");
@@ -334,6 +336,7 @@ fn build_full_system_audio_bridge() {
             source_file,
             DISPLAY_PICKER,
             SCREEN_CAPTURE,
+            TRAY_PULSE,
             "-o",
             object_path
                 .to_str()
@@ -372,6 +375,7 @@ fn build_full_system_audio_bridge() {
     );
     println!("cargo:rustc-link-search=native={}", sdk_swift_lib.display());
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=QuartzCore");
 
     if has_screen_capture_kit {
         println!("cargo:rustc-link-arg=-weak_framework");

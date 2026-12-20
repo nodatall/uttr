@@ -181,6 +181,7 @@ struct FullSystemLiveRuntime {
     summary_text: Mutex<Option<String>>,
     summary_provider: Mutex<Option<String>>,
     summary_error: Mutex<Option<String>>,
+    summaries_enabled: bool,
     summary_disabled: AtomicBool,
     summary_task: Mutex<Option<JoinHandle<()>>>,
     summarized_chunks: AtomicU64,
@@ -211,6 +212,7 @@ impl FullSystemLiveRuntime {
             summary_text: Mutex::new(None),
             summary_provider: Mutex::new(None),
             summary_error: Mutex::new(None),
+            summaries_enabled: false,
             summary_disabled: AtomicBool::new(false),
             summary_task: Mutex::new(None),
             summarized_chunks: AtomicU64::new(0),
@@ -1958,9 +1960,9 @@ fn session_window_state_payload(
         },
         FullSystemProgressStage::Processing => SessionWindowStatePayload {
             stage: "processing".to_string(),
-            title: "Preparing summary".to_string(),
-            subtitle: "Cleaning up the transcript before saving the session.".to_string(),
-            progress_label: "Post-processing".to_string(),
+            title: "Saving transcript".to_string(),
+            subtitle: "Saving the session transcript.".to_string(),
+            progress_label: "Saving".to_string(),
             progress_value: 0.88,
             summary_text: None,
             raw_transcript_text: None,
@@ -1970,7 +1972,7 @@ fn session_window_state_payload(
         FullSystemProgressStage::Complete => SessionWindowStatePayload {
             stage: "complete".to_string(),
             title: "Session saved".to_string(),
-            subtitle: "The transcript is ready under Meetings.".to_string(),
+            subtitle: "The transcript is ready in History.".to_string(),
             progress_label: "Complete".to_string(),
             progress_value: 1.0,
             summary_text,
@@ -2064,11 +2066,12 @@ fn append_live_transcription_segments(
     runtime: &FullSystemLiveRuntime,
     transcription_segments: &[LabeledTranscriptSegment],
 ) {
-    runtime
-        .transcript
-        .lock()
-        .unwrap()
-        .append(transcription_segments);
+    let mut transcript = runtime.transcript.lock().unwrap();
+    if runtime.summaries_enabled {
+        transcript.append(transcription_segments);
+    } else {
+        transcript.append_text(transcription_segments);
+    }
 }
 
 fn commit_full_system_live_transcription_segments(
@@ -2120,7 +2123,11 @@ fn close_meeting_audio(runtime: &FullSystemLiveRuntime) -> anyhow::Result<Meetin
 impl FullSystemLiveRuntime {
     // Keep recording diagnostics out of the previous summary sent to providers.
     fn displayed_summary(&self) -> Option<String> {
-        let mut summary = self.summary_text.lock().unwrap().clone();
+        let mut summary = if self.summaries_enabled {
+            self.summary_text.lock().unwrap().clone()
+        } else {
+            None
+        };
         for (failed, notice) in [
             (
                 &self.final_transcription_failed,
@@ -2144,16 +2151,19 @@ impl FullSystemLiveRuntime {
     fn meeting_text(&self) -> MeetingText {
         MeetingText {
             transcript: self.transcript.lock().unwrap().text.clone(),
+            // Keep transcription failure notices for recovery even without generated notes.
             summary: self.displayed_summary(),
-            prompt: Some(format!(
-                "Live session summary via {} after {} chunk(s)",
-                self.summary_provider
-                    .lock()
-                    .unwrap()
-                    .as_deref()
-                    .unwrap_or("live summary"),
-                self.chunk_count.load(Ordering::Relaxed)
-            )),
+            prompt: self.summaries_enabled.then(|| {
+                format!(
+                    "Live session summary via {} after {} chunk(s)",
+                    self.summary_provider
+                        .lock()
+                        .unwrap()
+                        .as_deref()
+                        .unwrap_or("live summary"),
+                    self.chunk_count.load(Ordering::Relaxed)
+                )
+            }),
         }
     }
 
@@ -2163,7 +2173,7 @@ impl FullSystemLiveRuntime {
     }
 
     fn summary_status(&self) -> MeetingPart {
-        if self.transcript.lock().unwrap().text.trim().is_empty() {
+        if !self.summaries_enabled || self.transcript.lock().unwrap().text.trim().is_empty() {
             MeetingPart::Unavailable
         } else if self.summarized_chunks.load(Ordering::Acquire)
             == self.chunk_count.load(Ordering::Relaxed)
@@ -2227,7 +2237,7 @@ impl MeetingPublication<'_> {
                     None,
                     Some(job.id),
                 );
-                state.subtitle = "The recording is available under Meetings.".into();
+                state.subtitle = "The recording is available in History.".into();
                 state.finishing_operation_id = Some(operation_id);
                 emit_session_window_state(app, state);
             }
@@ -2459,37 +2469,23 @@ fn emit_live_session_summary_state(
     );
 }
 
-fn emit_live_session_transcribed_state(
-    app: &AppHandle,
-    chunk_count: u64,
-    summary_text: Option<String>,
-    summary_error: Option<String>,
-) {
-    let (subtitle, body) = match (summary_text, summary_error) {
-        (Some(summary), _) if !summary.trim().is_empty() => (
-            "Capturing system audio and microphone audio.".to_string(),
-            Some(summary),
-        ),
-        (_, Some(error)) => (
-            "Capturing audio. Live summary is unavailable.".to_string(),
-            Some(error),
-        ),
-        _ => (
-            "Capturing system audio and microphone audio.".to_string(),
-            None,
-        ),
-    };
-
+fn emit_live_session_transcribed_state(app: &AppHandle, runtime: &FullSystemLiveRuntime) {
+    let transcript = runtime.transcript.lock().unwrap().text.clone();
     emit_session_window_state(
         app,
         SessionWindowStatePayload {
-            stage: "active".to_string(),
-            title: "Live session".to_string(),
-            subtitle,
-            progress_label: format!("Transcribed chunk {}", chunk_count),
+            stage: "active".into(),
+            title: "Live session".into(),
+            subtitle: runtime
+                .displayed_summary()
+                .unwrap_or_else(|| "Capturing system audio and microphone audio.".into()),
+            progress_label: format!(
+                "Transcribed chunk {}",
+                runtime.chunk_count.load(Ordering::Relaxed)
+            ),
             progress_value: 0.0,
-            summary_text: body,
-            raw_transcript_text: None,
+            summary_text: None,
+            raw_transcript_text: Some(transcript),
             history_entry_id: None,
             finishing_operation_id: None,
         },
@@ -3437,23 +3433,6 @@ async fn settle_live_transcription(
     transcription_timeout: Option<Duration>,
 ) -> bool {
     let chunk_index = runtime.chunk_count.load(Ordering::Relaxed) + 1;
-    if !is_final_chunk && !runtime.stop_requested.load(Ordering::Relaxed) {
-        emit_session_window_state(
-            app,
-            SessionWindowStatePayload {
-                stage: "active".to_string(),
-                title: "Live session".to_string(),
-                subtitle: "Capturing system audio and microphone audio.".to_string(),
-                progress_label: format!("Transcribing chunk {}", chunk_index),
-                progress_value: 0.0,
-                summary_text: runtime.displayed_summary(),
-                raw_transcript_text: None,
-                history_entry_id: None,
-                finishing_operation_id: None,
-            },
-        );
-    }
-
     let transcription_task = match transcription_task {
         Some(task) => task,
         None if *runtime.cancel.borrow() => return false,
@@ -3502,33 +3481,17 @@ async fn settle_live_transcription(
                 "Live full-system chunk {} transcription failed: {}",
                 chunk_index, error
             );
-            *runtime.summary_error.lock().unwrap() = Some(format!(
-                "Live transcription failed for chunk {}: {}",
-                chunk_index, error
-            ));
             if !is_final_chunk && !runtime.stop_requested.load(Ordering::Relaxed) {
-                emit_live_session_summary_state(
-                    app,
-                    runtime.chunk_count.load(Ordering::Relaxed),
-                    runtime.displayed_summary(),
-                    runtime.summary_error.lock().unwrap().clone(),
-                );
+                emit_live_session_transcribed_state(app, runtime);
             }
             return !timed_out;
         }
     };
 
-    if let Some(completed_chunk) =
-        commit_full_system_live_transcription_segments(runtime, &transcription_segments)
+    if commit_full_system_live_transcription_segments(runtime, &transcription_segments).is_some()
+        && !runtime.stop_requested.load(Ordering::Relaxed)
     {
-        if !runtime.stop_requested.load(Ordering::Relaxed) {
-            emit_live_session_transcribed_state(
-                app,
-                completed_chunk,
-                runtime.displayed_summary(),
-                runtime.summary_error.lock().unwrap().clone(),
-            );
-        }
+        emit_live_session_transcribed_state(app, runtime);
     }
     true
 }
@@ -3978,7 +3941,8 @@ fn start_full_system_live_session(
                 }
             }
 
-            if last_summary.elapsed() >= FULL_SYSTEM_LIVE_SUMMARY_INTERVAL
+            if worker_runtime.summaries_enabled
+                && last_summary.elapsed() >= FULL_SYSTEM_LIVE_SUMMARY_INTERVAL
                 && !worker_runtime.stop_requested.load(Ordering::Relaxed)
                 && worker_runtime
                     .summary_task
@@ -4189,8 +4153,7 @@ async fn finish_full_system_live_session(
     let job = job?;
     audio.cleanup();
     let runtime = session.runtime;
-    let summary = runtime.summary_status();
-    let text = runtime.meeting_text();
+    let mut text = runtime.meeting_text();
     let transcript = if runtime.speech_failed() {
         MeetingPart::Failed
     } else if text.transcript.trim().is_empty() {
@@ -4199,10 +4162,29 @@ async fn finish_full_system_live_session(
         MeetingPart::Ready
     };
     if !job.cancelled() {
+        // Only the final speech write can schedule a recap. Never replay one
+        // from a draft, an earlier recording or a partial transcript.
+        let recap = if transcript == MeetingPart::Ready && !runtime.summaries_enabled {
+            crate::meeting_title::RecapRequest::for_app(app)
+        } else {
+            None
+        };
+        let summary = if let Some(request) = &recap {
+            text.prompt = Some(request.prompt().into());
+            MeetingPart::Pending
+        } else {
+            runtime.summary_status()
+        };
         match job.finish_speech(&text, transcript, summary) {
-            Ok(true) if summary == MeetingPart::Pending => {
-                tauri::async_runtime::spawn(finish_meeting_summary(app.clone(), runtime, job));
-                return Ok(true);
+            Ok(true) => {
+                if let Some(request) = recap {
+                    tauri::async_runtime::spawn(async move {
+                        job.generate_recap(request, &text.transcript).await;
+                    });
+                } else if summary == MeetingPart::Pending {
+                    tauri::async_runtime::spawn(finish_meeting_summary(app.clone(), runtime, job));
+                    return Ok(true);
+                }
             }
             Err(error) => {
                 warn!("Could not save final meeting transcript: {error}");
@@ -5758,6 +5740,9 @@ impl FullSystemTranscribeAction {
             return Ok(());
         }
 
+        // Both Start and the recording shortcut arrive here. Check before
+        // starting either source so a denied request cannot start the mic.
+        crate::commands::audio::ensure_recording_access()?;
         crate::meeting_displays::prepare_capture(display_id)?;
         let tm = app.state::<Arc<TranscriptionManager>>();
         tm.clear_cancel_request();
@@ -5868,6 +5853,8 @@ impl FullSystemTranscribeAction {
 impl ShortcutAction for FullSystemTranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         if let Err(message) = Self::start_recording(app, binding_id, None) {
+            // The shortcut can be used while the window containing the toast is hidden.
+            focus_workspace_window(app);
             let _ = app.emit("transcription-error", message);
         }
     }

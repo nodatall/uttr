@@ -29,7 +29,6 @@ const normalizeTestSettings = (settings?: Partial<Settings> | null): Settings =>
   ({
     ...settings,
     always_on_microphone: settings?.always_on_microphone ?? false,
-    record_full_system_audio: settings?.record_full_system_audio ?? false,
     selected_microphone: settings?.selected_microphone ?? "Default",
     clamshell_microphone: settings?.clamshell_microphone ?? "Default",
     selected_output_device: settings?.selected_output_device ?? "Default",
@@ -159,6 +158,7 @@ const settingUpdaters: {
   custom_words: (value) => commands.updateCustomWords(value as string[]),
   custom_vocabulary_terms: (value) =>
     commands.updateCustomVocabularyTerms(value as string[]),
+  codex_enabled: (value) => commands.changeCodexEnabledSetting(value as boolean),
   edit_mode_enabled: (value) =>
     commands.changeEditModeEnabledSetting(value as boolean),
   word_correction_threshold: (value) =>
@@ -234,8 +234,6 @@ export const useSettingsStore = create<SettingsStore>()(
           const normalizedSettings: Settings = {
             ...settings,
             always_on_microphone: settings.always_on_microphone ?? false,
-            record_full_system_audio:
-              settings.record_full_system_audio ?? false,
             selected_microphone: settings.selected_microphone ?? "Default",
             clamshell_microphone: settings.clamshell_microphone ?? "Default",
             selected_output_device:
@@ -439,6 +437,10 @@ export const useSettingsStore = create<SettingsStore>()(
         const updater = settingUpdaters[key];
         if (updater) {
           checkCommandResult(await updater(value));
+          if (key === "codex_enabled") {
+            // Disabling Codex also clears an active Luna selection.
+            await get().refreshSettings();
+          }
           if (key === "byok_enabled") {
             await get().refreshInstallAccess();
           }
@@ -739,12 +741,7 @@ export const useSettingsStore = create<SettingsStore>()(
 
         const result = await commands.getDefaultSettings();
         if (result.status === "ok") {
-          const defaultSettings: Settings = {
-            ...result.data,
-            record_full_system_audio:
-              result.data.record_full_system_audio ?? false,
-          };
-          set({ defaultSettings });
+          set({ defaultSettings: result.data });
         } else {
           console.error("Failed to load default settings:", result.error);
         }

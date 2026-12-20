@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "Enregistrer",
     "files": "Files",
     "settings": "Settings"
   },
@@ -204,7 +204,7 @@
         "pressKeys": "Appuyez sur les touches...",
         "bindings": {
           "transcribe": {
-            "name": "Raccourci de Transcription",
+            "name": "Raccourci de dictée",
             "description": "Le raccourci clavier pour enregistrer et transcrire votre voix."
           },
           "edit_mode": {
@@ -220,8 +220,8 @@
             "description": "Facultatif : un raccourci dédié qui active ou désactive le post-traitement par IA."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "Raccourci d’enregistrement",
+            "description": "Démarrer ou arrêter l’enregistrement du son du système et du micro."
           }
         },
         "errors": {
@@ -268,16 +268,6 @@
       "volume": {
         "title": "Volume",
         "description": "Ajuster le volume du signal sonore"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -286,7 +276,7 @@
         "app": "Application",
         "output": "Sortie",
         "transcription": "Transcription",
-        "history": "Historique",
+        "history": "Dictées",
         "experimental": "Expérimental"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "Échec de la suppression de l'entrée. Veuillez réessayer.",
       "eyebrow": "Archive",
       "showingLatest": "Affichage des {{count}} entrées les plus récentes (les plus anciennes sont toujours conservées).",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "Dictées",
+      "sessions": "Enregistrements",
+      "openSession": "Ouvrir l’enregistrement",
+      "emptySessions": "Aucun enregistrement pour le moment.",
+      "emptyDictations": "Aucune dictée pour le moment."
     },
     "debug": {
       "title": "Débogage",
@@ -488,15 +478,15 @@
         "description": "Sensibilité pour les corrections de mots personnalisés"
       },
       "historyLimit": {
-        "title": "Limite d'historique",
+        "title": "Limite de dictées",
         "description": "Nombre maximum d'entrées d'historique à conserver",
         "entries": "entrées"
       },
       "recordingRetention": {
-        "title": "Suppression automatique des enregistrements",
+        "title": "Suppression automatique des dictées",
         "description": "Supprimer automatiquement les anciens enregistrements pour économiser de l'espace",
         "never": "Jamais",
-        "preserveLimit": "Conserver les {{count}} plus récents",
+        "preserveLimit": "Garder les {{count}} dernières dictées",
         "days3": "Après 3 jours",
         "weeks2": "Après 2 semaines",
         "months3": "Après 3 mois",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "Modèles de langage",
       "eyebrow": "Accès cloud",
       "title": "Clés API",
       "description": "Gérez les clés API des fournisseurs cloud utilisés pour la transcription et le post-traitement.",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "Titre de l’enregistrement",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "Génération du titre et du résumé…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

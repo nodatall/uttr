@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "Записати",
     "files": "Files",
     "settings": "Settings"
   },
@@ -180,7 +180,7 @@
         "pressKeys": "Натисніть клавіші...",
         "bindings": {
           "transcribe": {
-            "name": "Гаряча клавіша транскрипції",
+            "name": "Гаряча клавіша диктування",
             "description": "Комбінація клавіш для запису та транскрибування вашого голосу."
           },
           "edit_mode": {
@@ -196,8 +196,8 @@
             "description": "Необов’язково: окрема гаряча клавіша, яка вмикає або вимикає постобробку ШІ."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "Гаряча клавіша запису",
+            "description": "Почати або зупинити запис системного звуку та мікрофона."
           }
         },
         "errors": {
@@ -268,16 +268,6 @@
       "volume": {
         "title": "Гучність",
         "description": "Налаштуйте гучність звукових сповіщень"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -286,7 +276,7 @@
         "app": "Додаток",
         "output": "Вивід",
         "transcription": "Транскрипція",
-        "history": "Історія",
+        "history": "Диктування",
         "experimental": "Експериментальне"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "Не вдалося видалити запис. Спробуйте ще раз.",
       "eyebrow": "Архів",
       "showingLatest": "Показано останні {{count}} записів (старіші записи все ще зберігаються).",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "Диктування",
+      "sessions": "Записи",
+      "openSession": "Відкрити запис",
+      "emptySessions": "Записів ще немає.",
+      "emptyDictations": "Диктувань ще немає."
     },
     "debug": {
       "title": "Дебаг",
@@ -488,15 +478,15 @@
         "description": "Чутливість для корекції власних слів"
       },
       "historyLimit": {
-        "title": "Ліміт історії",
+        "title": "Ліміт диктувань",
         "description": "Максимальна кількість записів в історії",
         "entries": "записів"
       },
       "recordingRetention": {
-        "title": "Автовидалення записів",
+        "title": "Автовидалення диктувань",
         "description": "Автоматично видаляти старі записи для економії місця",
         "never": "Ніколи",
-        "preserveLimit": "Зберігати останні {{count}}",
+        "preserveLimit": "Зберігати останні диктування ({{count}})",
         "days3": "Через 3 дні",
         "weeks2": "Через 2 тижні",
         "months3": "Через 3 місяці",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "Мовні моделі",
       "eyebrow": "Хмарний доступ",
       "title": "Ключі API",
       "description": "Керуйте ключами API хмарних провайдерів, що використовуються для транскрибування та постобробки.",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "Назва запису",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "Створення заголовка й стислого викладу…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

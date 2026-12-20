@@ -520,7 +520,11 @@ mod tests {
     #[test]
     fn live_keys_round_trip_independently_in_the_encrypted_store() {
         let dir = tempfile::tempdir().unwrap();
-        for provider in [ELEVENLABS_SECRET_KEY, SONIOX_SECRET_KEY] {
+        for provider in [
+            ELEVENLABS_SECRET_KEY,
+            SONIOX_SECRET_KEY,
+            crate::meeting_title::PROVIDER,
+        ] {
             let key = format!("test-{provider}-credential");
             save_provider_api_key_in_dir(dir.path(), provider, &key).unwrap();
             assert!(!fs::read_to_string(secret_store_path_in_dir(dir.path()))

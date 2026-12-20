@@ -2,8 +2,10 @@ import React, { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { toast } from "sonner";
-import type { ModelCardStatus } from "@/components/onboarding";
-import { ModelCard } from "@/components/onboarding";
+import ModelCard, {
+  ModelBadges,
+  type ModelCardStatus,
+} from "@/components/onboarding/ModelCard";
 import { RoseThreeLoader } from "@/components/shared";
 import { useModelStore } from "@/stores/modelStore";
 import { GROQ_MODEL_ID, isCloudModel } from "@/lib/constants/models";
@@ -173,6 +175,56 @@ const useModelsSettingsController = () => {
   };
 };
 
+const SURPLUS_MODEL = { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash" };
+const CODEX_MODEL = { id: "gpt-6-luna", name: "GPT-6 Luna" };
+const RECAP_SETTING = "surplus_meeting_titles";
+
+const LanguageModels = () => {
+  const { t } = useTranslation();
+  const {
+    settings,
+    postProcessApiKeyStatuses,
+    updatePostProcessModel,
+    isUpdating,
+  } = useSettings();
+  const models = [];
+  if (postProcessApiKeyStatuses.surplus) models.push(SURPLUS_MODEL);
+  if (settings?.codex_enabled) models.push(CODEX_MODEL);
+  if (!models.length) return null;
+  const pending =
+    isUpdating("post_process_model:" + RECAP_SETTING) ||
+    isUpdating("codex_enabled");
+  return (
+    <section className="grid min-w-0 gap-[9px]">
+      <h2 className="section-title">
+        {t("settings.apiKeys.languageModels", {
+          defaultValue: "Language models",
+        })}
+      </h2>
+      {models.map(({ id, name }) => {
+        const active = settings?.post_process_models?.[RECAP_SETTING] === id;
+        return (
+          <button
+            key={id}
+            type="button"
+            className="model-row panel text-left"
+            aria-pressed={active}
+            disabled={pending}
+            onClick={() =>
+              void updatePostProcessModel(RECAP_SETTING, active ? "" : id)
+            }
+          >
+            <span className="model-title min-w-0">
+              <strong className="truncate font-[inherit]">{name}</strong>
+              <ModelBadges active={active} cloud />
+            </span>
+          </button>
+        );
+      })}
+    </section>
+  );
+};
+
 export const ModelsSettings: React.FC = () => {
   const {
     t,
@@ -189,7 +241,7 @@ export const ModelsSettings: React.FC = () => {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center py-16">
+      <div data-page-loading className="flex items-center justify-center py-16">
         <RoseThreeLoader
           className="h-24 w-24 text-logo-primary"
           ariaLabel={t("settings.models.loading", {
@@ -202,7 +254,6 @@ export const ModelsSettings: React.FC = () => {
 
   return (
     <div className="mx-auto grid w-full max-w-3xl gap-5">
-      <h1 className="page-title mb-1">{t("settings.models.title")}</h1>
       {groups.length === 0 && (
         <p className="panel px-4 py-8 text-center text-mid-gray">
           {t("modelSelector.noModelsAvailable")}
@@ -228,6 +279,7 @@ export const ModelsSettings: React.FC = () => {
           ))}
         </section>
       ))}
+      <LanguageModels />
     </div>
   );
 };

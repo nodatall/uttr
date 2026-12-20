@@ -33,6 +33,18 @@ pub(super) struct SummaryRequest {
 }
 
 impl MeetingTranscript {
+    // Transcript-only meetings don't need a second index for summary requests.
+    pub(super) fn append_text(&mut self, segments: &[LabeledTranscriptSegment]) {
+        for segment in segments {
+            append_labeled_live_text(
+                &mut self.text,
+                &mut self.last_source,
+                segment.source,
+                segment.text.trim(),
+            );
+        }
+    }
+
     pub(super) fn append(&mut self, segments: &[LabeledTranscriptSegment]) {
         // Each source completes one request at a time. Preserve provider order
         // on ties within a source and put the microphone first across sources.
@@ -96,7 +108,7 @@ impl FullSystemLiveRuntime {
     // Snapshot on the speech worker, before spawning the provider task. Only
     // the worker moves audio between queues until Stop takes over and drains.
     pub(super) fn summary_request(&self, final_update: bool) -> Option<SummaryRequest> {
-        if self.summary_disabled.load(Ordering::Relaxed) {
+        if !self.summaries_enabled || self.summary_disabled.load(Ordering::Relaxed) {
             return None;
         }
         let mut transcript = self.transcript.lock().unwrap();
@@ -162,9 +174,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn meetings_save_only_transcripts_and_never_request_summaries() {
+        let runtime = FullSystemLiveRuntime::new();
+        commit(&runtime, &[turn(1, Microphone, "First.")]);
+        assert!(runtime.summary_request(false).is_none());
+        assert!(runtime.summary_request(true).is_none());
+        assert_eq!(runtime.summary_status(), MeetingPart::Unavailable);
+        let text = runtime.meeting_text();
+        assert_eq!(text.transcript, "Me: First.");
+        assert!(text.summary.is_none() && text.prompt.is_none());
+    }
+
     #[tokio::test]
     async fn earlier_audio_blocks_later_turns_through_every_queue_until_settled() {
-        let runtime = FullSystemLiveRuntime::new();
+        let runtime = FullSystemLiveRuntime {
+            summaries_enabled: true,
+            ..FullSystemLiveRuntime::new()
+        };
         let block = Block {
             source: Microphone,
             capture_ns: 10,
@@ -264,7 +291,10 @@ mod tests {
 
     #[test]
     fn failed_and_invalid_attempts_keep_valid_context_and_skip_unchanged_stop() {
-        let runtime = FullSystemLiveRuntime::new();
+        let runtime = FullSystemLiveRuntime {
+            summaries_enabled: true,
+            ..FullSystemLiveRuntime::new()
+        };
         let reply = |text: &str| {
             Ok(LiveSummaryResult {
                 summary: text.into(),

@@ -28,6 +28,18 @@ pub async fn get_meeting_history(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn rename_meeting(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    title: String,
+) -> Result<(), String> {
+    history_manager
+        .rename_meeting(id, &title)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn get_history_entry(
     history_manager: State<'_, Arc<HistoryManager>>,
     id: i64,

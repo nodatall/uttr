@@ -915,11 +915,9 @@ async function openGeneralSettingsInUttr() {
 
 async function openHistoryInUttr() {
   await openSettingsInUttr();
-  const clicked = await clickUttrSidebarButton("Transcriptions", 6);
+  const clicked = await clickUttrSidebarButton("History", 6);
   if (!clicked.includes("clicked")) {
-    throw new Error(
-      "Could not find the Transcriptions navigation button in Uttr.",
-    );
+    throw new Error("Could not find the History navigation button in Uttr.");
   }
 }
 

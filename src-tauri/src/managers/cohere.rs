@@ -38,13 +38,18 @@ pub(super) fn supported() -> bool {
 
 pub(super) struct CohereEngine {
     app_dir: PathBuf,
+    variant: install::Variant,
     worker: Option<Worker>,
 }
 
 impl CohereEngine {
-    pub(super) fn load(app_dir: PathBuf) -> Result<Self> {
-        let worker = Some(Worker::start(&app_dir)?);
-        Ok(Self { app_dir, worker })
+    pub(super) fn load(app_dir: PathBuf, variant: install::Variant) -> Result<Self> {
+        let worker = Some(Worker::start(&app_dir, variant)?);
+        Ok(Self {
+            app_dir,
+            worker,
+            variant,
+        })
     }
 
     pub(super) fn warm_up(&mut self) -> Result<()> {
@@ -64,7 +69,7 @@ impl CohereEngine {
                 return Ok(());
             }
         }
-        self.worker = Some(Worker::start(&self.app_dir)?);
+        self.worker = Some(Worker::start(&self.app_dir, self.variant)?);
         Ok(())
     }
 
@@ -77,7 +82,7 @@ impl CohereEngine {
         // fresh process and can never consume a late reply from a prior recording.
         let worker = match self.worker.take() {
             Some(worker) => worker,
-            None => Worker::start(&self.app_dir)?,
+            None => Worker::start(&self.app_dir, self.variant)?,
         };
         let timeout = Duration::from_secs(15 + samples.len() as u64 / 16_000);
         worker
@@ -118,9 +123,9 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn start(app_dir: &Path) -> Result<Self> {
-        let installation =
-            install::paths(app_dir).context("Download Cohere Transcribe 2 in Models first")?;
+    fn start(app_dir: &Path, variant: install::Variant) -> Result<Self> {
+        let installation = install::paths(variant, app_dir)
+            .context("Download Cohere Transcribe 2 in Models first")?;
         let mut child = Command::new(installation.python)
             .args(["-I", "-u", "-B", "-c", include_str!("cohere_worker.py")])
             .arg(installation.weights)
@@ -208,7 +213,20 @@ mod tests {
     fn cohere_reuses_worker_and_recovers_after_it_exits() {
         let app = PathBuf::from(std::env::var_os("HOME").unwrap())
             .join("Library/Application Support/com.pais.uttr");
-        assert!(install::paths(&app).is_some());
+        check_worker(app, install::Variant::Full);
+    }
+
+    #[test]
+    #[ignore = "requires Nano in UTTR_COHERE_TEST_DIR and generated UTTR_COHERE_TEST_WAV"]
+    fn cohere_nano_worker_recovery() {
+        check_worker(
+            PathBuf::from(std::env::var_os("UTTR_COHERE_TEST_DIR").unwrap()),
+            install::Variant::Nano,
+        );
+    }
+
+    fn check_worker(app: PathBuf, variant: install::Variant) {
+        assert!(install::paths(variant, &app).is_some());
         let mut wav =
             hound::WavReader::open(std::env::var_os("UTTR_COHERE_TEST_WAV").unwrap()).unwrap();
         assert_eq!(wav.spec().sample_rate, 16000);
@@ -217,7 +235,7 @@ mod tests {
             .samples::<i16>()
             .map(|s| s.unwrap() as f32 / 32768.)
             .collect();
-        let mut engine = CohereEngine::load(app).unwrap();
+        let mut engine = CohereEngine::load(app, variant).unwrap();
         let pid = engine.worker.as_ref().unwrap().child.id();
         engine.warm_up().unwrap();
         let first = engine.transcribe(pcm.clone(), "auto").unwrap().text;
@@ -235,7 +253,7 @@ mod tests {
     #[test]
     fn cohere_requires_runtime_and_weights() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(install::paths(dir.path()).is_none());
-        assert!(CohereEngine::load(dir.path().to_owned()).is_err());
+        assert!(install::paths(install::Variant::Full, dir.path()).is_none());
+        assert!(CohereEngine::load(dir.path().to_owned(), install::Variant::Full).is_err());
     }
 }

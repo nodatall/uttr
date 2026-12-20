@@ -7,7 +7,6 @@ import {
   useRef,
   type FC,
 } from "react";
-import { flushSync } from "react-dom";
 import { Toaster, toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
@@ -15,9 +14,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./App.css";
 import "./Desktop.css";
 import { useInputStartup } from "./components/onboarding/useInputStartup";
+import { MainWindowReady } from "./components/MainWindowReady";
 import { DesktopTitleBar } from "./components/DesktopTitleBar";
 import { Sidebar } from "./components/Sidebar";
-import type { SidebarSection } from "./components/sidebarSections";
+import {
+  SECTIONS_CONFIG,
+  type SidebarSection,
+} from "./components/sidebarSections";
 import { ApiKeysSettings } from "./components/settings/api-keys/ApiKeysSettings";
 import { FileTranscriptionSettings } from "./components/settings/file-transcription/FileTranscriptionSettings";
 import { HistorySettings } from "./components/settings/history/HistorySettings";
@@ -30,6 +33,7 @@ import {
 import { SettingsWorkspace } from "./components/workspace/SettingsWorkspace";
 import RoseThreeLoader from "./components/shared/RoseThreeLoader";
 import { useSettings } from "./hooks/useSettings";
+import { useModelStore } from "./stores/modelStore";
 import { useSettingsStore } from "./stores/settingsStore";
 import { syncLanguageFromSettings } from "@/i18n";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
@@ -93,13 +97,6 @@ const SettingsContent: FC<SettingsContentProps> = ({
   sessionClock,
 }) => {
   switch (section) {
-    case "home":
-      return (
-        <HomeWorkspace
-          sessionState={sessionWindowState}
-          sessionClock={sessionClock}
-        />
-      );
     case "files":
       return <FileTranscriptionSettings />;
     case "models":
@@ -108,10 +105,14 @@ const SettingsContent: FC<SettingsContentProps> = ({
       return <ApiKeysSettings />;
     case "history":
       return (
-        <HistorySettings focusRequest={historyFocusRequest} mode="dictations" />
+        <HistorySettings
+          key={historyFocusRequest?.token}
+          focusRequest={historyFocusRequest}
+        />
       );
     case "settings":
       return <SettingsWorkspace />;
+    case "home":
     default:
       return (
         <HomeWorkspace
@@ -144,7 +145,6 @@ type AppAction =
       type: "session_window_state";
       nextState: SessionWindowState;
       previousStage: SessionWindowStage;
-      token: number;
       now: number;
     };
 
@@ -183,6 +183,18 @@ const getClockForStage = (
   return clock;
 };
 
+const SECTION_KEY = "uttr.sidebar.section";
+const sections = Object.keys(SECTIONS_CONFIG) as SidebarSection[];
+
+function savedSection(): SidebarSection {
+  try {
+    const saved = localStorage.getItem(SECTION_KEY);
+    return sections.find((id) => id === saved) ?? "home";
+  } catch {
+    return "home";
+  }
+}
+
 const getInitialAppState = (): AppState => {
   const now = Date.now();
   const sessionWindowState = getInitialSessionWindowState();
@@ -197,7 +209,9 @@ const getInitialAppState = (): AppState => {
   );
 
   return {
-    currentSection: "home",
+    currentSection: isLiveSessionStage(sessionWindowState.stage)
+      ? "home"
+      : savedSection(),
     historyFocusRequest: null,
     sessionWindowState,
     sessionClock,
@@ -207,7 +221,11 @@ const getInitialAppState = (): AppState => {
 const appReducer = (state: AppState, action: AppAction): AppState => {
   switch (action.type) {
     case "section":
-      return { ...state, currentSection: action.section };
+      return {
+        ...state,
+        currentSection: action.section,
+        historyFocusRequest: null,
+      };
     case "clock_tick":
       return {
         ...state,
@@ -233,9 +251,6 @@ const appReducer = (state: AppState, action: AppAction): AppState => {
         },
       };
     case "session_window_state": {
-      const shouldFocusHistory =
-        action.nextState.historyEntryId !== null &&
-        action.nextState.historyEntryId !== undefined;
       const shouldShowHome =
         action.previousStage === "idle" &&
         action.nextState.stage !== "idle" &&
@@ -244,12 +259,6 @@ const appReducer = (state: AppState, action: AppAction): AppState => {
       return {
         ...state,
         currentSection: shouldShowHome ? "home" : state.currentSection,
-        historyFocusRequest: shouldFocusHistory
-          ? {
-              entryId: action.nextState.historyEntryId ?? null,
-              token: action.token,
-            }
-          : state.historyFocusRequest,
         sessionWindowState: action.nextState,
         sessionClock: getClockForStage(
           state.sessionClock,
@@ -268,11 +277,26 @@ function useAppController() {
     dispatch,
   ] = useReducer(appReducer, undefined, getInitialAppState);
   const sessionStageRef = useRef(sessionWindowState.stage);
-  const { settings, updateSetting } = useSettings();
+  const { settings, installAccess, updateSetting } = useSettings();
+  const hasCohere = useModelStore((state) =>
+    state.models.some((model) => model.engine_type === "Cohere"),
+  );
+  const availableSections = sections.filter((id) =>
+    SECTIONS_CONFIG[id].enabled({ settings, installAccess, hasCohere }),
+  );
   const direction = getLanguageDirection(i18n.language);
   const refreshInstallAccess = useSettingsStore(
     (state) => state.refreshInstallAccess,
   );
+
+  // Keep the saved route while model and access information is still loading.
+  useEffect(() => {
+    try {
+      localStorage.setItem(SECTION_KEY, currentSection);
+    } catch {
+      // The mounted window still remembers navigation without storage.
+    }
+  }, [currentSection]);
 
   useEffect(() => {
     if (sessionWindowState.stage !== "active") {
@@ -395,7 +419,6 @@ function useAppController() {
         type: "session_window_state",
         nextState,
         previousStage,
-        token: now,
         now,
       });
     }).then((unlisten) => {
@@ -413,7 +436,10 @@ function useAppController() {
 
   return {
     direction,
-    currentSection,
+    availableSections,
+    currentSection: availableSections.includes(currentSection)
+      ? currentSection
+      : "home",
     historyFocusRequest,
     sessionWindowState,
     sessionClock,
@@ -424,6 +450,7 @@ function useAppController() {
 function App() {
   const {
     direction,
+    availableSections,
     currentSection,
     historyFocusRequest,
     sessionWindowState,
@@ -432,22 +459,6 @@ function App() {
   } = useAppController();
 
   const { step: onboardingStep, retry } = useInputStartup();
-
-  const mainRef = useRef<HTMLElement>(null);
-
-  useEffect(() => {
-    const unlisten = listen(
-      "show-settings",
-      () => {
-        flushSync(() => selectSection("settings"));
-        mainRef.current?.scrollTo(0, 0);
-      },
-      { target: "main" },
-    );
-    return () => {
-      void unlisten.then((stop) => stop());
-    };
-  }, [selectSection]);
 
   useEffect(() => {
     if (onboardingStep !== "done") return;
@@ -477,7 +488,7 @@ function App() {
     return (
       <div
         data-tauri-drag-region
-        className="flex h-screen items-center justify-center bg-[linear-gradient(180deg,rgba(10,15,25,0.985),rgba(6,10,18,0.96))] text-text"
+        className="flex h-screen items-center justify-center bg-[#171819] text-text"
       >
         <RoseThreeLoader
           className="h-28 w-28 text-logo-primary drop-shadow-[0_0_28px_rgba(103,215,163,0.28)]"
@@ -491,6 +502,7 @@ function App() {
     return (
       <Suspense fallback={<SectionLoading />}>
         <AccessibilityOnboarding recovery={onboardingStep} retry={retry} />
+        <MainWindowReady />
       </Suspense>
     );
   }
@@ -512,16 +524,15 @@ function App() {
           },
         }}
       />
+      <MainWindowReady />
       <DesktopTitleBar />
       <div className="desktop-layout flex min-h-0 flex-1 max-[760px]:flex-col">
         <Sidebar
+          availableSections={availableSections}
           activeSection={currentSection}
           onSectionChange={selectSection}
         />
-        <main
-          ref={mainRef}
-          className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto uttr-scrollbar"
-        >
+        <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto uttr-scrollbar">
           <div className="px-[30px] pt-7 pb-9 max-[880px]:p-6 max-[760px]:p-5 max-[580px]:px-4">
             <SettingsContent
               section={currentSection}

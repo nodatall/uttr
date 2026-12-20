@@ -3,7 +3,7 @@ import {
   Cpu,
   FileAudio,
   History,
-  Home,
+  CircleDot,
   KeyRound,
   Settings,
 } from "lucide-react";
@@ -25,6 +25,12 @@ export interface SectionConfig {
 }
 
 export const SECTIONS_CONFIG = {
+  home: {
+    labelKey: "sidebar.home",
+    defaultLabel: "Record",
+    icon: CircleDot,
+    enabled: () => true,
+  },
   settings: {
     labelKey: "sidebar.settings",
     defaultLabel: "Settings",
@@ -37,6 +43,7 @@ export const SECTIONS_CONFIG = {
     icon: Cpu,
     enabled: (settings) =>
       settings?.hasCohere ||
+      settings?.settings?.codex_enabled ||
       shouldShowModelControls(settings?.installAccess ?? null) ||
       Boolean(
         settings?.settings?.byok_enabled ||
@@ -58,12 +65,6 @@ export const SECTIONS_CONFIG = {
           settings?.settings?.soniox_live_dictation,
       ),
   },
-  home: {
-    labelKey: "sidebar.home",
-    defaultLabel: "Meetings",
-    icon: Home,
-    enabled: () => true,
-  },
   files: {
     labelKey: "sidebar.files",
     defaultLabel: "Files",
@@ -72,7 +73,7 @@ export const SECTIONS_CONFIG = {
   },
   history: {
     labelKey: "sidebar.history",
-    defaultLabel: "Transcriptions",
+    defaultLabel: "History",
     icon: History,
     enabled: () => true,
   },

@@ -3,6 +3,7 @@
 //! a new meeting. Provider requests are never reconstructed from the journal.
 use super::*;
 use crate::actions::MeetingWav;
+use crate::meeting_title::{Recap, RecapRequest, CODEX_PROMPT, RECAP_PROMPT};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -17,6 +18,7 @@ pub(crate) struct MeetingText {
 pub(crate) struct MeetingJob {
     pub id: i64,
     file_name: String,
+    initial_title: String,
     history: Arc<HistoryManager>,
     cancelled: watch::Receiver<bool>,
 }
@@ -41,6 +43,45 @@ impl MeetingJob {
             self.history.notify_meeting(self.id);
         }
         Ok(changed)
+    }
+
+    fn finish_recap(&self, recap: Option<Recap>) -> Result<bool> {
+        // Keep manual titles (including a cleared title) even when the summary arrives late.
+        let (title, summary) = recap.map(|value| (value.title, value.summary)).unzip();
+        self.update(
+            "UPDATE transcription_history SET
+                title=CASE WHEN title=?3 THEN coalesce(?4, title) ELSE title END,
+                post_processed_text=?5,
+                meeting_status=json_set(meeting_status, '$.summary',
+                    CASE WHEN ?5 IS NULL THEN 'failed' ELSE 'ready' END)
+             WHERE id=?1 AND file_name=?2 AND recording_source='full_system_audio'
+                AND post_process_prompt IN (?6, ?7) AND json_extract(meeting_status, '$.summary')='pending'",
+            params![
+                self.id,
+                self.file_name,
+                self.initial_title,
+                title,
+                summary,
+                RECAP_PROMPT,
+                CODEX_PROMPT
+            ],
+        )
+    }
+
+    pub async fn generate_recap(&self, request: RecapRequest, transcript: &str) {
+        let mut cancelled = self.cancelled.clone();
+        tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|stop| *stop) => {}
+            result = request.generate(transcript) => {
+                if result.is_none() {
+                    log::warn!("No usable recording recap returned");
+                }
+                if let Err(error) = self.finish_recap(result) {
+                    log::warn!("Could not store recording recap: {error}");
+                }
+            }
+        }
     }
 
     pub fn finish_speech(
@@ -136,6 +177,16 @@ impl HistoryManager {
         }
     }
 
+    pub fn rename_meeting(&self, id: i64, title: &str) -> Result<()> {
+        let changed = self.get_connection()?.execute(
+            "UPDATE transcription_history SET title = ?2 WHERE id = ?1 AND recording_source = 'full_system_audio'",
+            params![id, title.trim()],
+        )?;
+        anyhow::ensure!(changed == 1, "Meeting no longer available");
+        self.notify_meeting(id);
+        Ok(())
+    }
+
     pub(crate) fn publish_meeting(
         self: &Arc<Self>,
         audio: &MeetingWav,
@@ -150,7 +201,7 @@ impl HistoryManager {
             "meeting destination unavailable"
         );
         let mut conn = self.get_connection()?;
-        self.stage_meeting(&conn, &file_name, text, status)?;
+        let initial_title = self.stage_meeting(&conn, &file_name, text, status)?;
         audio.publish(&destination)?;
         // Guard registration across the commit, including for a reader
         // querying the new row directly before our event arrives.
@@ -159,6 +210,7 @@ impl HistoryManager {
         let job = Arc::new(MeetingJob {
             id,
             file_name,
+            initial_title,
             history: self.clone(),
             cancelled: cancel.subscribe(),
         });
@@ -183,16 +235,17 @@ impl HistoryManager {
         file_name: &str,
         text: &MeetingText,
         status: MeetingStatus,
-    ) -> Result<()> {
+    ) -> Result<String> {
         anyhow::ensure!(self.recordings_dir.symlink_metadata()?.is_dir());
         let timestamp = Utc::now().timestamp();
+        let title = self.format_timestamp_title(timestamp);
         conn.execute(
             "INSERT INTO meeting_drafts (file_name, timestamp, title, transcript, summary, prompt, status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![file_name, timestamp, self.format_timestamp_title(timestamp),
+            params![file_name, timestamp, title,
                 text.transcript, text.summary, text.prompt, serde_json::to_string(&status)?],
         )?;
-        Ok(())
+        Ok(title)
     }
 
     // A crash before the retention decision leaves private media with no
@@ -311,6 +364,72 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn recap_preserves_raw_speech_manual_titles_and_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        let history = Arc::new(HistoryManager::new_for_test(root.path()).unwrap());
+        let summary = "We reviewed the plan. We chose Monday. Lee will send invites.";
+        for edit in [
+            None,
+            Some("Manual"),
+            Some(""),
+            Some("cancel"),
+            Some("failure"),
+        ] {
+            let audio = MeetingWav::test_audio(root.path(), Uuid::new_v4(), &[0.1; 1600]);
+            let (cancel, _) = watch::channel(false);
+            let job = history
+                .publish_meeting(&audio, &text("Hello"), pending(), &cancel)
+                .unwrap();
+            let mut speech = text("Me: Monday works.");
+            let prompt = if edit.is_some() {
+                CODEX_PROMPT
+            } else {
+                RECAP_PROMPT
+            };
+            speech.prompt = Some(prompt.into());
+            job.finish_speech(&speech, MeetingPart::Ready, MeetingPart::Pending)
+                .unwrap();
+            if edit == Some("failure") {
+                assert!(job.finish_recap(None).unwrap());
+                let row = history.get_entry_by_id(job.id).await.unwrap().unwrap();
+                assert_eq!(row.meeting.unwrap().summary, MeetingPart::Failed);
+                assert!(row.post_processed_text.is_none());
+                assert_eq!(row.transcription_text, speech.transcript);
+                continue;
+            }
+            if edit == Some("cancel") {
+                cancel.send(true).unwrap();
+            } else if let Some(title) = edit {
+                history.rename_meeting(job.id, title).unwrap();
+            }
+            let changed = job
+                .finish_recap(Some(Recap {
+                    title: "Planning review".into(),
+                    summary: summary.into(),
+                }))
+                .unwrap();
+            assert_eq!(changed, edit != Some("cancel"));
+            let row = history.get_entry_by_id(job.id).await.unwrap().unwrap();
+            assert_eq!(row.transcription_text, speech.transcript);
+            let page = history.get_meeting_history(None).unwrap();
+            let preview = page.entries.iter().find(|e| e.id == job.id).unwrap();
+            if !changed {
+                assert_eq!(preview.display_text, speech.transcript);
+                continue;
+            }
+            assert_eq!(row.meeting.unwrap().summary, MeetingPart::Ready);
+            assert_eq!(row.title, edit.unwrap_or("Planning review"));
+            assert_eq!(row.post_processed_text.as_deref(), Some(summary));
+            assert_eq!(preview.display_text, summary);
+            assert_eq!(
+                preview.meeting_title.as_deref(),
+                (!row.title.is_empty()).then_some(row.title.as_str())
+            );
+            assert!(!job.finish_recap(None).unwrap());
+        }
+    }
+
     fn pending() -> MeetingStatus {
         MeetingStatus {
             audio: MeetingPart::Ready,
@@ -362,6 +481,9 @@ mod tests {
             assert_eq!(rows.len(), 1);
             let row = &rows[0];
             assert_eq!(row.transcription_text, "Me: hello");
+            assert!(history.get_meeting_history(None).unwrap().entries[0]
+                .meeting_title
+                .is_none());
             assert_eq!(
                 row.saved,
                 matches!(interrupted_at, "committed" | "exported")

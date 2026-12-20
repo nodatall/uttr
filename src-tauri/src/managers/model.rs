@@ -32,6 +32,7 @@ pub const GROQ_MODEL_WHISPER_LARGE_V3: &str = "groq-whisper-large-v3";
 pub const OPENAI_MODEL_GPT_4O_TRANSCRIBE: &str = "openai-gpt-4o-transcribe";
 pub const ELEVENLABS_MODEL_SCRIBE_V3_LIVE: &str = "elevenlabs-scribe-v3-live";
 pub const SONIOX_MODEL_RT_V6: &str = "soniox-stt-rt-v6";
+pub const COHERE_NANO_MODEL_ID: &str = "cohere-transcribe-2.0-nano";
 pub const COHERE_MODEL_ID: &str = "cohere-transcribe-2.0";
 pub const DEFAULT_LOCAL_MODEL_ID: &str = "parakeet-tdt-0.6b-v3";
 
@@ -49,7 +50,11 @@ pub fn is_live_dictation_model(model_id: &str) -> bool {
 }
 
 fn is_user_visible_model_id(model_id: &str) -> bool {
-    is_cloud_model_id(model_id) || matches!(model_id, DEFAULT_LOCAL_MODEL_ID | COHERE_MODEL_ID)
+    is_cloud_model_id(model_id)
+        || matches!(
+            model_id,
+            DEFAULT_LOCAL_MODEL_ID | COHERE_MODEL_ID | COHERE_NANO_MODEL_ID
+        )
 }
 
 pub fn groq_api_model_name(model_id: &str) -> Option<&'static str> {
@@ -409,31 +414,40 @@ impl ModelManager {
         );
 
         if supports_cohere {
-            available_models.insert(
-                COHERE_MODEL_ID.to_string(),
-                ModelInfo {
-                    id: COHERE_MODEL_ID.to_string(),
-                    name: "Cohere Transcribe 2".to_string(),
-                    description: "Runs on your Mac with 8-bit MLX. Supports 14 languages."
-                        .to_string(),
-                    filename: cohere::install::MANAGED.to_string(),
-                    url: Some(cohere::install::weights_url()),
-                    size_mb: cohere::install::size_bytes().div_ceil(1024 * 1024),
-                    is_downloaded: false,
-                    is_downloading: false,
-                    partial_size: 0,
-                    is_directory: true,
-                    engine_type: EngineType::Cohere,
-                    accuracy_score: 0.85,
-                    speed_score: 0.80,
-                    supports_translation: false,
-                    is_recommended: true,
-                    supported_languages: cohere::languages(),
-                    is_custom: false,
-                },
-            );
+            use cohere::install::Variant;
+            for (id, name, variant) in [
+                (COHERE_MODEL_ID, "Cohere Transcribe 2", Variant::Full),
+                (
+                    COHERE_NANO_MODEL_ID,
+                    "Cohere Transcribe 2 Nano",
+                    Variant::Nano,
+                ),
+            ] {
+                available_models.insert(
+                    id.to_string(),
+                    ModelInfo {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        description: "Runs on your Mac with 8-bit MLX. Supports 14 languages."
+                            .to_string(),
+                        filename: variant.managed().to_string(),
+                        url: Some(cohere::install::weights_url(variant)),
+                        size_mb: cohere::install::size_bytes(variant).div_ceil(1024 * 1024),
+                        is_downloaded: false,
+                        is_downloading: false,
+                        partial_size: 0,
+                        is_directory: true,
+                        engine_type: EngineType::Cohere,
+                        accuracy_score: 0.85,
+                        speed_score: 0.80,
+                        supports_translation: false,
+                        is_recommended: id == COHERE_MODEL_ID,
+                        supported_languages: cohere::languages(),
+                        is_custom: false,
+                    },
+                );
+            }
         }
-
         available_models.insert(
             "moonshine-base".to_string(),
             ModelInfo {
@@ -651,14 +665,14 @@ impl ModelManager {
                 continue;
             }
 
-            if model.id == COHERE_MODEL_ID {
+            if let Some(variant) = cohere::install::Variant::for_id(&model.id) {
                 let app = self.app_handle.path().app_data_dir()?;
-                let installation = cohere::install::paths(&app);
+                let installation = cohere::install::paths(variant, &app);
                 model.is_downloaded = installation.is_some();
-                let directory = installation.map_or(cohere::install::MANAGED, |i| i.directory);
+                let directory = installation.map_or(variant.managed(), |i| i.directory);
                 model.filename = directory.to_owned();
                 model.url =
-                    (directory == cohere::install::MANAGED).then(cohere::install::weights_url);
+                    (directory == variant.managed()).then(|| cohere::install::weights_url(variant));
                 continue;
             }
 
@@ -723,7 +737,7 @@ impl ModelManager {
 
             // Losing the optional runtime must never reset an explicit offline
             // choice to the cloud default on the next settings load.
-            if !exists && settings.selected_model == COHERE_MODEL_ID {
+            if !exists && cohere::install::Variant::for_id(&settings.selected_model).is_some() {
                 warn!("Cohere is unavailable. Reinstall it or select another model.");
                 return Ok(());
             }
@@ -875,8 +889,8 @@ impl ModelManager {
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
-        if model_id == COHERE_MODEL_ID {
-            return self.download_cohere().await;
+        if let Some(variant) = cohere::install::Variant::for_id(model_id) {
+            return self.download_cohere(model_id, variant).await;
         }
 
         let url = model_info
@@ -1220,8 +1234,7 @@ impl ModelManager {
         Ok(())
     }
 
-    async fn download_cohere(&self) -> Result<()> {
-        let id = COHERE_MODEL_ID;
+    async fn download_cohere(&self, id: &str, variant: cohere::install::Variant) -> Result<()> {
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut models = self.available_models.lock().unwrap();
@@ -1239,8 +1252,9 @@ impl ModelManager {
                 .insert(id.to_owned(), cancel.clone());
             model.is_downloading = true;
         }
-        let total = cohere::install::size_bytes();
+        let total = cohere::install::size_bytes(variant);
         let result = cohere::install::install(
+            variant,
             &self.models_dir,
             &cancel,
             |downloaded| {
@@ -1292,7 +1306,7 @@ impl ModelManager {
         let model_info =
             model_info.ok_or_else(|| anyhow::anyhow!("Model not found: {}", model_id))?;
 
-        if model_id == COHERE_MODEL_ID {
+        if cohere::install::Variant::for_id(model_id).is_some() {
             anyhow::ensure!(
                 model_info.url.is_some() && !model_info.is_downloading,
                 "Only a completed Uttr installation can be removed"
@@ -1424,7 +1438,7 @@ impl ModelManager {
         }
 
         // The Cohere installer owns the staging directory until its task exits.
-        if model_id == COHERE_MODEL_ID {
+        if cohere::install::Variant::for_id(model_id).is_some() {
             return Ok(());
         }
 

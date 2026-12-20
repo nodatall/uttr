@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "Nahrát",
     "files": "Files",
     "settings": "Settings"
   },
@@ -204,7 +204,7 @@
         "pressKeys": "Stiskněte klávesy...",
         "bindings": {
           "transcribe": {
-            "name": "Zkratka přepisu",
+            "name": "Zkratka diktování",
             "description": "Klávesová zkratka pro nahrávání a přepis vašeho hlasu."
           },
           "edit_mode": {
@@ -220,8 +220,8 @@
             "description": "Volitelné: Vyhrazená klávesová zkratka, která zapíná nebo vypíná následné zpracování pomocí AI."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "Zkratka nahrávání",
+            "description": "Spustí nebo zastaví nahrávání zvuku systému a mikrofonu."
           }
         },
         "errors": {
@@ -268,16 +268,6 @@
       "volume": {
         "title": "Hlasitost",
         "description": "Upravte hlasitost zvukové odezvy"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -286,7 +276,7 @@
         "app": "Aplikace",
         "output": "Výstup",
         "transcription": "Přepis",
-        "history": "Historie",
+        "history": "Diktáty",
         "experimental": "Experimentální"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "Nepodařilo se smazat záznam. Zkuste to prosím znovu.",
       "eyebrow": "Archiv",
       "showingLatest": "Zobrazuje se posledních {{count}} položek (starší položky jsou stále uložené).",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "Diktáty",
+      "sessions": "Nahrávky",
+      "openSession": "Otevřít nahrávku",
+      "emptySessions": "Zatím žádné nahrávky.",
+      "emptyDictations": "Zatím žádné diktáty."
     },
     "debug": {
       "title": "Ladění",
@@ -488,15 +478,15 @@
         "description": "Citlivost pro opravy vlastních slov"
       },
       "historyLimit": {
-        "title": "Limit historie",
+        "title": "Limit diktátů",
         "description": "Maximální počet záznamů historie k uchování",
         "entries": "záznamů"
       },
       "recordingRetention": {
-        "title": "Automatické mazání nahrávek",
+        "title": "Automaticky mazat diktáty",
         "description": "Automaticky mazat staré nahrávky pro úsporu místa",
         "never": "Nikdy",
-        "preserveLimit": "Ponechat posledních {{count}}",
+        "preserveLimit": "Ponechat posledních {{count}} diktátů",
         "days3": "Po 3 dnech",
         "weeks2": "Po 2 týdnech",
         "months3": "Po 3 měsících",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "Jazykové modely",
       "eyebrow": "Cloudový přístup",
       "title": "Klíče API",
       "description": "Spravujte klíče API pro cloudové poskytovatele používané pro přepis a následné zpracování.",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "Název nahrávky",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "Generuji název a shrnutí…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

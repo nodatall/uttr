@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "Ghi âm",
     "files": "Files",
     "settings": "Settings"
   },
@@ -204,7 +204,7 @@
         "pressKeys": "Nhấn phím...",
         "bindings": {
           "transcribe": {
-            "name": "Phím tắt chuyển đổi",
+            "name": "Phím tắt đọc chính tả",
             "description": "Phím tắt để ghi âm và chuyển đổi giọng nói của bạn."
           },
           "edit_mode": {
@@ -220,8 +220,8 @@
             "description": "Tùy chọn: một phím tắt riêng để bật hoặc tắt xử lý hậu kỳ bằng AI."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "Phím tắt ghi âm",
+            "description": "Bắt đầu hoặc dừng ghi âm thanh hệ thống và micrô."
           }
         },
         "errors": {
@@ -268,16 +268,6 @@
       "volume": {
         "title": "Âm lượng",
         "description": "Điều chỉnh âm lượng của âm thanh phản hồi"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -286,7 +276,7 @@
         "app": "Ứng dụng",
         "output": "Đầu ra",
         "transcription": "Chuyển đổi",
-        "history": "Lịch sử",
+        "history": "Bản đọc chính tả",
         "experimental": "Thử nghiệm"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "Không thể xóa mục. Vui lòng thử lại.",
       "eyebrow": "Lưu trữ",
       "showingLatest": "Đang hiển thị {{count}} mục mới nhất (các mục cũ hơn vẫn được lưu).",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "Bản đọc chính tả",
+      "sessions": "Bản ghi",
+      "openSession": "Mở bản ghi",
+      "emptySessions": "Chưa có bản ghi nào.",
+      "emptyDictations": "Chưa có bản đọc chính tả nào."
     },
     "debug": {
       "title": "Gỡ lỗi",
@@ -488,15 +478,15 @@
         "description": "Độ nhạy cho việc sửa từ tùy chỉnh"
       },
       "historyLimit": {
-        "title": "Giới hạn lịch sử",
+        "title": "Giới hạn bản đọc chính tả",
         "description": "Số lượng mục lịch sử tối đa cần giữ",
         "entries": "mục"
       },
       "recordingRetention": {
-        "title": "Tự động xóa ghi âm",
+        "title": "Tự động xóa bản đọc chính tả",
         "description": "Tự động xóa các bản ghi âm cũ để tiết kiệm dung lượng",
         "never": "Không bao giờ",
-        "preserveLimit": "Giữ {{count}} bản mới nhất",
+        "preserveLimit": "Giữ {{count}} bản đọc chính tả gần nhất",
         "days3": "Sau 3 ngày",
         "weeks2": "Sau 2 tuần",
         "months3": "Sau 3 tháng",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "Mô hình ngôn ngữ",
       "eyebrow": "Truy cập đám mây",
       "title": "Khóa API",
       "description": "Quản lý khóa API cho các nhà cung cấp đám mây dùng cho phiên âm và hậu xử lý.",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "Tiêu đề bản ghi",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "Đang tạo tiêu đề và bản tóm tắt…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

@@ -49,8 +49,10 @@ pub async fn delete_model(
     }
 
     // Never move an offline Cohere user onto the cloud default by deleting it.
-    if model_id == crate::managers::model::COHERE_MODEL_ID
-        && get_settings(&app_handle).selected_model == model_id
+    if matches!(
+        model_id.as_str(),
+        crate::managers::model::COHERE_MODEL_ID | crate::managers::model::COHERE_NANO_MODEL_ID
+    ) && get_settings(&app_handle).selected_model == model_id
     {
         return Err("Switch to another model before deleting Cohere.".into());
     }

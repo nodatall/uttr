@@ -37,6 +37,16 @@ class CacheTest(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.debug)), [".cargo-lock", "bundle", "uttr"])
         self.assertTrue((self.debug.parent / "release").is_dir())
 
+    def test_one_gb_incremental_cleanup_preserves_dependencies(self):
+        incremental = self.debug / "incremental"
+        incremental.mkdir()
+        for kib in (976562, 976563):
+            with patch("subprocess.check_output", return_value=f"{kib} incremental\n8 deps\n"):
+                prune(self.root)
+            self.assertEqual(incremental.exists(), kib == 976562)
+            self.assertTrue((self.deps / "artifact").is_file())
+            self.assertTrue((self.debug / "uttr").is_file())
+
     def test_skip_active_build(self):
         with (self.debug / ".cargo-lock").open("r+") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)

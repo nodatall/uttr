@@ -11,7 +11,8 @@ use crate::groq_client::{self, DirectTranscriptionProvider};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{
     groq_api_model_name, is_cloud_model_id, openai_api_model_name, EngineType, ModelInfo,
-    ModelManager, COHERE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, GROQ_MODEL_WHISPER_LARGE_V3,
+    ModelManager, COHERE_MODEL_ID, COHERE_NANO_MODEL_ID, DEFAULT_LOCAL_MODEL_ID,
+    GROQ_MODEL_WHISPER_LARGE_V3,
 };
 use crate::settings::{
     get_settings, update_settings, AccessState, AppSettings, ModelUnloadTimeout, TrialState,
@@ -207,6 +208,7 @@ impl DictationRequestContext {
         // A change in the picker during a hold cannot send local audio to a cloud provider.
         let model = match settings.dictation_model_id() {
             COHERE_MODEL_ID => COHERE_MODEL_ID,
+            COHERE_NANO_MODEL_ID => COHERE_NANO_MODEL_ID,
             DEFAULT_LOCAL_MODEL_ID => DEFAULT_LOCAL_MODEL_ID,
             _ => return false,
         };
@@ -2637,19 +2639,22 @@ impl TranscriptionManager {
                 LoadedEngine::Whisper(engine)
             }
             EngineType::Cohere => {
-                let engine =
-                    super::cohere::CohereEngine::load(self.app_handle.path().app_data_dir()?)
-                        .inspect_err(|error| {
-                            let _ = self.app_handle.emit(
-                                "model-state-changed",
-                                ModelStateEvent {
-                                    event_type: "loading_failed".to_string(),
-                                    model_id: Some(model_id.to_string()),
-                                    model_name: Some(model_info.name.clone()),
-                                    error: Some(error.to_string()),
-                                },
-                            );
-                        })?;
+                let engine = super::cohere::CohereEngine::load(
+                    self.app_handle.path().app_data_dir()?,
+                    super::cohere::install::Variant::for_id(model_id)
+                        .ok_or_else(|| anyhow::anyhow!("Unknown Cohere model"))?,
+                )
+                .inspect_err(|error| {
+                    let _ = self.app_handle.emit(
+                        "model-state-changed",
+                        ModelStateEvent {
+                            event_type: "loading_failed".to_string(),
+                            model_id: Some(model_id.to_string()),
+                            model_name: Some(model_info.name.clone()),
+                            error: Some(error.to_string()),
+                        },
+                    );
+                })?;
                 LoadedEngine::Cohere(engine)
             }
             EngineType::Parakeet => {
@@ -3802,7 +3807,11 @@ mod tests {
     #[test]
     fn local_chunks_require_selected_standalone_route_and_opt_in() {
         let mut settings = crate::settings::get_default_settings();
-        for model in [COHERE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID] {
+        for model in [
+            COHERE_MODEL_ID,
+            COHERE_NANO_MODEL_ID,
+            DEFAULT_LOCAL_MODEL_ID,
+        ] {
             settings.select_dictation_model(model.into());
             settings.incremental_transcription_enabled = true;
             let mut context = DictationRequestContext::new("transcribe", 1, None);
@@ -4006,6 +4015,7 @@ mod tests {
     fn local_dictation_stays_offline_and_only_plain_fn_arms_the_tail() {
         for model in [
             COHERE_MODEL_ID,
+            COHERE_NANO_MODEL_ID,
             DEFAULT_LOCAL_MODEL_ID,
             GROQ_MODEL_WHISPER_LARGE_V3,
             super::super::model::SONIOX_MODEL_RT_V6,
@@ -4017,7 +4027,10 @@ mod tests {
                 let analysis = DictationAnalysis::test_unarmed();
                 let mut context =
                     DictationRequestContext::new("transcribe", 42, Some(analysis.clone()));
-                let local = matches!(model, COHERE_MODEL_ID | DEFAULT_LOCAL_MODEL_ID);
+                let local = matches!(
+                    model,
+                    COHERE_MODEL_ID | COHERE_NANO_MODEL_ID | DEFAULT_LOCAL_MODEL_ID
+                );
                 assert_eq!(context.select_local_route(&settings, plain_fn), local);
                 assert_eq!(analysis.arm_fn_tail(1), local && plain_fn && !translate);
                 if local {

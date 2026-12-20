@@ -14,7 +14,7 @@
     "apiKeys": "API Keys",
     "advanced": "Advanced",
     "postProcessing": "Post Process",
-    "history": "Transcriptions",
+    "history": "History",
     "debug": "Debug",
     "about": "About",
     "manageSubscription": "Manage subscription",
@@ -33,7 +33,7 @@
     "upgradeStatusLinkedAccount": "Linked account",
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
-    "home": "Meetings",
+    "home": "Record",
     "files": "Files",
     "settings": "Settings"
   },
@@ -180,12 +180,12 @@
         "pressKeys": "Press keys...",
         "bindings": {
           "transcribe": {
-            "name": "Transcribe Shortcut",
+            "name": "Dictation Shortcut",
             "description": "The keyboard shortcut to record and transcribe your voice."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "Recording Shortcut",
+            "description": "Start or stop recording system audio and your microphone."
           },
           "edit_mode": {
             "name": "Ask Selection Shortcut",
@@ -281,6 +281,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "Language models",
       "eyebrow": "Cloud access",
       "title": "API Keys",
       "description": "Manage API keys for cloud providers used by transcription and post-processing.",
@@ -334,16 +335,6 @@
         "label": "Always-On Microphone",
         "description": "Keep the microphone open between recordings so transcription starts faster. Turn this off to open it only while recording."
       },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "shortcutLabel": "Meeting Recording Shortcut",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus."
-      },
       "audioFeedback": {
         "label": "Audio Feedback",
         "description": "Play sound when recording starts and stops"
@@ -365,7 +356,7 @@
         "app": "App",
         "output": "Output",
         "transcription": "Transcription",
-        "history": "Transcriptions",
+        "history": "Dictations",
         "experimental": "Experimental"
       },
       "experimentalToggle": {
@@ -528,10 +519,10 @@
     },
     "history": {
       "eyebrow": "Archive",
-      "title": "Transcriptions",
+      "title": "Dictations",
       "openFolder": "Open Recordings Folder",
       "loading": "Loading history...",
-      "empty": "No transcriptions yet.",
+      "empty": "No dictations yet.",
       "copyToClipboard": "Copy transcription to clipboard",
       "showingLatest": "Showing latest {{count}} entries (older entries are still stored).",
       "save": "Save transcription",
@@ -539,10 +530,10 @@
       "delete": "Delete entry",
       "deleteError": "Failed to delete entry. Please try again.",
       "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "sessions": "Recordings",
+      "openSession": "Open recording",
+      "emptySessions": "No recordings yet.",
+      "emptyDictations": "No dictations yet."
     },
     "debug": {
       "title": "Debug",
@@ -567,15 +558,15 @@
         "description": "Sensitivity for custom word corrections"
       },
       "historyLimit": {
-        "title": "Normal Transcription Limit",
-        "description": "Maximum number of normal transcriptions to keep. Meetings are not capped.",
-        "entries": "normal transcriptions"
+        "title": "Dictation Limit",
+        "description": "Maximum number of dictations to keep when using the count limit. Recordings are kept separately.",
+        "entries": "dictations"
       },
       "recordingRetention": {
-        "title": "Auto-Delete Recordings",
-        "description": "Automatically delete old recordings to save space",
+        "title": "Auto-Delete Dictations",
+        "description": "Automatically delete older dictations to save space.",
         "never": "Never",
-        "preserveLimit": "Keep latest {{count}} normal transcriptions",
+        "preserveLimit": "Keep latest {{count}} dictations",
         "days3": "After 3 days",
         "weeks2": "After 2 weeks",
         "months3": "After 3 months",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "Recording title",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "Generating title and summary…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

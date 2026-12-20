@@ -42,6 +42,39 @@ export type ModelCardStatus =
   | "active"
   | "available";
 
+export function ModelBadges({
+  active,
+  cloud,
+  custom,
+}: {
+  active: boolean;
+  cloud: boolean;
+  custom?: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {active && (
+        <Badge variant="primary" className="model-active">
+          <Check className="w-3 h-3 mr-1" />
+          {t("modelSelector.active")}
+        </Badge>
+      )}
+      {custom && <Badge variant="secondary">{t("modelSelector.custom")}</Badge>}
+      {cloud ? (
+        <Badge variant="secondary" className="model-cloud">
+          <Cloud className="w-3 h-3 mr-1" />
+          {t("settings.models.groq.badge", { defaultValue: "Cloud" })}
+        </Badge>
+      ) : (
+        <Badge variant="secondary">
+          {t("settings.models.localBadge", { defaultValue: "Local" })}
+        </Badge>
+      )}
+    </>
+  );
+}
+
 interface ModelCardProps {
   model: ModelInfo;
   variant?: "default" | "featured" | "row";
@@ -188,26 +221,11 @@ const ModelCard: React.FC<ModelCardProps> = ({
             {showRecommended && model.is_recommended && (
               <Badge variant="primary">{t("onboarding.recommended")}</Badge>
             )}
-            {status === "active" && (
-              <Badge variant="primary" className="model-active">
-                <Check className="w-3 h-3 mr-1" />
-                {t("modelSelector.active")}
-              </Badge>
-            )}
-            {model.is_custom && (
-              <Badge variant="secondary">{t("modelSelector.custom")}</Badge>
-            )}
-            {isCloudModel(model.id) && (
-              <Badge variant="secondary" className="model-cloud">
-                <Cloud className="w-3 h-3 mr-1" />
-                {t("settings.models.groq.badge", { defaultValue: "Cloud" })}
-              </Badge>
-            )}
-            {!isCloudModel(model.id) && (
-              <Badge variant="secondary">
-                {t("settings.models.localBadge", { defaultValue: "Local" })}
-              </Badge>
-            )}
+            <ModelBadges
+              active={status === "active"}
+              custom={model.is_custom}
+              cloud={isCloudModel(model.id)}
+            />
             {status === "switching" && (
               <Badge variant="secondary">
                 <Loader2 className="w-3 h-3 mr-1 animate-spin" />

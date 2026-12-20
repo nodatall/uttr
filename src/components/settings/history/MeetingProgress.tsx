@@ -14,7 +14,6 @@ export function MeetingProgress({ status }: { status?: MeetingStatus | null }) {
       "Transcription failed.",
       "Transcription interrupted.",
     ],
-    ["summary", "Finishing summary", "Summary failed.", "Summary interrupted."],
     [
       "video",
       "Preparing video",

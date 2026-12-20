@@ -20,27 +20,9 @@ pub struct CustomSounds {
     stop: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Type)]
-pub struct FullSystemAudioSupportStatus {
-    pub supported: bool,
-    pub reason: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Type)]
-pub struct FullSystemAudioReadinessStatus {
-    pub supported: bool,
-    pub ready: bool,
-    pub screen_recording_permission_granted: Option<bool>,
-    pub reason: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Type)]
-pub struct FullSystemAudioToggleResult {
-    pub requested_enabled: bool,
-    pub stored_enabled: bool,
-    pub support: FullSystemAudioSupportStatus,
-    pub readiness: FullSystemAudioReadinessStatus,
-    pub error: Option<String>,
+struct FullSystemAudioSupportStatus {
+    supported: bool,
+    reason: Option<String>,
 }
 
 fn custom_sound_exists(app: &AppHandle, sound_type: &str) -> bool {
@@ -112,105 +94,44 @@ fn support_status_from_environment(
     }
 }
 
-fn full_system_audio_support_status() -> FullSystemAudioSupportStatus {
-    support_status_from_environment(
-        &tauri_plugin_os::version(),
-        cfg!(target_os = "macos"),
-        full_system_audio_bridge::is_supported(),
+// Only explicit recording or monitor-selection actions may request access.
+pub(crate) fn ensure_recording_access() -> Result<(), String> {
+    check_recording_access(
+        support_status_from_environment(
+            &tauri_plugin_os::version(),
+            cfg!(target_os = "macos"),
+            full_system_audio_bridge::is_supported(),
+        ),
+        full_system_audio_bridge::preflight_permission,
+        full_system_audio_bridge::request_permission,
     )
 }
 
-fn permission_granted(permission_state: Option<FullSystemAudioPermissionState>) -> Option<bool> {
-    permission_state.map(|state| matches!(state, FullSystemAudioPermissionState::Granted))
-}
-
-fn readiness_reason_from_permission(
-    support: &FullSystemAudioSupportStatus,
-    permission_state: Option<FullSystemAudioPermissionState>,
-) -> Option<String> {
-    if !support.supported {
-        return support.reason.clone();
-    }
-
-    match permission_state {
-        Some(FullSystemAudioPermissionState::Granted) => None,
-        Some(FullSystemAudioPermissionState::Denied) => Some(
-            "Grant Screen Recording access in System Settings to enable full-system audio recording."
-                .to_string(),
-        ),
-        Some(FullSystemAudioPermissionState::Error) => Some(
-            "Uttr could not check Screen Recording access. Open System Settings and try again."
-                .to_string(),
-        ),
-        Some(FullSystemAudioPermissionState::NotDetermined) | None => Some(
-            "Screen Recording access is required before full-system audio recording can be enabled."
-                .to_string(),
-        ),
-        Some(FullSystemAudioPermissionState::Unsupported) => support.reason.clone(),
-    }
-}
-
-fn readiness_status_from_permission(
+fn check_recording_access(
     support: FullSystemAudioSupportStatus,
-    permission_state: Option<FullSystemAudioPermissionState>,
-) -> FullSystemAudioReadinessStatus {
-    let screen_recording_permission_granted = permission_granted(permission_state);
-    let ready = support.supported && screen_recording_permission_granted == Some(true);
-    let reason = if ready {
-        None
-    } else {
-        readiness_reason_from_permission(&support, permission_state)
-    };
-
-    FullSystemAudioReadinessStatus {
-        supported: support.supported,
-        ready,
-        screen_recording_permission_granted,
-        reason,
-    }
-}
-
-async fn full_system_audio_readiness_status() -> FullSystemAudioReadinessStatus {
-    let support = full_system_audio_support_status();
+    preflight: impl FnOnce() -> FullSystemAudioPermissionState,
+    request: impl FnOnce() -> FullSystemAudioPermissionState,
+) -> Result<(), String> {
+    use FullSystemAudioPermissionState::*;
     if !support.supported {
-        return readiness_status_from_permission(support, None);
-    }
-
-    readiness_status_from_permission(
-        support,
-        Some(full_system_audio_bridge::preflight_permission()),
-    )
-}
-
-fn toggle_result_from_readiness(
-    requested_enabled: bool,
-    support: FullSystemAudioSupportStatus,
-    readiness: FullSystemAudioReadinessStatus,
-) -> FullSystemAudioToggleResult {
-    if requested_enabled && !readiness.ready {
-        let error = readiness
+        return Err(support
             .reason
-            .clone()
-            .or_else(|| support.reason.clone())
-            .or(Some(
-                "Full-system audio recording could not be enabled.".to_string(),
-            ));
-
-        return FullSystemAudioToggleResult {
-            requested_enabled: true,
-            stored_enabled: false,
-            support,
-            readiness,
-            error,
-        };
+            .unwrap_or_else(full_system_audio_unsupported_reason));
     }
-
-    FullSystemAudioToggleResult {
-        requested_enabled,
-        stored_enabled: requested_enabled,
-        support,
-        readiness,
-        error: None,
+    let permission = match preflight() {
+        NotDetermined => request(),
+        state => state,
+    };
+    match permission {
+        Granted => Ok(()),
+        Denied | NotDetermined => {
+            Err("Allow Screen Recording for Uttr in System Settings, then try again.".into())
+        }
+        Error => Err(
+            "Uttr could not check Screen Recording access. Open System Settings and try again."
+                .into(),
+        ),
+        Unsupported => Err(full_system_audio_unsupported_reason()),
     }
 }
 
@@ -394,71 +315,6 @@ pub fn is_recording(app: AppHandle) -> bool {
 
 #[tauri::command]
 #[specta::specta]
-pub fn get_full_system_audio_support_status() -> FullSystemAudioSupportStatus {
-    full_system_audio_support_status()
-}
-
-#[tauri::command]
-#[specta::specta]
-pub async fn get_full_system_audio_readiness_status() -> FullSystemAudioReadinessStatus {
-    full_system_audio_readiness_status().await
-}
-
-#[tauri::command]
-#[specta::specta]
-pub async fn set_record_full_system_audio_enabled(
-    app: AppHandle,
-    enabled: bool,
-) -> FullSystemAudioToggleResult {
-    let support = full_system_audio_support_status();
-    let mut settings = get_settings(&app);
-    if !enabled {
-        let readiness = full_system_audio_readiness_status().await;
-        let toggle = toggle_result_from_readiness(false, support, readiness);
-        settings.record_full_system_audio = false;
-        write_settings(&app, settings);
-        return toggle;
-    }
-
-    let access = refresh_entitlement_state(&app)
-        .await
-        .unwrap_or_else(|_| get_install_access_snapshot(&app));
-    if !install_access_allows_premium_features(&access) {
-        let message = premium_feature_access_message().to_string();
-        let mut readiness = full_system_audio_readiness_status().await;
-        readiness.ready = false;
-        readiness.reason = Some(message.clone());
-        settings.record_full_system_audio = false;
-        write_settings(&app, settings);
-        return FullSystemAudioToggleResult {
-            requested_enabled: true,
-            stored_enabled: false,
-            support,
-            readiness,
-            error: Some(message),
-        };
-    }
-
-    let requested_permission_state = match support.supported {
-        true => match full_system_audio_bridge::preflight_permission() {
-            FullSystemAudioPermissionState::Granted => {
-                Some(FullSystemAudioPermissionState::Granted)
-            }
-            _ => Some(full_system_audio_bridge::request_permission()),
-        },
-        false => None,
-    };
-
-    let readiness = readiness_status_from_permission(support.clone(), requested_permission_state);
-    let toggle = toggle_result_from_readiness(true, support, readiness);
-    settings.record_full_system_audio = toggle.stored_enabled;
-    write_settings(&app, settings);
-
-    toggle
-}
-
-#[tauri::command]
-#[specta::specta]
 pub async fn get_meeting_displays(
     app: AppHandle,
 ) -> Result<Vec<crate::meeting_displays::MeetingDisplay>, String> {
@@ -468,15 +324,7 @@ pub async fn get_meeting_displays(
     if !install_access_allows_premium_features(&get_install_access_snapshot(&app)) {
         return Err(premium_feature_access_message().to_string());
     }
-    let mut permission = full_system_audio_bridge::preflight_permission();
-    if permission != FullSystemAudioPermissionState::Granted {
-        permission = full_system_audio_bridge::request_permission();
-    }
-    if let Some(reason) =
-        readiness_reason_from_permission(&full_system_audio_support_status(), Some(permission))
-    {
-        return Err(reason);
-    }
+    ensure_recording_access()?;
     let displays = crate::meeting_displays::displays().await;
     if displays.is_empty() {
         return Err("No monitors available. Try again or start with audio only.".into());
@@ -495,13 +343,6 @@ pub async fn start_full_system_audio_session(
         .unwrap_or_else(|_| get_install_access_snapshot(&app));
     if !install_access_allows_premium_features(&access) {
         return Err(premium_feature_access_message().to_string());
-    }
-
-    let readiness = full_system_audio_readiness_status().await;
-    if !readiness.ready {
-        return Err(readiness
-            .reason
-            .unwrap_or_else(|| "Full-system audio recording is not ready.".to_string()));
     }
 
     let coordinator = app
@@ -597,95 +438,23 @@ mod tests {
     }
 
     #[test]
-    fn readiness_status_covers_support_and_permission_states() {
-        let cases = [
-            (
-                "unsupported",
-                false,
-                None,
-                false,
-                None,
-                Some("macOS 13 or later"),
-            ),
-            (
-                "permission not determined",
-                true,
-                Some(FullSystemAudioPermissionState::NotDetermined),
-                false,
-                Some(false),
-                Some("Screen Recording access"),
-            ),
-            (
-                "permission denied",
-                true,
-                Some(FullSystemAudioPermissionState::Denied),
-                false,
-                Some(false),
-                Some("Grant Screen Recording access"),
-            ),
-            (
-                "permission granted",
-                true,
-                Some(FullSystemAudioPermissionState::Granted),
-                true,
-                Some(true),
-                None,
-            ),
-        ];
-
-        for (name, supported, permission, ready, granted, reason) in cases {
-            let support = FullSystemAudioSupportStatus {
-                supported,
-                reason: (!supported).then(|| {
-                    "Full-system audio recording is available on macOS 13 or later.".to_string()
-                }),
-            };
-            let readiness = readiness_status_from_permission(support, permission);
-
-            assert_eq!(readiness.supported, supported, "case: {name}");
-            assert_eq!(readiness.ready, ready, "case: {name}");
-            assert_eq!(
-                readiness.screen_recording_permission_granted, granted,
-                "case: {name}"
-            );
-            match reason {
-                Some(fragment) => assert!(
-                    readiness
-                        .reason
-                        .as_deref()
-                        .unwrap_or_default()
-                        .contains(fragment),
-                    "case: {name}"
-                ),
-                None => assert!(readiness.reason.is_none(), "case: {name}"),
-            }
+    fn recording_access_prompts_only_when_needed_and_honors_the_response() {
+        use FullSystemAudioPermissionState::*;
+        let supported = || FullSystemAudioSupportStatus {
+            supported: true,
+            reason: None,
+        };
+        let no_prompt = || panic!("unexpected permission request");
+        assert!(check_recording_access(supported(), || Granted, no_prompt).is_ok());
+        assert!(check_recording_access(supported(), || NotDetermined, || Granted).is_ok());
+        for denied in [NotDetermined, Denied, Error, Unsupported] {
+            let err = check_recording_access(supported(), || NotDetermined, || denied).unwrap_err();
+            assert!(!err.is_empty());
         }
-    }
-
-    #[test]
-    fn toggle_result_covers_enable_and_disable_outcomes() {
-        let cases = [
-            ("failed enable", true, false, false, true),
-            ("successful enable", true, true, true, false),
-            ("explicit disable", false, false, false, false),
-        ];
-
-        for (name, requested, ready, stored, has_error) in cases {
-            let support = FullSystemAudioSupportStatus {
-                supported: true,
-                reason: None,
-            };
-            let readiness = FullSystemAudioReadinessStatus {
-                supported: true,
-                ready,
-                screen_recording_permission_granted: Some(ready),
-                reason: (!ready).then(|| "Grant Screen Recording access.".to_string()),
-            };
-            let toggle = toggle_result_from_readiness(requested, support, readiness);
-
-            assert_eq!(toggle.requested_enabled, requested, "case: {name}");
-            assert_eq!(toggle.stored_enabled, stored, "case: {name}");
-            assert_eq!(toggle.error.is_some(), has_error, "case: {name}");
+        for state in [Denied, Error, Unsupported] {
+            assert!(check_recording_access(supported(), || state, no_prompt).is_err());
         }
+        let unsupported = support_status_from_environment(&Version::Semantic(12, 0, 0), true, true);
+        assert!(check_recording_access(unsupported, no_prompt, no_prompt).is_err());
     }
 }

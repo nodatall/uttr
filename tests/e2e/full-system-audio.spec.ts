@@ -20,9 +20,9 @@ type FullSystemAudioTestState = {
   permissions?: { microphone: boolean | "timeout"; accessibility: boolean };
   savedElevenLabsKey?: boolean;
   holdTurboSave?: boolean;
+  nanoDownload?: "missing" | "ready";
   cohereDownload?: "missing" | "ready";
   settings: {
-    record_full_system_audio: boolean;
     always_on_microphone: boolean;
     selected_microphone: string;
     clamshell_microphone: string;
@@ -45,7 +45,6 @@ type FullSystemAudioTestState = {
     >;
   };
   defaultSettings: {
-    record_full_system_audio: boolean;
     always_on_microphone: boolean;
     selected_microphone: string;
     clamshell_microphone: string;
@@ -114,23 +113,15 @@ type FullSystemAudioTestState = {
     string,
     { error: string; persistedAlwaysOn?: boolean; transport?: boolean }
   >;
-  fullSystemAudio: {
-    supportStatus: {
-      supported: boolean;
-      reason: string;
-    };
-    readinessStatus: {
-      supported: boolean;
-      ready: boolean;
-      reason: string;
-    };
-  };
 };
 
 declare global {
   interface Window {
     __testState: FullSystemAudioTestState;
     __showSettings: () => void;
+    __presentMain: (id: number) => void;
+    __micLevel: (levels: number[]) => void;
+    __dropAudio: (path: string) => void;
     __historyUpdated: (id: number) => void;
     __meetingReleased: (operationId: number) => void;
     __holdHistoryDetail?: boolean;
@@ -140,15 +131,14 @@ declare global {
 
 const bindings = {
   transcribe: {
-    name: "Transcribe Shortcut",
+    name: "Dictation Shortcut",
     description: "The keyboard shortcut to record and transcribe your voice.",
     default_binding: "ctrl+space",
     current_binding: "ctrl+space",
   },
   transcribe_full_system_audio: {
-    name: "Meeting Recording Shortcut",
-    description:
-      "A dedicated shortcut that starts and stops meeting recording.",
+    name: "Recording Shortcut",
+    description: "Start or stop recording system audio and your microphone.",
     default_binding: "ctrl+fn",
     current_binding: "ctrl+fn",
   },
@@ -179,12 +169,8 @@ const bindings = {
   },
 };
 
-const createTestState = (
-  recordFullSystemAudio: boolean,
-  supported: boolean,
-): FullSystemAudioTestState => ({
+const createTestState = (): FullSystemAudioTestState => ({
   settings: {
-    record_full_system_audio: recordFullSystemAudio,
     always_on_microphone: false,
     selected_microphone: "Default",
     clamshell_microphone: "Default",
@@ -199,7 +185,6 @@ const createTestState = (
     bindings,
   },
   defaultSettings: {
-    record_full_system_audio: false,
     always_on_microphone: false,
     selected_microphone: "Default",
     clamshell_microphone: "Default",
@@ -230,30 +215,6 @@ const createTestState = (
   startedFullSystemAudioSessions: 0,
   stoppedFullSystemAudioSessions: 0,
   historyEntries: [],
-  fullSystemAudio: supported
-    ? {
-        supportStatus: {
-          supported: true,
-          reason: "Full-system audio recording is supported on this host.",
-        },
-        readinessStatus: {
-          supported: true,
-          ready: true,
-          reason: "Screen Recording access is ready.",
-        },
-      }
-    : {
-        supportStatus: {
-          supported: false,
-          reason: "This feature is available only on macOS 13 or later.",
-        },
-        readinessStatus: {
-          supported: false,
-          ready: false,
-          reason:
-            "Screen Recording access is required before this can be enabled. Microphone access alone is not enough.",
-        },
-      },
 });
 
 function clipboardWrites(page: Page) {
@@ -314,7 +275,15 @@ async function installBrowserMocks(
     };
 
     window.__testState = testState;
+    window.__dropAudio = (path) =>
+      dispatchTauriEvent("tauri://drag-drop", {
+        paths: [path],
+        position: { x: 450, y: 210 },
+      });
+    window.__presentMain = (id) =>
+      dispatchTauriEvent("main-window-present", id);
     window.__showSettings = () => dispatchTauriEvent("show-settings", null);
+    window.__micLevel = (levels) => dispatchTauriEvent("mic-level", levels);
     window.__historyUpdated = (id) => dispatchTauriEvent("history-updated", id);
     window.__meetingReleased = (id) =>
       dispatchTauriEvent("meeting-released", id);
@@ -407,6 +376,9 @@ async function installBrowserMocks(
           case "plugin:macos-permissions|request_accessibility_permission":
           case "plugin:macos-permissions|request_microphone_permission":
             return null;
+          case "plugin:event|emit_to":
+            if (args.event === "main-window-ready") window.__presentMain(1);
+            return null;
           case "plugin:event|emit":
             return null;
           case "plugin:event|listen": {
@@ -482,11 +454,30 @@ async function installBrowserMocks(
               );
             return {
               elevenlabs: hasElevenLabsKey(),
+              surplus: localStorage.getItem("mock-surplus-saved") === "true",
               soniox: localStorage.getItem("mock-soniox-saved") === "true",
             };
+          case "change_codex_enabled_setting":
+            localStorage.setItem("mock-codex-enabled", String(args.enabled));
+            if (
+              !args.enabled &&
+              localStorage.getItem("mock-recap-model") === "gpt-6-luna"
+            )
+              localStorage.removeItem("mock-recap-model");
+            return null;
+          case "change_post_process_model_setting":
+            if (args.providerId === "surplus_meeting_titles")
+              localStorage.setItem("mock-recap-model", String(args.model));
+            return null;
           case "change_post_process_api_key_setting":
             if (
+              args.providerId === "surplus" &&
+              localStorage.getItem("mock-recap-model") === "deepseek-v4-flash"
+            )
+              localStorage.removeItem("mock-recap-model");
+            if (
               args.providerId !== "elevenlabs" &&
+              args.providerId !== "surplus" &&
               args.providerId !== "soniox"
             )
               return null;
@@ -503,7 +494,11 @@ async function installBrowserMocks(
           case "download_model": {
             if (
               !testState.cohereDownload ||
-              args.modelId !== "cohere-transcribe-2.0"
+              (args.modelId !== "cohere-transcribe-2.0" &&
+                !(
+                  testState.nanoDownload &&
+                  args.modelId === "cohere-transcribe-2.0-nano"
+                ))
             ) {
               throw new Error("Unexpected download");
             }
@@ -532,7 +527,9 @@ async function installBrowserMocks(
                 once: true,
               }),
             );
-            testState.cohereDownload = "ready";
+            if (id === "cohere-transcribe-2.0-nano")
+              testState.nanoDownload = "ready";
+            else testState.cohereDownload = "ready";
             dispatchTauriEvent("model-extraction-completed", id);
             dispatchTauriEvent("model-download-complete", id);
             return null;
@@ -558,28 +555,39 @@ async function installBrowserMocks(
                 supported_languages: ["en"],
                 is_custom: false,
               },
-              {
-                id: "cohere-transcribe-2.0",
-                name: "Cohere Transcribe 2",
-                description:
-                  "Runs on your Mac with 8-bit MLX. Supports 14 languages.",
-                filename: "cohere-transcribe-2.0-8bit",
-                url: testState.cohereDownload
-                  ? "https://example.org/model/"
-                  : null,
-                size_mb: 2582,
-                is_downloaded: testState.cohereDownload !== "missing",
-                is_downloading: false,
-                partial_size: 0,
-                is_directory: true,
-                engine_type: "Cohere" as const,
-                accuracy_score: 0.85,
-                speed_score: 0.8,
-                supports_translation: false,
-                is_recommended: Boolean(testState.cohereDownload),
-                supported_languages: ["en", "fr"],
-                is_custom: false,
-              },
+              ...(testState.nanoDownload ? [true, false] : [false]).map(
+                (nano) => ({
+                  id: nano
+                    ? "cohere-transcribe-2.0-nano"
+                    : "cohere-transcribe-2.0",
+                  name: nano
+                    ? "Cohere Transcribe 2 Nano"
+                    : "Cohere Transcribe 2",
+                  description:
+                    "Runs on your Mac with 8-bit MLX. Supports 14 languages.",
+                  filename: nano
+                    ? "cohere-transcribe-2.0-nano-8bit-mlx"
+                    : "cohere-transcribe-2.0-8bit",
+                  url: testState.cohereDownload
+                    ? "https://example.org/model/"
+                    : null,
+                  size_mb: nano ? 672 : 2582,
+                  is_downloaded:
+                    (nano
+                      ? testState.nanoDownload
+                      : testState.cohereDownload) !== "missing",
+                  is_downloading: false,
+                  partial_size: 0,
+                  is_directory: true,
+                  engine_type: "Cohere" as const,
+                  accuracy_score: 0.85,
+                  speed_score: 0.8,
+                  supports_translation: false,
+                  is_recommended: !nano && Boolean(testState.cohereDownload),
+                  supported_languages: ["en", "fr"],
+                  is_custom: false,
+                }),
+              ),
               ...[
                 [
                   "groq-whisper-large-v3",
@@ -624,6 +632,12 @@ async function installBrowserMocks(
           case "get_app_settings":
             return {
               ...e2eState.settings,
+              codex_enabled:
+                localStorage.getItem("mock-codex-enabled") === "true",
+              post_process_models: {
+                surplus_meeting_titles:
+                  localStorage.getItem("mock-recap-model"),
+              },
               soniox_live_dictation:
                 localStorage.getItem("mock-selected-model") ===
                 "soniox-stt-rt-v6",
@@ -643,6 +657,17 @@ async function installBrowserMocks(
                     localStorage.getItem("mock-soniox-saved") === "true",
                 }
               : e2eState.installAccess;
+          case "rename_meeting": {
+            const row = e2eState.historyEntries.find(
+              (entry) =>
+                entry.id === args.id &&
+                entry.recording_source === "full_system_audio",
+            );
+            if (!row) throw new Error("Meeting missing");
+            row.title = String(args.title);
+            dispatchTauriEvent("history-updated", args.id);
+            return null;
+          }
           case "delete_history_entry":
             e2eState.historyEntries = e2eState.historyEntries.filter(
               (row) => row.id !== args.id,
@@ -697,12 +722,18 @@ async function installBrowserMocks(
               )
               .sort((a, b) => b.timestamp - a.timestamp || a.id - b.id);
             const entries = rows.slice(0, 20).map((row) => {
-              const text = row.post_processed_text || row.transcription_text;
+              const text =
+                meetings &&
+                row.post_process_prompt !== "surplus-recording-recap-v1" &&
+                row.post_process_prompt !== "codex-recording-recap-v1"
+                  ? row.transcription_text
+                  : row.post_processed_text || row.transcription_text;
               return {
                 id: row.id,
                 file_name: row.file_name,
                 timestamp: row.timestamp,
                 saved: row.saved,
+                meeting_title: meetings ? row.title : null,
                 display_text: meetings ? text.slice(0, 400) : text,
                 meeting: status(row),
               };
@@ -727,23 +758,6 @@ async function installBrowserMocks(
           case "get_available_microphones":
           case "get_available_output_devices":
             return [];
-          case "get_full_system_audio_support_status":
-            return e2eState.fullSystemAudio.supportStatus;
-          case "get_full_system_audio_readiness_status":
-            return e2eState.fullSystemAudio.readinessStatus;
-          case "set_record_full_system_audio_enabled":
-            if (args.enabled) {
-              e2eState.settings.record_full_system_audio = true;
-            } else {
-              e2eState.settings.record_full_system_audio = false;
-            }
-
-            return {
-              requested_enabled: Boolean(args.enabled),
-              stored_enabled: Boolean(args.enabled),
-              support: e2eState.fullSystemAudio.supportStatus,
-              readiness: e2eState.fullSystemAudio.readinessStatus,
-            };
           case "get_meeting_feed_status":
             return e2eState.meetingFeed ?? null;
           case "get_meeting_displays":
@@ -859,33 +873,116 @@ async function installBrowserMocks(
   }, state);
 }
 
-test("the tray show-settings event opens Settings at the top without hijacking focus changes", async ({
+async function openMeetingHistory(page: Page) {
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  const main = page.getByRole("main");
+  await expect(
+    main.getByRole("button", { name: "Dictations", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await main.getByRole("button", { name: "Recordings", exact: true }).click();
+}
+
+test("Files offers one audio picker and accepts dropped audio without auto-starting", async ({
   page,
 }, testInfo) => {
   await page.setViewportSize({ width: 920, height: 760 });
-  await installBrowserMocks(page, createTestState(true, true));
+  await installBrowserMocks(page, createTestState());
   await page.goto("/");
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  const main = page.getByRole("main");
+  await expect(
+    main.getByRole("button", { name: "Choose Audio File" }),
+  ).toBeEnabled();
+  await expect(
+    main.getByText(
+      /Drop in one|Imported files stay|Drag and drop|Supported formats|Browse for file/i,
+    ),
+  ).toHaveCount(0);
+  const start = main.getByRole("button", { name: "Transcribe", exact: true });
+  await expect(start).toBeDisabled();
+  await page.screenshot({
+    animations: "disabled",
+    path: testInfo.outputPath("files.png"),
+  });
+  await page.evaluate(() => window.__dropAudio("/tmp/Interview.wav"));
+  await expect(main.getByText("Interview.wav")).toBeVisible();
+  await expect(start).toBeEnabled();
+  await page.screenshot({ path: testInfo.outputPath("audio-selected.png") });
+});
+
+test("tray opens Record first and restores the last sidebar page", async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 920, height: 760 });
+  const state = createTestState();
+  state.settings.debug_mode = true;
+  await installBrowserMocks(page, state);
+  await page.goto("/");
+  const record = page.getByRole("button", { name: "Record", exact: true });
   const settings = page.getByRole("button", { name: "Settings", exact: true });
   const files = page.getByRole("button", { name: "Files", exact: true });
+  await expect(record).toHaveAttribute("aria-current", "page");
+  await page.evaluate(() => window.__showSettings());
+  await expect(record).toHaveAttribute("aria-current", "page");
   await files.click();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => window.__showSettings());
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(files).toHaveAttribute("aria-current", "page");
-
+  await page.reload();
+  await expect(files).toHaveAttribute("aria-current", "page");
   await page.evaluate(() => window.__showSettings());
-  await expect(settings).toHaveAttribute("aria-current", "page");
+  await expect(files).toHaveAttribute("aria-current", "page");
+  await page.screenshot({ path: testInfo.outputPath("restored-files.png") });
+
+  await settings.click();
   const main = page.getByRole("main");
   await expect(main.getByText("Push To Talk", { exact: true })).toBeVisible();
+  await expect(main.locator(".settings-rows").first()).toHaveCSS(
+    "border-top-width",
+    "0px",
+  );
   await main.evaluate((el) => (el.scrollTop = el.scrollHeight));
-  expect(await main.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  const scrollTop = await main.evaluate((el) => el.scrollTop);
+  expect(scrollTop).toBeGreaterThan(0);
   await page.evaluate(() => window.__showSettings());
-  await expect(main).toHaveJSProperty("scrollTop", 0);
-  await page.screenshot({ path: testInfo.outputPath("tray-settings.png") });
+  await expect(main).toHaveJSProperty("scrollTop", scrollTop);
+  await page.reload();
+  await expect(settings).toHaveAttribute("aria-current", "page");
+  const nav = page.getByRole("navigation");
+  for (const name of ["Models", "API Keys", "Record"]) {
+    const item = nav.getByRole("button", { name, exact: true });
+    await item.click();
+    await page.reload();
+    await expect(item).toHaveAttribute("aria-current", "page");
+  }
+});
+
+test("unavailable and unknown saved pages fall back to Record", async ({
+  page,
+}) => {
+  await installBrowserMocks(page, createTestState());
+  await page.goto("/");
+  const nav = page.getByRole("navigation");
+  await expect(nav).toBeVisible();
+  for (const pageId of ["apiKeys", "retired"]) {
+    await page.evaluate(
+      (id) => localStorage.setItem("uttr.sidebar.section", id),
+      pageId,
+    );
+    await page.reload();
+    await expect(
+      nav.getByRole("button", { name: "Record", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(nav.getByRole("button", { name: "API Keys" })).toHaveCount(0);
+    await expect(page.getByTestId("home-workspace")).toBeVisible();
+  }
 });
 
 test("Escape dismisses the open dropdown before closing the main window", async ({
   page,
 }) => {
-  await installBrowserMocks(page, createTestState(true, true));
+  await installBrowserMocks(page, createTestState());
   await page.goto("/");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const dropdown = page.locator(".dropdown-trigger").first();
@@ -911,7 +1008,7 @@ for (const keyboard of ["tauri", "handy_keys"] as const) {
   test(`Escape cancels ${keyboard} shortcut editing without closing Uttr`, async ({
     page,
   }) => {
-    const state = createTestState(true, true);
+    const state = createTestState();
     state.settings.keyboard_implementation = keyboard;
     await installBrowserMocks(page, state);
     await page.goto("/");
@@ -939,7 +1036,7 @@ for (const keyboard of ["tauri", "handy_keys"] as const) {
 test("desktop title bar keeps only the Uttr brand and the drag region", async ({
   page,
 }, testInfo) => {
-  const state = createTestState(true, true);
+  const state = createTestState();
   state.settings.bindings = {
     ...bindings,
     copy_last_transcript: {
@@ -985,7 +1082,7 @@ test.describe("input startup", () => {
   test("first run installs Cohere before enabling input, with cancel and retry", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.useSettingsIpc = true;
     state.settings.onboarding_completed = false;
     state.cohereDownload = "missing";
@@ -1036,7 +1133,7 @@ test.describe("input startup", () => {
   test("failed setup keeps the cloud option explicit and the download retryable", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.useSettingsIpc = true;
     state.settings.onboarding_completed = false;
     state.cohereDownload = "missing";
@@ -1059,10 +1156,46 @@ test.describe("input startup", () => {
     ).toBe("groq-whisper-large-v3");
   });
 
+  test("Models downloads Nano independently and activates it only on selection", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    state.useSettingsIpc = true;
+    state.cohereDownload = "ready";
+    state.nanoDownload = "missing";
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 920, height: 760 });
+    await page.goto("/");
+    await ready(page);
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    const nano = page.getByRole("button", { name: /Cohere Transcribe 2 Nano/ });
+    await expect(nano).toContainText("672");
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("cohere-nano.png"),
+    });
+    await nano.click();
+    await expect(page.getByText("Downloading 42%")).toBeVisible();
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-install")),
+    );
+    await expect(page.getByText(/Installing Cohere/)).toBeVisible();
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("finish-extraction")),
+    );
+    await expect(nano).toContainText("Delete");
+    await expect(
+      page.getByRole("button", { name: /Parakeet V3/ }),
+    ).toContainText("Active");
+    await nano.click();
+    await expect(nano).toContainText("Active");
+    await expect(nano).not.toContainText("Delete");
+  });
+
   test("Models installs Cohere without an API key and preserves the previous choice", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.useSettingsIpc = true;
     state.cohereDownload = "missing";
     await installBrowserMocks(page, state);
@@ -1079,6 +1212,9 @@ test.describe("input startup", () => {
       "Available to Download",
       "Cloud Models",
     ]);
+    await expect(
+      page.getByRole("heading", { name: "Transcription Models" }),
+    ).toHaveCount(0);
     await expect(cohere).toContainText("Download");
     await expect(cohere).toContainText("2.5 GB");
     await expect(cohere).not.toContainText(
@@ -1107,10 +1243,99 @@ test.describe("input startup", () => {
     await expect(cohere).not.toContainText("Delete");
   });
 
+  const presented = (page: Page) =>
+    page.evaluate(() =>
+      window.__testState.invokedCommands
+        .filter(
+          ({ cmd, args }) =>
+            cmd === "plugin:event|emit_to" &&
+            args.event === "main-window-painted",
+        )
+        .map(({ args }) => args.payload),
+    );
+
+  test("reveals restored Settings only after startup and a fresh frame on each open", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    state.permissions = { accessibility: true, microphone: "timeout" };
+    await installBrowserMocks(page, state);
+    await page.addInitScript(() =>
+      localStorage.setItem("uttr.sidebar.section", "settings"),
+    );
+    const requests: string[] = [];
+    await page.route("https://fonts.googleapis.com/**", async (route) => {
+      requests.push(route.request().url());
+      await route.abort();
+    });
+    await page.setViewportSize({ width: 920, height: 760 });
+    await page.goto("/");
+    await expect
+      .poll(() => calls(page))
+      .toContain("plugin:macos-permissions|check_microphone_permission");
+    expect(await presented(page)).toEqual([]);
+    await page.evaluate(() => window.dispatchEvent(new Event("resolve-mic")));
+    await expect.poll(() => presented(page)).toEqual([1]);
+    await expect(
+      page
+        .locator(".settings-page")
+        .getByText("Dictation Shortcut", { exact: true }),
+    ).toBeVisible();
+    expect(requests).toHaveLength(0);
+    await page.screenshot({
+      path: testInfo.outputPath("first-settings-frame.png"),
+    });
+
+    const main = page.getByRole("main");
+    const offset = await main.evaluate((el) => (el.scrollTop = 120));
+    await page.evaluate(() => {
+      window.__presentMain(2);
+      window.__presentMain(3);
+    });
+    await expect.poll(() => presented(page)).toEqual([1, 3]);
+    await expect(main).toHaveJSProperty("scrollTop", offset);
+    await page.screenshot({
+      path: testInfo.outputPath("reopened-settings.png"),
+    });
+  });
+
+  test("the first History frame contains the restored list", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    state.historyDelayMs = 200;
+    state.historyEntries = [
+      {
+        id: 1,
+        saved: false,
+        file_name: "test.wav",
+        timestamp: 1700000000,
+        title: "",
+        transcription_text: "Review the studio schedule.",
+        recording_source: "dictation",
+        post_processed_text: null,
+        post_process_prompt: null,
+      },
+    ];
+    await installBrowserMocks(page, state);
+    await page.addInitScript(() =>
+      localStorage.setItem("uttr.sidebar.section", "history"),
+    );
+    await page.setViewportSize({ width: 920, height: 760 });
+    await page.goto("/");
+    await expect(page.locator("[data-page-loading]")).toBeAttached();
+    expect(await presented(page)).toEqual([]);
+    await expect.poll(() => presented(page)).toEqual([1]);
+    await expect(page.getByText("Review the studio schedule.")).toBeVisible();
+    await page.screenshot({
+      path: testInfo.outputPath("first-history-frame.png"),
+    });
+  });
+
   test("shares settings and registers once on a confirmed returning launch", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.useSettingsIpc = true;
     state.delayKeyStatus = true;
     await installBrowserMocks(page, state);
@@ -1126,7 +1351,7 @@ test.describe("input startup", () => {
   test("shows hidden first-run recovery and waits for both current grants", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.settings.onboarding_completed = false;
     Object.assign(state.settings, { start_hidden: true });
     state.permissions = { accessibility: true, microphone: false };
@@ -1172,7 +1397,7 @@ test.describe("input startup", () => {
     "get_app_settings",
   ]) {
     test("recovers after " + failure, async ({ page }, testInfo) => {
-      const state = createTestState(false, true);
+      const state = createTestState();
       state.useSettingsIpc = true;
       Object.assign(state.settings, {
         start_hidden: true,
@@ -1219,7 +1444,7 @@ test.describe("full-system audio settings", () => {
     test(`shows failed microphone updates and reconciles persisted value ${persistedAlwaysOn}`, async ({
       page,
     }, testInfo) => {
-      const state = createTestState(false, true);
+      const state = createTestState();
       state.commandFailures = {
         update_microphone_mode: {
           error: "Microphone could not be opened.",
@@ -1251,11 +1476,220 @@ test.describe("full-system audio settings", () => {
     });
   }
 
-  for (const provider of ["groq", "openai", "elevenlabs", "soniox"] as const) {
+  test("Codex requires explicit model selection and switches independently of transcription", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    state.useSettingsIpc = true;
+    state.settings.debug_mode = true;
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 920, height: 760 });
+    await page.goto("/");
+    const keys = page.getByRole("button", { name: "API Keys", exact: true });
+    const models = page.getByRole("button", { name: "Models", exact: true });
+    const toggle = page.getByRole("checkbox", { name: /Codex CLI/ });
+    const luna = page.getByRole("button", { name: /GPT-6 Luna/ });
+    const deepseek = page.getByRole("button", { name: /DeepSeek V4 Flash/ });
+    const surplus = page.getByRole("region", { name: "Surplus Intelligence" });
+    await keys.click();
+    await expect(toggle).not.toBeChecked();
+    await toggle.focus();
+    await toggle.press("Space");
+    await expect(toggle).toBeChecked();
+    await expect(toggle).toBeEnabled();
+    await page
+      .getByRole("region", { name: "Codex CLI" })
+      .scrollIntoViewIfNeeded();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("codex-toggle.png"),
+    });
+    await models.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "false");
+    await expect(deepseek).toHaveCount(0);
+    await luna.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "true");
+    await page.reload();
+    await models.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "true");
+    await keys.click();
+    await surplus.getByLabel("Surplus Intelligence API key").fill("fixture");
+    await surplus.getByRole("button", { name: "Save key" }).click();
+    await expect(
+      surplus.getByRole("button", { name: "Clear key" }),
+    ).toBeVisible();
+    await models.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "true");
+    await expect(deepseek).toHaveAttribute("aria-pressed", "false");
+    await luna.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("codex-model.png"),
+    });
+    await deepseek.click();
+    await expect(deepseek).toHaveAttribute("aria-pressed", "true");
+    await expect(luna).toHaveAttribute("aria-pressed", "false");
+    await luna.click();
+    await expect(deepseek).toHaveAttribute("aria-pressed", "false");
+    await expect(luna).toHaveAttribute("aria-pressed", "true");
+    await luna.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "false");
+    await luna.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "true");
+    await keys.click();
+    await toggle.press("Space");
+    await expect(toggle).not.toBeChecked();
+    await expect(toggle).toBeEnabled();
+    await models.click();
+    await expect(luna).toHaveCount(0);
+    await expect(deepseek).toHaveAttribute("aria-pressed", "false");
+    await keys.click();
+    await toggle.press("Space");
+    await expect(toggle).toBeEnabled();
+    await models.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "false");
+    await expect(
+      page.getByRole("button", { name: /Parakeet V3/ }),
+    ).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("Codex works without API Keys or debug mode", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    state.useSettingsIpc = true;
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 920, height: 760 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "API Keys", exact: true }),
+    ).toHaveCount(0);
+    const toggle = page.getByRole("checkbox", { name: /Codex CLI/ });
+    await toggle.press("Space");
+    await expect(toggle).toBeChecked();
+    await expect(toggle).toBeEnabled();
+    await page
+      .getByRole("heading", { name: "Language models" })
+      .scrollIntoViewIfNeeded();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("codex-settings.png"),
+    });
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    const luna = page.getByRole("button", { name: /GPT-6 Luna/ });
+    await expect(luna).toHaveAttribute("aria-pressed", "false");
+    await luna.click();
+    await expect(luna).toHaveAttribute("aria-pressed", "true");
+  });
+
+  test("Codex stays off when ChatGPT sign-in fails", async ({ page }) => {
+    const state = createTestState();
+    state.useSettingsIpc = true;
+    state.commandFailures = {
+      change_codex_enabled_setting: { error: "Sign in to Codex with ChatGPT." },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const toggle = page.getByRole("checkbox", { name: /Codex CLI/ });
+    await toggle.press("Space");
+    await expect(
+      page.getByText("Sign in to Codex with ChatGPT."),
+    ).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    await expect(page.getByRole("button", { name: /GPT-6 Luna/ })).toHaveCount(
+      0,
+    );
+  });
+
+  test("Surplus key gates an independent meeting title model", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    state.useSettingsIpc = true;
+    state.settings.debug_mode = true;
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 920, height: 760 });
+    await page.goto("/");
+    const keys = page.getByRole("button", { name: "API Keys", exact: true });
+    const models = page.getByRole("button", { name: "Models", exact: true });
+    const language = page.locator("section").filter({
+      has: page.getByRole("heading", { name: "Language models" }),
+    });
+    const card = language.getByRole("button", { name: /DeepSeek V4 Flash/ });
+    const speech = page.getByRole("button", { name: /Parakeet V3/ });
+    await models.click();
+    await expect(language).toHaveCount(0);
+    await keys.click();
+    const field = page.getByRole("region", { name: "Surplus Intelligence" });
+    await field.scrollIntoViewIfNeeded();
+    await expect(field).not.toContainText("transcript excerpts");
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("surplus-key.png"),
+    });
+    await field
+      .getByLabel("Surplus Intelligence API key")
+      .fill("synthetic-key");
+    await field.getByRole("button", { name: "Save key" }).click();
+    await expect(
+      field.getByRole("button", { name: "Clear key" }),
+    ).toBeVisible();
+    await models.click();
+    await expect(card).toHaveAttribute("aria-pressed", "false");
+    await expect(page.getByRole("main")).not.toContainText(/meeting/i);
+    await expect(language.getByRole("combobox")).toHaveCount(0);
+    await expect(language.getByRole("button")).toHaveCount(1);
+    await expect(card).not.toContainText("Active");
+    await card.click();
+    await expect(card).toHaveAttribute("aria-pressed", "true");
+    await expect(card.locator(".model-active")).toHaveText("Active");
+    await expect(speech).toHaveAttribute("aria-pressed", "true");
+    await card.scrollIntoViewIfNeeded();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("surplus-model.png"),
+    });
+    await page.reload();
+    await models.click();
+    await expect(card).toHaveAttribute("aria-pressed", "true");
+    await card.getByText("Active").click();
+    await expect(card).toHaveAttribute("aria-pressed", "false");
+    await expect(card).not.toContainText("Active");
+    await expect(speech).toHaveAttribute("aria-pressed", "true");
+    await page.reload();
+    await models.click();
+    await expect(card).toHaveAttribute("aria-pressed", "false");
+    await card.press("Space");
+    await expect(card).toHaveAttribute("aria-pressed", "true");
+    await keys.click();
+    await field.getByRole("button", { name: "Clear key" }).click();
+    await expect(field.getByRole("button", { name: "Save key" })).toBeVisible();
+    await models.click();
+    await expect(language).toHaveCount(0);
+    await keys.click();
+    await field.getByLabel("Surplus Intelligence API key").fill("new-fixture");
+    await field.getByRole("button", { name: "Save key" }).click();
+    await expect(
+      field.getByRole("button", { name: "Clear key" }),
+    ).toBeVisible();
+    await models.click();
+    await expect(card).toHaveAttribute("aria-pressed", "false");
+  });
+
+  for (const provider of [
+    "groq",
+    "openai",
+    "elevenlabs",
+    "soniox",
+    "surplus",
+  ] as const) {
     test(`keeps the ${provider} API key draft and shows failed saves`, async ({
       page,
     }, testInfo) => {
-      const state = createTestState(false, true);
+      const state = createTestState();
       state.settings.debug_mode = true;
       state.commandFailures = {
         change_post_process_api_key_setting: {
@@ -1274,6 +1708,9 @@ test.describe("full-system audio settings", () => {
       const draft = `test-${provider}-draft`;
       const input = field.getByLabel(/API key/i);
       await input.fill(draft);
+      await expect(page.getByRole("heading", { name: "API Keys" })).toHaveCount(
+        0,
+      );
       await field.getByRole("button", { name: "Save key" }).click();
       await expect(page.getByText("Unable to save the key.")).toBeVisible();
       await expect(input).toHaveValue(draft);
@@ -1294,7 +1731,7 @@ test.describe("full-system audio settings", () => {
         provider +
         " before setup, saves and clears its key, and switches back",
       async ({ page }, testInfo) => {
-        const state = createTestState(false, true);
+        const state = createTestState();
         state.settings.debug_mode = true;
         state.useSettingsIpc = true;
         await page.setViewportSize({ width: 920, height: 760 });
@@ -1382,7 +1819,7 @@ test.describe("full-system audio settings", () => {
   test("switches to Groq Turbo without a loading flash or a stale active card", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.settings.debug_mode = true;
     state.useSettingsIpc = true;
     state.holdTurboSave = true;
@@ -1424,7 +1861,7 @@ test.describe("full-system audio settings", () => {
   test("saves the last cloud model clicked while a previous switch is pending", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.settings.debug_mode = true;
     state.useSettingsIpc = true;
     state.holdTurboSave = true;
@@ -1454,7 +1891,7 @@ test.describe("full-system audio settings", () => {
   test("switches to installed Cohere Transcribe 2 locally and back to Parakeet", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.settings.debug_mode = true;
     state.useSettingsIpc = true;
     await page.setViewportSize({ width: 1300, height: 1130 });
@@ -1482,7 +1919,7 @@ test.describe("full-system audio settings", () => {
   test("restores the saved model when selecting Groq Turbo fails", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.settings.debug_mode = true;
     state.useSettingsIpc = true;
     state.commandFailures = {
@@ -1507,7 +1944,7 @@ test.describe("full-system audio settings", () => {
   test("keeps model and key settings available after clearing the only key while Scribe is selected", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.useSettingsIpc = true;
     state.savedElevenLabsKey = true;
     await installBrowserMocks(page, state);
@@ -1531,10 +1968,10 @@ test.describe("full-system audio settings", () => {
     await expect(apiKeys).toBeVisible();
   });
 
-  test("confirms one monitor for one explicit meeting start only", async ({
+  test("selects a monitor immediately for one explicit recording start", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     const preview = (color: string) =>
       page.evaluate((background) => {
         const canvas = document.createElement("canvas");
@@ -1576,7 +2013,7 @@ test.describe("full-system audio settings", () => {
     const toggle = page.getByRole("switch", { name: "Record screen" });
     const dialog = page.getByRole("dialog", { name: "Choose a monitor" });
     const confirm = dialog.getByRole("button", { name: "Select monitor" });
-    const side = dialog.getByRole("radio", { name: "Side display" });
+    const side = dialog.getByRole("button", { name: "Side display" });
     const lastOutline = () =>
       page.evaluate(
         () =>
@@ -1588,8 +2025,8 @@ test.describe("full-system audio settings", () => {
       );
     await expect(toggle).not.toBeChecked();
     await toggle.click();
-    await expect(dialog.getByRole("radio")).toHaveCount(3);
-    await expect(confirm).toBeDisabled();
+    await expect(dialog.locator("button[aria-pressed]")).toHaveCount(3);
+    await expect(confirm).toHaveCount(0);
     await expect(dialog.locator("img")).toHaveCount(2);
     await side.hover();
     await page.screenshot({ path: testInfo.outputPath("picker-hover.png") });
@@ -1602,18 +2039,27 @@ test.describe("full-system audio settings", () => {
     await expect.poll(lastOutline).toEqual({ displayId: null, close: true });
     await expect(toggle).not.toBeChecked();
     await toggle.click();
-    await side.check();
-    await confirm.click();
+    await side.locator("img").click();
+    await expect(dialog).not.toBeVisible();
+    await expect.poll(lastOutline).toEqual({ displayId: null, close: true });
     await expect(toggle).toBeChecked();
+    await expect(page.getByPlaceholder("Recording title")).toHaveCount(0);
     await page.screenshot({
       animations: "disabled",
       path: testInfo.outputPath("selected.png"),
     });
     await page.getByRole("button", { name: "Change…" }).click();
-    await expect(side).toBeChecked();
-    await dialog.getByRole("radio", { name: "Studio Display" }).check();
+    await expect(side).toHaveAttribute("aria-pressed", "true");
+    const studio = dialog.getByRole("button", { name: "Studio Display" });
+    await studio.focus();
     await dialog.getByRole("button", { name: "Cancel" }).click();
     await expect(page.getByText("Side display", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Change…" }).click();
+    await studio.press("Enter");
+    await expect(dialog).not.toBeVisible();
+    await expect(
+      page.getByText("Studio Display", { exact: true }),
+    ).toBeVisible();
     const start = page.getByRole("button", { name: "Start", exact: true });
     await start.click();
     await page.getByRole("button", { name: "Stop", exact: true }).click();
@@ -1630,13 +2076,13 @@ test.describe("full-system audio settings", () => {
           .filter(({ cmd }) => cmd === "start_full_system_audio_session")
           .map(({ args }) => args.displayId),
       ),
-    ).toEqual([42, null]);
+    ).toEqual([81, null]);
   });
 
   test("chooses the only monitor directly and clears it if disconnected", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.meetingDisplays = [
       { id: 47, name: "Studio Display", thumbnail: null },
     ];
@@ -1668,10 +2114,10 @@ test.describe("full-system audio settings", () => {
   });
 
   test("keeps video off when macOS denies screen access", async ({ page }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.meetingDisplays = [];
     const error =
-      "Grant Screen Recording access in System Settings to enable full-system audio recording.";
+      "Allow Screen Recording for Uttr in System Settings, then try again.";
     state.commandFailures = { get_meeting_displays: { error } };
     await installBrowserMocks(page, state);
     await page.goto("/");
@@ -1682,10 +2128,10 @@ test.describe("full-system audio settings", () => {
     await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 
-  test("starts a full-system session from Home without file or side cards", async ({
+  test("starts a full-system session from Record without file or side cards", async ({
     page,
   }) => {
-    await installBrowserMocks(page, createTestState(false, true));
+    await installBrowserMocks(page, createTestState());
 
     await page.goto("/");
 
@@ -1698,8 +2144,8 @@ test.describe("full-system audio settings", () => {
       workspace.getByRole("button", { name: /^Files$/i }),
     ).toHaveCount(0);
     await expect(
-      workspace.getByRole("button", { name: /^History$/i }),
-    ).toBeVisible();
+      workspace.getByRole("button", { name: /^(History|Record)$/i }),
+    ).toHaveCount(0);
     await expect(workspace.getByText("Past meetings")).toHaveCount(0);
     await expect(workspace.getByText("Capture")).toHaveCount(0);
     await expect(workspace.getByText("Recent surfaces")).toHaveCount(0);
@@ -1726,7 +2172,7 @@ test.describe("full-system audio settings", () => {
   test("returns from Starting when a session start falls back to idle", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.startFullSystemAudioSessionEvent = {
       stage: "idle",
       title: "Open Uttr",
@@ -1742,6 +2188,7 @@ test.describe("full-system audio settings", () => {
     await page.goto("/");
 
     const workspace = page.getByTestId("home-workspace");
+    await expect(workspace.getByPlaceholder("Recording title")).toHaveCount(0);
     await workspace.getByRole("button", { name: /^Start$/i }).click();
 
     await expect
@@ -1759,13 +2206,14 @@ test.describe("full-system audio settings", () => {
     await expect(
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toBeVisible();
+
     await expect(
       workspace.getByRole("button", { name: /^Starting$/i }),
     ).toHaveCount(0);
   });
 
   test("stops a live full-system session from Home", async ({ page }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.sessionWindowState = {
       stage: "active",
       title: "Live session",
@@ -1788,8 +2236,8 @@ test.describe("full-system audio settings", () => {
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toHaveCount(0);
     await expect(
-      workspace.getByRole("button", { name: /^History$/i }),
-    ).toBeDisabled();
+      workspace.getByRole("button", { name: /^(History|Record)$/i }),
+    ).toHaveCount(0);
 
     await workspace.getByRole("button", { name: /^Stop$/i }).click();
 
@@ -1810,7 +2258,7 @@ test.describe("full-system audio settings", () => {
   test("copies the active feed after re-entry and reports screen loss without stopping audio", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.sessionWindowState = {
       stage: "active",
       title: "Live session",
@@ -1854,7 +2302,7 @@ test.describe("full-system audio settings", () => {
     await page.screenshot({ path: testInfo.outputPath("live-feed.png") });
     await page.getByRole("button", { name: /Settings/i }).click();
     await expect.poll(meetingWave).toEqual({ target, active: false });
-    await page.getByRole("button", { name: /^Meetings$/i }).click();
+    await page.getByRole("button", { name: /^Record$/i }).click();
     await expect.poll(meetingWave).toEqual({ target, active: true });
     const copy = page.getByRole("button", { name: "Copy feed folder" });
     await copy.click();
@@ -1899,8 +2347,130 @@ test.describe("full-system audio settings", () => {
     await expect(copy).toHaveCount(0);
   });
 
+  test("Record expands Stop around the timer and keeps small waveform ends", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    state.meetingDisplays = [];
+    state.startFullSystemAudioSessionEvent = {
+      stage: "active",
+      title: "Live session",
+      subtitle: "",
+      progressLabel: "Recording",
+      progressValue: 0,
+      historyEntryId: null,
+      rawTranscriptText: null,
+      summaryText: null,
+    };
+    state.stopFullSystemAudioSessionEvent = {
+      ...state.startFullSystemAudioSessionEvent,
+      stage: "idle",
+    };
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 920, height: 760 });
+    await page.clock.install();
+    await page.goto("/");
+    const card = page.locator(".record-panel");
+    const wave = card.getByTestId("meeting-audio-wave");
+    const bars = () =>
+      wave
+        .locator("path")
+        .evaluate((el) =>
+          Array.from(el.getAttribute("d")!.matchAll(/v([\d.]+)/g), (match) =>
+            Number(match[1]),
+          ),
+        );
+    const edges = (heights: number[]) => [
+      ...heights.slice(0, 3),
+      ...heights.slice(-3),
+    ];
+    const start = card.getByRole("button", { name: "Start" });
+    const stop = card.getByRole("button", { name: "Stop" });
+    await expect(start).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const idle = await bars();
+    const before = (await start.boundingBox())!;
+    expect(edges(idle)).toEqual([3, 4, 6, 4, 5, 3]);
+    await start.click();
+    await expect(stop).toBeVisible();
+    await expect(
+      page.getByRole("switch", { name: "Record screen" }),
+    ).toBeDisabled();
+    await expect(stop.getByText(/^0:\d\d$/)).toBeVisible();
+    await expect.poll(async () => (await bars())[31]).toBeLessThan(6);
+    const live = (await stop.boundingBox())!;
+    expect(live.width).toBeGreaterThan(before.width + 30);
+    expect(
+      Math.abs(live.x + live.width / 2 - before.x - before.width / 2),
+    ).toBeLessThan(1);
+    expect(live.y).toBe(before.y);
+    // A single loud syllable should ease in. Sustained speech still fills the wave.
+    await page.clock.pauseAt(
+      new Date(await page.evaluate(() => Date.now() + 1000)),
+    );
+    const speak = async () => {
+      await page.evaluate(() =>
+        window.__micLevel([
+          0.85, 0.51, 0.2, 0.6, 0.2, 0.1, 0.52, 0.1, 0.02, 0.31, 0.1, 0.15,
+          0.07, 0.05, 0.06, 0.02,
+        ]),
+      );
+      await page.clock.runFor(64);
+    };
+    await speak();
+    const onset = Math.max(...(await bars()));
+    expect(onset).toBeGreaterThan(17);
+    expect(onset).toBeLessThan(29);
+    // The tallest bar can move across the wave, even on a sustained vowel.
+    const peaks = new Set<string>();
+    let split = false;
+    let sustained = 0;
+    for (let i = 0; i < 24; i++) {
+      await speak();
+      const h = await bars();
+      expect(edges(h)).toEqual(edges(idle));
+      const left = Math.max(...h.slice(3, 22));
+      const middle = Math.max(...h.slice(22, 41));
+      const right = Math.max(...h.slice(41, 60));
+      sustained = Math.max(left, middle, right);
+      if (left > Math.max(middle, right) + 6) peaks.add("left");
+      if (middle > Math.max(left, right) + 6) peaks.add("middle");
+      if (right > Math.max(middle, left) + 6) peaks.add("right");
+      const sides = Math.min(left, right);
+      if (sides > 30 && Math.max(...h.slice(27, 36)) < sides * 0.6) {
+        split = true;
+      }
+    }
+    expect(peaks).toEqual(new Set(["left", "middle", "right"]));
+    expect(split).toBe(true);
+    expect(sustained).toBeGreaterThan(62);
+    await page.screenshot({ path: testInfo.outputPath("record-live.png") });
+    await page.evaluate(() => window.__micLevel(Array(16).fill(0)));
+    await page.clock.runFor(160);
+    const falling = Math.max(...(await bars()));
+    expect(falling).toBeLessThan(sustained * 0.55);
+    expect(falling).toBeGreaterThan(sustained * 0.3);
+    await page.clock.runFor(1100);
+    expect(Math.max(...(await bars()).slice(3, -3))).toBeLessThan(6);
+    await page.clock.resume();
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect.poll(bars).toEqual(idle);
+    await expect(stop).toHaveCSS("transition-duration", "0s");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await expect.poll(async () => (await bars())[31]).toBeLessThan(6);
+    await stop.click();
+    await expect(start).toBeEnabled();
+    await expect
+      .poll(async () => (await start.boundingBox())?.width)
+      .toBe(before.width);
+    await expect.poll(bars).toEqual(idle);
+    await expect(
+      page.getByRole("switch", { name: "Record screen" }),
+    ).toBeEnabled();
+  });
+
   test("keeps the live meeting timer when switching tabs", async ({ page }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.sessionWindowState = {
       stage: "active",
       title: "Live session",
@@ -1921,7 +2491,7 @@ test.describe("full-system audio settings", () => {
     });
 
     await page.getByRole("button", { name: /Settings/i }).click();
-    await page.getByRole("button", { name: /^Meetings$/i }).click();
+    await page.getByRole("button", { name: /^Record$/i }).click();
 
     const returnedWorkspace = page.getByTestId("home-workspace");
     await expect(returnedWorkspace.getByText(/^0:00$/)).toHaveCount(0);
@@ -1943,7 +2513,7 @@ test.describe("full-system audio settings", () => {
     testInfo: TestInfo,
     failure: "write" | "refresh",
   ) {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.sessionWindowState = {
       stage: "active",
       title: "Live session",
@@ -1957,7 +2527,7 @@ test.describe("full-system audio settings", () => {
     state.stopFullSystemAudioSessionEvent = {
       stage: "complete",
       title: "Session saved",
-      subtitle: "The transcript is ready under Meetings.",
+      subtitle: "The transcript is ready in History.",
       progressLabel: "Complete",
       progressValue: 1,
       summaryText: "First session summary.",
@@ -2006,9 +2576,7 @@ test.describe("full-system audio settings", () => {
       timeout: 10000,
     });
     await workspace.getByRole("button", { name: /^Stop$/i }).click();
-    await expect(
-      workspace.getByRole("button", { name: "Play recording" }),
-    ).toBeEnabled();
+    await expect(workspace.locator("audio")).toBeVisible();
     await expect(
       workspace.getByRole("button", { name: /^Processing$/i }),
     ).toBeDisabled();
@@ -2016,13 +2584,12 @@ test.describe("full-system audio settings", () => {
       path: testInfo.outputPath("speech-pending.png"),
     });
     await page.getByRole("button", { name: /Settings/i }).click();
-    await page.getByRole("button", { name: /^Meetings$/i }).click();
-    await expect(
-      workspace.getByRole("button", { name: "Play recording" }),
-    ).toBeEnabled();
-    await workspace.getByRole("button", { name: "Play recording" }).click();
-    const dialog = page.getByRole("dialog");
-    const audio = dialog.locator("audio");
+    await page.getByRole("button", { name: /^Record$/i }).click();
+    await expect(workspace.locator("audio")).toBeVisible();
+    const detail = page.locator(
+      "section[aria-labelledby=raw-transcript-title]",
+    );
+    const audio = detail.locator("audio");
     await audio.evaluate(async (media: HTMLAudioElement) => {
       media.currentTime = 1;
       await media.play();
@@ -2044,10 +2611,10 @@ test.describe("full-system audio settings", () => {
       window.__meetingReleased(8);
     }, failure);
     await expect(
-      dialog.getByText(
+      detail.getByText(
         failure === "write"
-          ? /Transcription failed. Summary interrupted. Audio saved./
-          : /Could not refresh meeting details./,
+          ? /Transcription failed. Audio saved./
+          : /Could not refresh recording details\./,
       ),
     ).toBeVisible();
     await expect(
@@ -2065,10 +2632,8 @@ test.describe("full-system audio settings", () => {
       path: testInfo.outputPath("playing.png"),
       animations: "disabled",
     });
-    await dialog.getByRole("button", { name: "Close recording" }).click();
-    await expect(
-      workspace.getByRole("button", { name: "Play recording" }),
-    ).toBeEnabled();
+    await audio.evaluate((el: HTMLAudioElement) => el.pause());
+    await expect(workspace.locator("audio")).toBeVisible();
     await page.screenshot({
       path: testInfo.outputPath("released.png"),
       animations: "disabled",
@@ -2078,10 +2643,12 @@ test.describe("full-system audio settings", () => {
       const root = document.querySelector('[data-testid="home-workspace"]');
       const startButton = Array.from(
         root?.querySelectorAll("button") ?? [],
-      ).find((button) => button.textContent?.trim() === "Start");
+      ).find((button) => button.getAttribute("aria-label") === "Start");
       const observedLabels: string[] = [];
       const recordTimer = () => {
-        const label = Array.from(root?.querySelectorAll("span") ?? [])
+        const label = Array.from(
+          root?.querySelectorAll('[aria-label="Stop"] .record-time span') ?? [],
+        )
           .map((element) => element.textContent?.trim() ?? "")
           .find((text) => /^\d+:\d{2}$/.test(text));
         if (label && observedLabels.at(-1) !== label) {
@@ -2140,14 +2707,142 @@ test.describe("full-system audio settings", () => {
     });
   }
 
-  test("shows saved session summary separately from the raw transcript", async ({
+  for (const provider of ["Surplus", "Codex"]) {
+    test(`adds the saved ${provider} recap to Record and History without replacing playback or raw copy`, async ({
+      page,
+    }, testInfo) => {
+      const state = createTestState();
+      const lines = [
+        "Can we send the beta out on Thursday? I was thinking we start with 25 Mac users.",
+        "That works. Did anyone check the audio issue on the older Macs?",
+        "Maya said she’d test screen recording on her Intel Mac by Wednesday.",
+        "Okay, let’s hold the invites if the audio still cuts out.",
+        "Agreed. I’ll wait for her results before I send anything.",
+      ];
+      const raw = lines
+        .map((text, i) => (i % 2 ? "Them: " : "Me: ") + text)
+        .join("\n\n");
+      const title = "Uttr beta rollout";
+      const summary =
+        "We’ll invite 25 Mac users to the beta on Thursday. Maya will test screen recording on an Intel Mac by Wednesday. If the audio still cuts out, we’ll hold the invites.";
+      state.meetingDisplays = [];
+      state.historyEntries = [
+        {
+          id: 42,
+          file_name: "recording.wav",
+          timestamp: 1797618600,
+          saved: false,
+          title: "",
+          transcription_text: raw,
+          post_processed_text: null,
+          post_process_prompt: provider.toLowerCase() + "-recording-recap-v1",
+          recording_source: "full_system_audio",
+          meeting: {
+            audio: "ready",
+            transcript: "ready",
+            summary: "pending",
+            video: "unavailable",
+          },
+        },
+      ];
+      state.sessionWindowState = {
+        stage: "complete",
+        title: "Session saved",
+        subtitle: "",
+        progressLabel: "",
+        progressValue: 1,
+        historyEntryId: 42,
+        rawTranscriptText: raw,
+        summaryText: null,
+      };
+      state.meetingPlayback = {
+        42: {
+          audio_path: meetingAudioUrl(),
+          video_path: null,
+          turns: lines.map((text, i) => ({
+            source: i % 2 ? "system_audio" : "microphone",
+            text,
+            start_ms: i * 2000,
+            end_ms: (i + 1) * 2000,
+            approximate: false,
+          })),
+        },
+      };
+      await page.setViewportSize({ width: 920, height: 760 });
+      await installBrowserMocks(page, state);
+      await page.goto("/");
+      const pending = page.getByText("Generating title and summary…");
+      const recap = page.getByRole("region", { name: "Summary", exact: true });
+      const transcript = page.getByRole("region", {
+        name: "Transcript",
+        exact: true,
+      });
+      const audio = transcript.locator("audio");
+      await expect(pending).toBeVisible();
+      await expect(transcript.getByText(lines[0])).toBeVisible();
+      await audio.evaluate((el: HTMLAudioElement) => {
+        el.currentTime = 3;
+      });
+      const capture = (name: string) =>
+        page.screenshot({
+          path: testInfo.outputPath(name + ".png"),
+          animations: "disabled",
+        });
+      await capture("pending");
+      await page.evaluate(
+        ({ title, summary }) => {
+          const row = window.__testState.historyEntries[0];
+          row.title = title;
+          row.post_processed_text = summary;
+          row.meeting!.summary = "ready";
+          window.__historyUpdated(row.id);
+        },
+        { title, summary },
+      );
+      await expect(recap.getByText(summary)).toBeVisible();
+      await expect(recap.getByText(title)).toBeVisible();
+      await expect(pending).toHaveCount(0);
+      await expect(audio).toHaveJSProperty("currentTime", 3);
+      await capture("record");
+      await expect(recap.getByRole("button", { name: /copy/i })).toHaveCount(0);
+      await transcript
+        .getByRole("button", { name: "Copy raw transcript" })
+        .click();
+      await expect.poll(() => clipboardWrites(page)).toEqual([raw]);
+
+      await openMeetingHistory(page);
+      const row = page.locator('[data-history-entry-id="42"]');
+      await expect(row.getByText(title)).toBeVisible();
+      await expect(row.getByText(summary)).toBeVisible();
+      await expect(row.getByText(/Can we send/)).toHaveCount(0);
+      await capture("history");
+      await row.hover();
+      await row.getByTitle("Copy raw transcript", { exact: true }).click();
+      await expect.poll(() => clipboardWrites(page)).toEqual([raw, raw]);
+      await row.getByText(summary).click();
+      await expect(recap.getByText(summary)).toBeVisible();
+      await expect(transcript.getByText(lines[0])).toBeVisible();
+      await expect(audio).toHaveJSProperty("duration", 10);
+      await expect(recap.getByRole("button", { name: /copy/i })).toHaveCount(0);
+      await capture("detail");
+      await recap.getByText(title).click();
+      await recap.getByRole("textbox").fill("Beta invitations");
+      await recap.locator("time").click();
+      await expect(recap.getByText("Beta invitations")).toBeVisible();
+      await expect(recap.getByText(summary)).toBeVisible();
+      await page.getByRole("button", { name: "Back to history" }).click();
+      await expect(row.getByText("Beta invitations")).toBeVisible();
+    });
+  }
+
+  test("shows the raw transcript and copy action directly without generated notes", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.sessionWindowState = {
       stage: "complete",
       title: "Session saved",
-      subtitle: "The transcript is ready under Meetings.",
+      subtitle: "The transcript is ready in History.",
       progressLabel: "Complete",
       progressValue: 1,
       summaryText: "Bitcoin sentiment improved as recurring buying continued.",
@@ -2164,31 +2859,14 @@ test.describe("full-system audio settings", () => {
       workspace.getByText(
         "Bitcoin sentiment improved as recurring buying continued.",
       ),
-    ).toBeVisible();
-    await expect(workspace.getByText("every single month.")).toHaveCount(0);
-    await expect(workspace.getByText("Complete", { exact: true })).toHaveCount(
-      0,
-    );
-    await expect(workspace.getByText("Summary", { exact: true })).toHaveCount(
-      0,
-    );
-    await expect(workspace.locator("svg.lucide-circle-check")).toHaveCount(0);
-    await expect(workspace).toHaveCSS("margin-top", "-16px");
-    await expect(workspace.locator("section > div > div").first()).toHaveCSS(
-      "justify-content",
-      "flex-end",
-    );
-
-    await workspace.getByRole("button", { name: /Raw transcript/i }).click();
-
-    const dialog = page.getByRole("dialog", { name: /Raw transcript/i });
-    await expect(dialog).toBeVisible();
-    await expect(dialog.getByText("every single month.")).toBeVisible();
-    await expect(
-      dialog.getByRole("button", { name: /Close raw transcript/i }),
-    ).toHaveCSS("cursor", "pointer");
-
-    const copyButton = dialog.getByRole("button", {
+    ).toHaveCount(0);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    const detail = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    await expect(detail.getByText("every single month.")).toBeVisible();
+    const copyButton = detail.getByRole("button", {
       name: /Copy raw transcript/i,
     });
     await expect(copyButton).toHaveCSS("cursor", "pointer");
@@ -2213,26 +2891,16 @@ test.describe("full-system audio settings", () => {
     await expect(copyButton).toHaveAttribute("data-copy-state", "idle", {
       timeout: 2_000,
     });
-
-    await page.keyboard.press("Escape");
-    expect(
-      await page.evaluate(() =>
-        window.__testState.invokedCommands.some(
-          ({ cmd }) => cmd === "plugin:window|close",
-        ),
-      ),
-    ).toBe(false);
-    await expect(dialog).toBeHidden();
   });
 
   test("hides legacy action and timeline sections in saved meetings", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.sessionWindowState = {
       stage: "complete",
       title: "Session saved",
-      subtitle: "The transcript is ready under Meetings.",
+      subtitle: "The transcript is ready in History.",
       progressLabel: "Complete",
       progressValue: 1,
       summaryText:
@@ -2245,8 +2913,8 @@ test.describe("full-system audio settings", () => {
     await page.goto("/");
 
     const workspace = page.getByTestId("home-workspace");
-    await expect(workspace.getByText("Legacy meeting gist.")).toBeVisible();
-    await expect(workspace.getByText("Keep this point.")).toBeVisible();
+    await expect(workspace.getByText(/Legacy meeting gist/)).toHaveCount(0);
+    await expect(workspace.getByText(/Keep this point/)).toHaveCount(0);
     await expect(
       workspace.getByText(/Old task that should not show/),
     ).toHaveCount(0);
@@ -2255,38 +2923,31 @@ test.describe("full-system audio settings", () => {
     ).toHaveCount(0);
   });
 
-  test("shows a final transcription timeout before a structured saved summary", async ({
+  test("shows live speech instead of generated meeting notes", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.sessionWindowState = {
-      stage: "complete",
-      title: "Session saved",
-      subtitle: "The transcript is ready under Meetings.",
-      progressLabel: "Complete",
-      progressValue: 1,
-      summaryText:
-        "Audio was saved, but final transcription timed out. The transcript may be incomplete.\n\n## Current gist\nEarlier meeting gist.\n\n## Key points\n- Earlier captured point.",
-      rawTranscriptText: "Me: earlier captured transcript",
-      historyEntryId: 44,
+      stage: "active",
+      title: "Live session",
+      subtitle: "Recording",
+      progressLabel: "Recording",
+      progressValue: 0,
+      summaryText: "Old summary",
+      rawTranscriptText: "Me: speech in progress",
+      historyEntryId: null,
     };
     await installBrowserMocks(page, state);
-
     await page.goto("/");
-
-    const workspace = page.getByTestId("home-workspace");
-    await expect(
-      workspace.getByTestId("session-summary-preamble"),
-    ).toContainText("final transcription timed out");
-    await expect(workspace.getByText("Earlier meeting gist.")).toBeVisible();
-    await expect(workspace.getByText("Earlier captured point.")).toBeVisible();
+    await expect(page.getByText("speech in progress")).toBeVisible();
+    await expect(page.getByText(/summary/i)).toHaveCount(0);
   });
 
   for (const video of [null, "/tests/e2e/fixtures/meeting.webm"]) {
-    test(`opens a saved meeting from Meetings history with its summary and copies the raw transcript ${video ? "with video" : "without video"}`, async ({
+    test(`opens a saved meeting from Recordings history directly and copies the raw transcript ${video ? "with video" : "without video"}`, async ({
       page,
     }, testInfo) => {
-      const state = createTestState(false, true);
+      const state = createTestState();
       const raw = "Review ".repeat(80) + "\n\nFinal decision.";
       const expected = video ? `${raw}\n\nVideo: ${video}` : raw;
       const label = video
@@ -2314,7 +2975,7 @@ test.describe("full-system audio settings", () => {
       await installBrowserMocks(page, state);
 
       await page.goto("/");
-      await page.getByRole("button", { name: /^History$/i }).click();
+      await openMeetingHistory(page);
       const row = page.locator('[data-history-entry-id="7"]');
       await row.hover();
       await expect(row.getByTitle("Remove from saved")).toHaveCount(0);
@@ -2334,23 +2995,33 @@ test.describe("full-system audio settings", () => {
       });
       await copy.click();
       await expect.poll(() => clipboardWrites(page)).toEqual([expected]);
-      await page
-        .getByRole("button", { name: /Session summary: confidence improved/i })
-        .click();
+      await page.getByRole("button", { name: /^Review Review/i }).click();
 
-      const workspace = page.getByTestId("home-workspace");
-      await expect(
-        workspace.getByRole("paragraph").filter({
-          hasText:
-            "Session summary: confidence improved as participants discussed recurring accumulation.",
-        }),
-      ).toBeVisible();
-      await expect(workspace.getByText(/Final decision/)).toHaveCount(0);
-
-      await workspace.getByRole("button", { name: /Raw transcript/i }).click();
-      const dialog = page.getByRole("dialog", { name: /Raw transcript/i });
-      await expect(dialog.getByText(/Final decision/)).toBeVisible();
-      await dialog.getByTitle(label, { exact: true }).click();
+      const workspace = page.getByRole("main");
+      await expect(workspace.getByText(/Session summary/)).toHaveCount(0);
+      const detail = page.getByRole("region", {
+        name: "Transcript",
+        exact: true,
+      });
+      await expect(detail.getByText(/Final decision/)).toBeVisible();
+      if (!video) {
+        const audio = detail.locator("audio");
+        await expect(audio).toBeVisible();
+        for (const width of [974, 640]) {
+          await page.setViewportSize({ width, height: 802 });
+          await detail.screenshot({
+            path: testInfo.outputPath(`controls-${width}.png`),
+          });
+          const panel = await detail.boundingBox();
+          const bar = await audio.boundingBox();
+          if (!bar || !panel) throw new Error("Missing playback controls");
+          expect(bar.x - panel.x).toBeGreaterThanOrEqual(20);
+          expect(
+            panel.x + panel.width - bar.x - bar.width,
+          ).toBeGreaterThanOrEqual(20);
+        }
+      }
+      await detail.getByTitle(label, { exact: true }).click();
       await expect
         .poll(() => clipboardWrites(page))
         .toEqual([expected, expected]);
@@ -2360,7 +3031,7 @@ test.describe("full-system audio settings", () => {
   test("seeks the saved meeting video from speech and opens a silent recording", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.meetingDisplays = [];
     const meeting = {
       id: 7,
@@ -2370,7 +3041,7 @@ test.describe("full-system audio settings", () => {
       saved: false,
       title: "Session",
       transcription_text:
-        "Me: Start here.\n\nThem: Move to the green slide.\n\nMe: Untimed closing note.",
+        "Me: Start here. One more thing.\n\nThem: Move to the green slide.\n\nMe: Untimed closing note.",
       post_processed_text: "Slide review",
       post_process_prompt: null,
       recording_source: "full_system_audio",
@@ -2421,7 +3092,7 @@ test.describe("full-system audio settings", () => {
     await installBrowserMocks(page, state);
     await page.goto("/");
     const history = page.getByRole("button", { name: "History", exact: true });
-    await history.click();
+    await openMeetingHistory(page);
     const screen = page.getByRole("switch", { name: "Record screen" });
     const icon = page.getByRole("img", { name: "Video available" });
     await expect(icon).toHaveCount(2);
@@ -2439,8 +3110,25 @@ test.describe("full-system audio settings", () => {
       animations: "disabled",
       path: testInfo.outputPath("meeting-history.png"),
     });
-    await page.getByRole("button", { name: "Slide review" }).click();
-    await expect(history).toHaveAttribute("aria-pressed", "true");
+    await page
+      .locator('[data-history-entry-id="7"]')
+      .getByRole("button", { name: /Start here/ })
+      .click();
+    await expect(history).toHaveAttribute("aria-current", "page");
+    const title = page.getByRole("heading", {
+      name: "Recordings",
+      exact: true,
+    });
+    const back = page.getByRole("button", { name: "Back to history" });
+    await expect(back).toHaveText("");
+    const headingBox = (await title.boundingBox())!;
+    const arrowBox = (await back.boundingBox())!;
+    expect(arrowBox.x).toBeGreaterThan(headingBox.x + headingBox.width);
+    expect(
+      Math.abs(
+        arrowBox.y + arrowBox.height / 2 - headingBox.y - headingBox.height / 2,
+      ),
+    ).toBeLessThan(2);
     await expect(screen).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Start", exact: true }),
@@ -2449,16 +3137,15 @@ test.describe("full-system audio settings", () => {
       animations: "disabled",
       path: testInfo.outputPath("meeting-detail.png"),
     });
-    await page
-      .getByRole("button", { name: /Raw transcript and video/i })
-      .click();
-    const dialog = page.getByRole("dialog");
-    await dialog
+    const detail = page.locator(
+      "section[aria-labelledby=raw-transcript-title]",
+    );
+    await detail
       .getByRole("button", { name: "Copy raw transcript and video path" })
       .click();
     const copied = `${meeting.transcription_text}\n\nVideo: ${video}`;
     await expect.poll(() => clipboardWrites(page)).toEqual([copied]);
-    const player = dialog.locator("video");
+    const player = detail.locator("video");
     const frameColor = () =>
       player.evaluate((media: HTMLVideoElement) => {
         const context = document.createElement("canvas").getContext("2d")!;
@@ -2470,10 +3157,11 @@ test.describe("full-system audio settings", () => {
             ? "blue"
             : "rose";
       });
-    await expect(dialog.locator("audio")).toHaveCount(0);
-    const later = dialog.getByRole("button", {
-      name: /Them.*0:02.*Approximate.*green slide/,
+    await expect(detail.locator("audio")).toHaveCount(0);
+    const later = detail.getByRole("button", {
+      name: /Them.*0:02.*green slide/,
     });
+    await expect(detail).not.toContainText("Approximate");
     await later.click();
     await expect(later).toHaveAttribute("aria-current", "time");
     await expect(player).toHaveJSProperty("paused", false);
@@ -2481,16 +3169,23 @@ test.describe("full-system audio settings", () => {
     await page.screenshot({
       path: testInfo.outputPath("meeting-playback.png"),
     });
-    const earlier = dialog.getByRole("button", {
+    const earlier = detail.getByRole("button", {
       name: /Me.*0:00.*Start here/,
     });
     await earlier.press("Enter");
     await expect(earlier).toHaveAttribute("aria-current", "time");
     await expect.poll(frameColor).toBe("blue");
-    // A dropped feed event must not hide text retained in the history row.
-    await dialog.getByText("Full transcript", { exact: true }).click();
-    await expect(dialog.getByText("Untimed closing note.")).toBeVisible();
-    await page.keyboard.press("Escape");
+    // A dropped feed event must not hide text or require a second transcript.
+    await expect(
+      detail.getByRole("heading", { name: "Transcript", exact: true }),
+    ).toBeVisible();
+    await expect(detail.getByText("Full transcript")).toHaveCount(0);
+    await expect(detail.getByText("Start here.", { exact: true })).toHaveCount(
+      1,
+    );
+    await expect(detail.getByText("One more thing.")).toBeVisible();
+    await expect(detail.getByText("Untimed closing note.")).toBeVisible();
+    await expect(detail.locator("[data-start-ms]")).toHaveCount(2);
     await page.getByRole("button", { name: "Back to history" }).click();
     await page
       .locator('[data-history-entry-id="8"]')
@@ -2498,23 +3193,42 @@ test.describe("full-system audio settings", () => {
       .click();
     await expect(page.getByText("Could not copy text.")).toBeVisible();
     expect(await clipboardWrites(page)).toEqual([copied]);
-    await page.getByRole("button", { name: "Meeting recording" }).click();
-    await page.getByRole("button", { name: "Watch recording" }).click();
+    await page.getByRole("button", { name: "Recording", exact: true }).click();
+
     await expect(player).toHaveAttribute("src", video + "?silent");
     await expect(player).toHaveJSProperty("duration", 6);
     await player.evaluate((media: HTMLVideoElement) => media.play());
     await expect(player).toHaveJSProperty("paused", false);
-    await expect(dialog.locator("[data-start-ms]")).toHaveCount(0);
-    await expect(dialog.getByRole("button", { name: /Copy raw/i })).toHaveCount(
+    await expect(detail.locator("[data-start-ms]")).toHaveCount(0);
+    await expect(detail.getByRole("button", { name: /Copy raw/i })).toHaveCount(
       0,
     );
+    await detail.getByRole("button", { name: "Copy video path" }).click();
+    await expect
+      .poll(() => clipboardWrites(page))
+      .toEqual([copied, video + "?silent"]);
     await page.screenshot({
       path: testInfo.outputPath("silent-recording.png"),
     });
-    await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Record", exact: true }).click();
     await expect(screen).toBeVisible();
+    await expect(page.locator(".settings-rows:has(#meeting-screen)")).toHaveCSS(
+      "border-top-width",
+      "0px",
+    );
     await expect(page.getByText(/live session summarization/i)).toHaveCount(0);
+    const idleCard = page.locator("section.panel:has(#meeting-wave)");
+    const start = idleCard.getByRole("button", { name: "Start" });
+    await expect(start).toBeVisible();
+    const card = await idleCard.boundingBox();
+    const button = await start.boundingBox();
+    const wave = await idleCard.getByTestId("meeting-audio-wave").boundingBox();
+    if (!card || !wave || !button)
+      throw new Error("Missing recording controls");
+    expect(button.y + button.height).toBeLessThan(wave.y);
+    const topGap = button.y - card.y;
+    const bottomGap = card.y + card.height - wave.y - wave.height;
+    expect(Math.abs(topGap - bottomGap)).toBeLessThan(1);
     await page.screenshot({
       animations: "disabled",
       path: testInfo.outputPath("meeting-record.png"),
@@ -2524,10 +3238,10 @@ test.describe("full-system audio settings", () => {
     ).toHaveCount(0);
   });
 
-  test("keeps meetings on Meetings and dictations on Transcriptions", async ({
+  test("defaults History to Dictations and separates saved meetings from recording", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.historyDelayMs = 120;
     state.historyEntries = [
       {
@@ -2569,52 +3283,101 @@ test.describe("full-system audio settings", () => {
 
     await page.goto("/");
 
-    const workspace = page.getByTestId("home-workspace");
+    const workspace = page.getByRole("main");
     await expect(
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toBeVisible();
     await expect(workspace.getByText("Past meetings")).toHaveCount(0);
-    const frames = workspace.evaluate(
-      (root) =>
-        new Promise<string[]>((resolve) => {
-          const intermediate = new Set<string>();
-          const deadline = performance.now() + 3000;
-          const sample = () => {
-            const text = root.innerText;
-            if (
-              text.includes("Meeting summary") ||
-              performance.now() > deadline
-            ) {
-              resolve([...intermediate]);
-              return;
-            }
-            if (!text.includes("Ready to start")) intermediate.add(text);
-            requestAnimationFrame(sample);
-          };
-          sample();
-        }),
-    );
-    await workspace.getByRole("button", { name: /^History$/i }).click();
-    await page.screenshot({ path: testInfo.outputPath("switch.png") });
-    expect(await frames).toEqual([]);
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    await expect(
+      workspace.getByText("normal dictation transcript"),
+    ).toBeVisible();
+    await expect(workspace.getByText(/raw meeting transcript/)).toHaveCount(0);
+    const meetingsTab = workspace.getByRole("button", {
+      name: "Recordings",
+      exact: true,
+    });
+    await expect(workspace.locator("fieldset button")).toHaveText([
+      "Recordings",
+      "Dictations",
+    ]);
+    const bounds = await meetingsTab.boundingBox();
+    await meetingsTab.click();
+    await expect(meetingsTab).toHaveAttribute("aria-pressed", "true");
+    expect(await meetingsTab.boundingBox()).toEqual(bounds);
     await expect(workspace.getByText("Past meetings")).toHaveCount(0);
     await expect(
       workspace.getByRole("button", { name: /^Start$/i }),
     ).toHaveCount(0);
-    await expect(workspace.getByText(/Meeting summary/)).toBeVisible();
+    await expect(workspace.getByText(/raw meeting transcript/)).toBeVisible();
+    const stamp = workspace.locator("[data-history-entry-id='7'] time");
+    await expect(stamp).toHaveText(/^\d{2}\/\d{2}\/\d{4} \d{1,2}:\d{2} [AP]M$/);
+    const originalDate = await stamp.innerText();
+    await stamp.click();
+    await expect(workspace.getByRole("textbox")).toHaveCount(0);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("named-history.png"),
+    });
+    const heading = workspace.locator("[data-meeting-title]");
+    const editor = workspace.getByRole("textbox", { name: "Recording title" });
+    const dateY = (await stamp.boundingBox())!.y;
+    await heading.click();
+    await expect(editor).toHaveValue("Session");
+    await expect(editor).toHaveCSS("padding-top", "2px");
+    await expect(editor).toHaveCSS("padding-bottom", "2px");
+    expect((await stamp.boundingBox())!.y).toBe(dateY);
+    await editor.fill("Design review");
+    await expect(stamp).toBeVisible();
+    await expect(stamp).toHaveText(originalDate);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("rename.png"),
+    });
+    await meetingsTab.click();
+    await expect(heading).toHaveText("Design review");
+    await heading.click();
+    await editor.fill("Cancelled");
+    await editor.press("Escape");
+    await expect(heading).toHaveText("Design review");
     await expect(
       workspace.getByText(/normal dictation transcript/),
     ).toHaveCount(0);
 
-    await page.getByRole("button", { name: /^Transcriptions$/i }).click();
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    await expect(meetingsTab).toHaveAttribute("aria-pressed", "true");
+    await expect(heading).toHaveText("Design review");
+    await heading.click();
+    await editor.fill(" ");
+    await editor.press("Enter");
+    await expect(heading).toHaveText("");
+    await expect(stamp).toHaveText(originalDate);
+    await heading.click();
+    await editor.fill("Retitled");
+    await editor.press("Enter");
+    await expect(heading).toHaveText("Retitled");
+    await page.reload();
     await expect(
-      page.getByRole("heading", { name: "Transcriptions" }),
-    ).toBeVisible();
+      page.getByRole("button", { name: "History", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(meetingsTab).toHaveAttribute("aria-pressed", "true");
+    await expect(workspace.getByText(/raw meeting transcript/)).toBeVisible();
+    await page.getByRole("button", { name: /^Dictations$/i }).click();
     await expect(page.getByText("normal dictation transcript")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Dictations" })).toHaveCount(
+      0,
+    );
+    await expect(
+      page.getByRole("button", { name: "Open Recordings Folder" }),
+    ).toBeVisible();
     await expect(page.getByText(/Meeting summary/)).toHaveCount(0);
     await expect(page.getByText(/Showing latest/)).toHaveCount(0);
     await expect(page.getByTitle("Save transcription")).toHaveCount(0);
     const dictation = page.locator('[data-history-entry-id="8"]');
+    await expect(
+      dictation.getByText(/^\d{2}\/\d{2}\/\d{4} \d{1,2}:\d{2} [AP]M$/),
+    ).toBeVisible();
     await dictation.hover();
     await expect(dictation.getByTitle("Delete entry")).toBeEnabled();
     await page.screenshot({
@@ -2647,6 +3410,12 @@ test.describe("full-system audio settings", () => {
     await dictation.getByTitle("Delete entry").press("Enter");
     await expect(dictation).toHaveCount(0);
     await expect(failed.getByTitle("Delete entry")).toBeFocused();
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "History", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(meetingsTab).toHaveAttribute("aria-pressed", "false");
+    await expect(dictation).toBeVisible();
   });
 
   test("active turns match a full scan for overlaps, gaps, boundaries and backward seeks", () => {
@@ -2672,7 +3441,7 @@ test.describe("full-system audio settings", () => {
   test("keeps playing saved audio when speech and video arrive, ignoring stale updates", async ({
     page,
   }, testInfo) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.historyEntries = [
       {
         id: 7,
@@ -2701,17 +3470,18 @@ test.describe("full-system audio settings", () => {
     };
     await installBrowserMocks(page, state);
     await page.goto("/");
-    await page.getByRole("button", { name: "History", exact: true }).click();
+    await openMeetingHistory(page);
     await expect(
       page.getByText(/Audio saved · Finishing transcript/),
     ).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("pending-history.png") });
     await page
-      .getByRole("button", { name: "Meeting recording" })
+      .getByRole("button", { name: "Recording", exact: true })
       .press("Enter");
-    await page.getByRole("button", { name: "Play recording" }).click();
-    const dialog = page.getByRole("dialog");
-    const audio = dialog.locator("audio");
+    const detail = page.locator(
+      "section[aria-labelledby=raw-transcript-title]",
+    );
+    const audio = detail.locator("audio");
     await audio.evaluate(async (media: HTMLAudioElement) => {
       media.currentTime = 1;
       await media.play();
@@ -2755,18 +3525,19 @@ test.describe("full-system audio settings", () => {
       return calls;
     });
     expect(detailCalls).toBe(2);
-    await expect(
-      dialog.getByText(/Summary interrupted. Audio saved./),
-    ).toBeVisible();
+    await expect(detail.getByText("Welcome.")).toBeVisible();
+    await expect(detail.getByText("Full transcript")).toHaveCount(0);
     await page.evaluate(() => window.__releaseHistoryDetail?.());
     await expect(audio).toHaveJSProperty("paused", false);
     expect(
       await audio.evaluate((el: HTMLAudioElement) => el.currentTime),
     ).toBeGreaterThanOrEqual(1);
-    await expect(dialog.locator("video")).toHaveCount(0);
+    await expect(detail.locator("video")).toHaveCount(0);
     await expect(
-      dialog.getByRole("button", { name: "Close raw transcript" }),
-    ).toBeFocused();
+      detail.getByRole("button", {
+        name: "Copy raw transcript and video path",
+      }),
+    ).toBeVisible();
     await page.evaluate(() => {
       window.__testState.commandFailures = {
         get_meeting_playback: { error: "Temporary IPC error", transport: true },
@@ -2774,9 +3545,7 @@ test.describe("full-system audio settings", () => {
       window.__testState.historyEntries[0].meeting!.summary = "failed";
       window.__historyUpdated(7);
     });
-    await expect(
-      dialog.getByText(/Summary failed. Audio saved./),
-    ).toBeVisible();
+    await expect(detail.getByText(/Summary failed/)).toHaveCount(0);
     await expect(audio).toHaveJSProperty("paused", false);
     await audio.evaluate((el: HTMLAudioElement) => {
       window.__testState.commandFailures = {};
@@ -2792,22 +3561,20 @@ test.describe("full-system audio settings", () => {
       await audio.evaluate((el: HTMLAudioElement, t) => {
         el.currentTime = t;
       }, position);
-      await expect(dialog.locator('[aria-current="time"]')).toHaveCount(active);
+      await expect(detail.locator('[aria-current="time"]')).toHaveCount(active);
     }
     await page.screenshot({
       path: testInfo.outputPath("refreshed-playback.png"),
     });
-    await page.keyboard.press("Escape");
-    await page
-      .getByRole("button", { name: "Raw transcript and video" })
-      .click();
-    await expect(dialog.locator("video")).toHaveJSProperty("duration", 6);
+    await page.getByRole("button", { name: "Back to history" }).click();
+    await page.getByRole("button", { name: /Welcome/ }).click();
+    await expect(detail.locator("video")).toHaveJSProperty("duration", 6);
     await page.evaluate(() => {
       window.__testState.historyEntries = [];
       window.__historyUpdated(7);
     });
-    await expect(dialog).toHaveCount(0);
-    await expect(page.getByText("No meetings yet.")).toBeVisible();
+    await expect(detail).toHaveCount(0);
+    await expect(page.getByText("No recordings yet.")).toBeVisible();
   });
 
   for (const [reason, change] of [
@@ -2816,7 +3583,7 @@ test.describe("full-system audio settings", () => {
     ["different source", { recording_source: "dictation" }],
   ] as const) {
     test(`rejects meeting copy for a ${reason}`, async ({ page }) => {
-      const state = createTestState(false, true);
+      const state = createTestState();
       state.historyEntries = [
         {
           id: 1,
@@ -2832,7 +3599,7 @@ test.describe("full-system audio settings", () => {
       ];
       await installBrowserMocks(page, state);
       await page.goto("/");
-      await page.getByRole("button", { name: "History", exact: true }).click();
+      await openMeetingHistory(page);
       const copy = page.getByTitle("Copy raw transcript");
       await expect(copy).toBeEnabled();
       await page.evaluate((change) => {
@@ -2847,7 +3614,7 @@ test.describe("full-system audio settings", () => {
   test("copies full text beyond the preview and rejects late details after deletion", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     const text = "Review ".repeat(80) + "Complete.";
     state.historyEntries = [
       "full_system_audio",
@@ -2866,7 +3633,7 @@ test.describe("full-system audio settings", () => {
     }));
     await installBrowserMocks(page, state);
     await page.goto("/");
-    await page.getByRole("button", { name: "History", exact: true }).click();
+    await openMeetingHistory(page);
     const row = page.locator('[data-history-entry-id="1"]');
     await expect(row).toBeVisible();
     await expect(row).not.toContainText("Complete.");
@@ -2885,17 +3652,17 @@ test.describe("full-system audio settings", () => {
       page.getByRole("button", { name: "Other meeting" }),
     ).toBeFocused();
     await page.evaluate(() => window.__releaseHistoryDetail?.());
-    await page.getByRole("button", { name: "Transcriptions" }).click();
+    await page.getByRole("button", { name: "Dictations" }).click();
     await page
       .getByRole("button", { name: /Review .*Complete/ })
       .press("Enter");
     await expect.poll(copies).toEqual([text, text]);
   });
 
-  test("does not cap Meetings history at the transcription preview limit", async ({
+  test("does not cap Recordings history at the transcription preview limit", async ({
     page,
   }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     state.historyEntries = Array.from({ length: 21 }, (_, index) => {
       const id = index + 1;
       return {
@@ -2914,18 +3681,18 @@ test.describe("full-system audio settings", () => {
 
     await page.goto("/");
 
-    const workspace = page.getByTestId("home-workspace");
-    await workspace.getByRole("button", { name: /^History$/i }).click();
+    const workspace = page.getByRole("main");
+    await openMeetingHistory(page);
 
     await expect(
-      workspace.getByRole("button", { name: "Meeting summary 21" }),
+      workspace.getByRole("button", { name: "raw meeting transcript 21" }),
     ).toBeVisible();
     const oldest = workspace.getByRole("button", {
-      name: "Meeting summary 1",
+      name: "raw meeting transcript 1",
       exact: true,
     });
     await workspace
-      .getByRole("button", { name: "Older meetings" })
+      .getByRole("button", { name: "Older recordings" })
       .press("Enter");
     await expect(oldest).toBeVisible();
     await expect(oldest).toBeFocused();
@@ -2935,45 +3702,77 @@ test.describe("full-system audio settings", () => {
     await back.press("Enter");
     await expect(oldest).toBeFocused();
     await workspace
-      .getByRole("button", { name: "Newer meetings" })
+      .getByRole("button", { name: "Newer recordings" })
       .press("Enter");
     await expect(
-      workspace.getByRole("button", { name: "Meeting summary 21" }),
+      workspace.getByRole("button", { name: "raw meeting transcript 21" }),
     ).toBeFocused();
     await expect(workspace.getByText(/Showing latest/)).toHaveCount(0);
   });
 
-  test("shows the supported toggle and reveals the dedicated shortcut without changing transcribe", async ({
+  test("Record comes first and Settings always shows the recording shortcut without requesting access", async ({
     page,
-  }) => {
-    await installBrowserMocks(page, createTestState(false, true));
-
+  }, testInfo) => {
+    const state = createTestState();
+    state.meetingDisplays = [];
+    state.settings.debug_mode = true;
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 920, height: 760 });
     await page.goto("/");
-    await page.getByRole("button", { name: /Settings/i }).click();
-
-    const toggle = page.getByTestId("record-full-system-audio-toggle");
-    await expect(toggle).toBeVisible();
-    await expect(toggle).toBeEnabled();
-    await expect(page.getByText("Enable Meetings")).toBeVisible();
-    await expect(page.getByText("Transcribe Shortcut")).toBeVisible();
-    await expect(page.getByText("Meeting Recording Shortcut")).toHaveCount(0);
-    await expect(page.getByText("Full-System Recording Shortcut")).toHaveCount(
-      0,
+    const nav = page.getByRole("navigation");
+    await expect(nav.getByRole("button")).toHaveText([
+      "Record",
+      "Settings",
+      "Models",
+      "API Keys",
+      "Files",
+      "History",
+    ]);
+    await expect(nav.getByRole("button").first()).toHaveAttribute(
+      "aria-current",
+      "page",
     );
-    await expect(page.getByText("Ctrl + fn")).toHaveCount(0);
-
-    await page
-      .locator('label:has([data-testid="record-full-system-audio-toggle"])')
-      .click();
-
-    await expect(toggle).toBeChecked();
-    await expect(page.getByText("Meeting Recording Shortcut")).toBeVisible();
-    await expect(page.getByText("Ctrl + fn")).toBeVisible();
-    await expect(page.getByText("Transcribe Shortcut")).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Record", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("switch", { name: "Record screen" }),
+    ).not.toBeChecked();
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("record.png"),
+    });
+    await nav.getByRole("button", { name: "Settings" }).click();
+    await expect(
+      page.getByTestId("record-full-system-audio-toggle"),
+    ).toHaveCount(0);
+    const main = page.getByRole("main");
+    await expect(main).not.toContainText(/Meetings|Normal Transcription/);
+    await expect(
+      main.getByText("Dictation Shortcut", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      main.getByText("Recording Shortcut", { exact: true }),
+    ).toBeVisible();
+    await expect(main.getByText("Ctrl + fn")).toBeVisible();
+    await expect(main.getByText("Dictation Limit")).toBeVisible();
+    await expect(main.getByText("Auto-Delete Dictations")).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    expect(
+      await page.evaluate(() =>
+        window.__testState.invokedCommands.filter(({ cmd }) =>
+          /full_system_audio|meeting_displays/.test(cmd),
+        ),
+      ),
+    ).toEqual([]);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("record-settings.png"),
+    });
   });
 
   test("unlocks BYOK controls after five version taps", async ({ page }) => {
-    const state = createTestState(false, true);
+    const state = createTestState();
     await installBrowserMocks(page, state);
 
     await page.goto("/");
@@ -3010,22 +3809,42 @@ test.describe("full-system audio settings", () => {
     ).toBeVisible();
   });
 
-  test("keeps the toggle disabled when support is unavailable and leaves transcribe visible", async ({
+  test("Record can retry after a denied first start without enabling a setting", async ({
     page,
-  }) => {
-    await installBrowserMocks(page, createTestState(false, false));
-
+  }, testInfo) => {
+    const state = createTestState();
+    const error =
+      "Allow Screen Recording for Uttr in System Settings, then try again.";
+    state.commandFailures = { start_full_system_audio_session: { error } };
+    await installBrowserMocks(page, state);
     await page.goto("/");
-    await page.getByRole("button", { name: /Settings/i }).click();
-
-    const toggle = page.getByTestId("record-full-system-audio-toggle");
-    await expect(toggle).toBeVisible();
-    await expect(toggle).toBeDisabled();
-    await expect(page.getByText("Enable Meetings")).toBeVisible();
-    await expect(
-      page.getByText("This feature is available only on macOS 13 or later."),
-    ).toBeVisible();
-    await expect(page.getByText("Transcribe Shortcut")).toBeVisible();
-    await expect(page.getByText("Ctrl + fn")).toHaveCount(0);
+    const start = page.getByRole("button", { name: "Start", exact: true });
+    await start.click();
+    await expect(page.getByText(error)).toBeVisible();
+    await expect(start).toBeEnabled();
+    expect(
+      await page.evaluate(
+        () => window.__testState.startedFullSystemAudioSessions,
+      ),
+    ).toBe(0);
+    await page.screenshot({
+      animations: "disabled",
+      path: testInfo.outputPath("record-denied.png"),
+    });
+    await page.evaluate(() => {
+      window.__testState.commandFailures = {};
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(
+      await page.evaluate(
+        () => window.__testState.startedFullSystemAudioSessions,
+      ),
+    ).toBe(0);
+    await start.click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.__testState.startedFullSystemAudioSessions),
+      )
+      .toBe(1);
   });
 });

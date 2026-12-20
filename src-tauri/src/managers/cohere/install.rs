@@ -31,6 +31,13 @@ struct Asset {
 struct Manifest {
     python: Asset,
     wheels: Vec<Asset>,
+    #[serde(flatten)]
+    full: Weights,
+    nano: Weights,
+}
+
+#[derive(Deserialize)]
+struct Weights {
     revision: String,
     weights: Vec<Asset>,
 }
@@ -39,25 +46,57 @@ static ASSETS: Lazy<Manifest> = Lazy::new(|| {
     serde_json::from_str(include_str!("assets.json")).expect("invalid Cohere asset manifest")
 });
 
-pub(crate) fn size_bytes() -> u64 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Variant {
+    Full,
+    Nano,
+}
+
+impl Variant {
+    pub(crate) fn for_id(id: &str) -> Option<Self> {
+        use crate::managers::model::{COHERE_MODEL_ID, COHERE_NANO_MODEL_ID};
+        match id {
+            COHERE_MODEL_ID => Some(Self::Full),
+            COHERE_NANO_MODEL_ID => Some(Self::Nano),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn managed(self) -> &'static str {
+        match self {
+            Self::Full => MANAGED,
+            Self::Nano => "cohere-transcribe-2.0-nano-8bit-mlx",
+        }
+    }
+
+    fn assets(self) -> &'static Weights {
+        match self {
+            Self::Full => &ASSETS.full,
+            Self::Nano => &ASSETS.nano,
+        }
+    }
+}
+
+pub(crate) fn size_bytes(variant: Variant) -> u64 {
     ASSETS.python.size
         + ASSETS
             .wheels
             .iter()
-            .chain(&ASSETS.weights)
+            .chain(&variant.assets().weights)
             .map(|a| a.size)
             .sum::<u64>()
 }
 
-pub(crate) fn weights_url() -> String {
+pub(crate) fn weights_url(variant: Variant) -> String {
     format!(
-        "https://huggingface.co/mlx-community/{DIRECTORY}/resolve/{}/",
-        ASSETS.revision
+        "https://huggingface.co/mlx-community/{}/resolve/{}/",
+        variant.managed().trim_end_matches("-mlx"),
+        variant.assets().revision
     )
 }
 
-fn complete_weights(dir: &Path) -> bool {
-    ASSETS.weights.iter().all(|a| {
+fn complete_weights(variant: Variant, dir: &Path) -> bool {
+    variant.assets().weights.iter().all(|a| {
         dir.join(&a.url)
             .metadata()
             .is_ok_and(|m| m.is_file() && m.len() == a.size)
@@ -72,23 +111,26 @@ pub(crate) struct Installation {
     pub weights: PathBuf,
 }
 
-pub(crate) fn paths(app: &Path) -> Option<Installation> {
+pub(crate) fn paths(variant: Variant, app: &Path) -> Option<Installation> {
     let models = app.join("models");
-    let managed = models.join(MANAGED);
+    let managed = models.join(variant.managed());
     if managed.join(PYTHON).is_file()
         && managed.join("python").join(MLX_MODULE).is_file()
-        && complete_weights(&managed.join("weights"))
+        && complete_weights(variant, &managed.join("weights"))
     {
         return Some(Installation {
-            directory: MANAGED,
+            directory: variant.managed(),
             python: managed.join(PYTHON),
             weights: managed.join("weights"),
         });
     }
+    if variant != Variant::Full {
+        return None;
+    }
     let legacy = app.join(LEGACY_RUNTIME);
     if legacy.join("bin/python").is_file()
         && legacy.join(MLX_MODULE).is_file()
-        && complete_weights(&models.join(DIRECTORY))
+        && complete_weights(variant, &models.join(DIRECTORY))
     {
         return Some(Installation {
             directory: DIRECTORY,
@@ -170,7 +212,7 @@ fn wheel_path(staging: &Path, asset: &Asset) -> PathBuf {
         .join(asset.url.rsplit('/').next().unwrap())
 }
 
-async fn fetch(staging: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
+async fn fetch(variant: Variant, staging: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(20))
@@ -189,11 +231,11 @@ async fn fetch(staging: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
             .iter()
             .map(|a| (a, wheel_path(staging, a), a.url.clone())),
     )
-    .chain(ASSETS.weights.iter().map(|a| {
+    .chain(variant.assets().weights.iter().map(|a| {
         (
             a,
             staging.join("weights").join(&a.url),
-            format!("{}{}", weights_url(), a.url),
+            format!("{}{}", weights_url(variant), a.url),
         )
     }));
     for (asset, path, url) in assets {
@@ -224,13 +266,13 @@ async fn fetch(staging: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
     Ok(())
 }
 
-fn unpack(staging: &Path, target: &Path) -> Result<()> {
+fn unpack(variant: Variant, staging: &Path, target: &Path) -> Result<()> {
     // Extract only after every file has passed its pinned SHA-256 check.
     verify(&staging.join("python.tar.gz"), &ASSETS.python)?;
     for wheel in &ASSETS.wheels {
         verify(&wheel_path(staging, wheel), wheel)?;
     }
-    for weight in &ASSETS.weights {
+    for weight in &variant.assets().weights {
         verify(&staging.join("weights").join(&weight.url), weight)?;
     }
     let temp = tempfile::tempdir_in(staging)?;
@@ -278,16 +320,17 @@ fn unpack(staging: &Path, target: &Path) -> Result<()> {
 }
 
 pub(crate) async fn install(
+    variant: Variant,
     models: &Path,
     cancel: &AtomicBool,
     progress: impl FnMut(u64),
     extracting: impl FnOnce(),
 ) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
-    let staging = models.join(format!("{MANAGED}.installing"));
-    let target = models.join(MANAGED);
+    let staging = models.join(format!("{}.installing", variant.managed()));
+    let target = models.join(variant.managed());
     tokio::select! {
-        result = fetch(&staging, progress) => result?,
+        result = fetch(variant, &staging, progress) => result?,
         _ = async {
             while !cancel.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -296,7 +339,7 @@ pub(crate) async fn install(
     }
     ensure!(!cancel.load(Ordering::Relaxed), "Download cancelled");
     extracting();
-    tauri::async_runtime::spawn_blocking(move || unpack(&staging, &target)).await?
+    tauri::async_runtime::spawn_blocking(move || unpack(variant, &staging, &target)).await?
 }
 
 #[cfg(test)]
@@ -313,6 +356,7 @@ mod tests {
         fs::create_dir_all(partial.parent().unwrap()).unwrap();
         fs::write(&partial, b"partial").unwrap();
         let error = tauri::async_runtime::block_on(install(
+            Variant::Full,
             &models,
             &AtomicBool::new(true),
             |_| panic!("should not download"),
@@ -337,30 +381,45 @@ mod tests {
         assert!(verify(&file, &ASSETS.python).is_err());
         assert!(!file.exists());
         File::create(&file).unwrap();
-        assert!(paths(dir.path()).is_none());
-        for a in &ASSETS.weights {
+        assert!(paths(Variant::Full, dir.path()).is_none());
+        for a in &ASSETS.full.weights {
             let file = root.join("weights").join(&a.url);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             File::create(file).unwrap().set_len(a.size).unwrap();
         }
-        assert!(paths(dir.path()).is_none());
+        assert!(paths(Variant::Full, dir.path()).is_none());
         let module = root.join("python").join(MLX_MODULE);
         fs::create_dir_all(module.parent().unwrap()).unwrap();
         File::create(module).unwrap();
-        assert_eq!(paths(dir.path()).unwrap().python, root.join(PYTHON));
+        assert!(paths(Variant::Nano, dir.path()).is_none());
+        assert_eq!(
+            paths(Variant::Full, dir.path()).unwrap().python,
+            root.join(PYTHON)
+        );
         fs::remove_file(root.join("weights/alignment_tokenizer/tokenizer.json")).unwrap();
-        assert!(paths(dir.path()).is_none());
+        assert!(paths(Variant::Full, dir.path()).is_none());
     }
 
     #[test]
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[ignore = "downloads the pinned Cohere runtime and model into an isolated test directory"]
     fn cohere_download_and_load() {
+        download_and_load(Variant::Full);
+    }
+
+    #[test]
+    #[ignore = "downloads the pinned Nano runtime and model into an isolated test directory"]
+    fn cohere_nano_download_and_load() {
+        download_and_load(Variant::Nano);
+    }
+
+    fn download_and_load(variant: Variant) {
         let app = PathBuf::from(std::env::var_os("UTTR_COHERE_TEST_DIR").unwrap());
         assert!(super::super::supported());
-        assert!(!app.join("models").join(MANAGED).exists());
+        assert!(!app.join("models").join(variant.managed()).exists());
         let mut last = 0;
         tauri::async_runtime::block_on(install(
+            variant,
             &app.join("models"),
             &AtomicBool::new(false),
             |bytes| {
@@ -374,9 +433,9 @@ mod tests {
         ))
         .unwrap();
         eprintln!("Installed");
-        assert_eq!(last, size_bytes());
-        assert_eq!(paths(&app).unwrap().directory, MANAGED);
-        super::super::CohereEngine::load(app)
+        assert_eq!(last, size_bytes(variant));
+        assert_eq!(paths(variant, &app).unwrap().directory, variant.managed());
+        super::super::CohereEngine::load(app, variant)
             .unwrap()
             .warm_up()
             .unwrap();
