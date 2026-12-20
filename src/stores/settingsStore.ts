@@ -158,7 +158,8 @@ const settingUpdaters: {
   custom_words: (value) => commands.updateCustomWords(value as string[]),
   custom_vocabulary_terms: (value) =>
     commands.updateCustomVocabularyTerms(value as string[]),
-  codex_enabled: (value) => commands.changeCodexEnabledSetting(value as boolean),
+  codex_enabled: (value) =>
+    commands.changeCodexEnabledSetting(value as boolean),
   edit_mode_enabled: (value) =>
     commands.changeEditModeEnabledSetting(value as boolean),
   word_correction_threshold: (value) =>

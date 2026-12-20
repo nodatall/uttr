@@ -416,10 +416,7 @@ export const useModelStore = create<ModelsStore>()(
 
         set({ initialized: true });
         const state = get();
-        if (
-          state.currentModel.trim() &&
-          !isCohereModel(state.currentModel)
-        ) {
+        if (state.currentModel.trim() && !isCohereModel(state.currentModel)) {
           void state.prefetchModel(BACKGROUND_PARAKEET_MODEL_ID);
         }
       })().finally(() => {
