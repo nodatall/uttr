@@ -1,7 +1,134 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><title>Uttr · Iris to aqua</title>
-<style>
-*{box-sizing:border-box}body{background:#171819;color:#edf0f3;font:14px/20px Inter,system-ui;margin:auto;max-width:920px;--accent:linear-gradient(110deg,#a09aff,#52e9f2)}header,section,aside,div{display:flex;align-items:center;gap:12px}header{height:54px;border-bottom:1px solid #323436;padding:0 20px;font-size:13px}small,header span{color:#b1b7be;font-size:13px}main{display:grid;grid-template-columns:213px 1fr}aside{border-right:1px solid #323436;padding:20px 13px;flex-direction:column;align-items:stretch;min-height:620px;gap:4px}article{padding:28px 30px}h1{font-size:16px;margin:0 0 24px;font-weight:500}div,section{border-radius:6px;padding:8px 12px}section{background:#1d1e20;padding:11px 15px;margin:9px 0}b{font-size:12px;padding:2px 9px;background:var(--accent);border-radius:5px;color:#101b22}i,kbd{font:12px/18px system-ui;color:#b1b7be;border:1px solid #323436;padding:2px 6px;border-radius:4px}b,header span,section small{margin-left:auto}.on{background:#27292b}footer{margin-top:auto;font-size:13px;padding:10px}button{background:linear-gradient(#171819,#171819) padding-box,var(--accent) border-box;border:1px solid transparent;color:inherit;border-radius:5px;padding:8px 15px}
-</style>
-<header>Uttr <span>Copy latest transcript</span><kbd>⌘</kbd><kbd>fn</kbd> Quit</header>
-<main><aside><div>Settings</div><div class="on">Models</div><div>API Keys</div><div>Meetings</div><div>Files</div><div>Transcriptions</div><footer>Manage subscription<br><br>Check for updates</footer></aside>
-<article><h1>Transcription Models</h1><small>Local Models</small><section class="on">Cohere Transcribe 2 <i>Local</i><b>✓ Active</b></section><section>Parakeet V3 <i>Local</i><small>Delete</small></section><br><small>Available to Download</small><section>Moonshine Base <i>Local</i><small>Download 58.0 MB</small></section><br><small>Cloud Models</small><section>Groq Whisper Large V3 <i>Cloud</i></section><section>Soniox STT v6 Live <i>Cloud</i></section></article></main></html>
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><title>Uttr · Iris to aqua</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      background: #171819;
+      color: #edf0f3;
+      font:
+        14px/20px Inter,
+        system-ui;
+      margin: auto;
+      max-width: 920px;
+      --accent: linear-gradient(110deg, #a09aff, #52e9f2);
+    }
+    header,
+    section,
+    aside,
+    div {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    header {
+      height: 54px;
+      border-bottom: 1px solid #323436;
+      padding: 0 20px;
+      font-size: 13px;
+    }
+    small,
+    header span {
+      color: #b1b7be;
+      font-size: 13px;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 213px 1fr;
+    }
+    aside {
+      border-right: 1px solid #323436;
+      padding: 20px 13px;
+      flex-direction: column;
+      align-items: stretch;
+      min-height: 620px;
+      gap: 4px;
+    }
+    article {
+      padding: 28px 30px;
+    }
+    h1 {
+      font-size: 16px;
+      margin: 0 0 24px;
+      font-weight: 500;
+    }
+    div,
+    section {
+      border-radius: 6px;
+      padding: 8px 12px;
+    }
+    section {
+      background: #1d1e20;
+      padding: 11px 15px;
+      margin: 9px 0;
+    }
+    b {
+      font-size: 12px;
+      padding: 2px 9px;
+      background: var(--accent);
+      border-radius: 5px;
+      color: #101b22;
+    }
+    i,
+    kbd {
+      font: 12px/18px system-ui;
+      color: #b1b7be;
+      border: 1px solid #323436;
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+    b,
+    header span,
+    section small {
+      margin-left: auto;
+    }
+    .on {
+      background: #27292b;
+    }
+    footer {
+      margin-top: auto;
+      font-size: 13px;
+      padding: 10px;
+    }
+    button {
+      background:
+        linear-gradient(#171819, #171819) padding-box,
+        var(--accent) border-box;
+      border: 1px solid transparent;
+      color: inherit;
+      border-radius: 5px;
+      padding: 8px 15px;
+    }
+  </style>
+  <header>
+    Uttr <span>Copy latest transcript</span><kbd>⌘</kbd><kbd>fn</kbd> Quit
+  </header>
+  <main>
+    <aside>
+      <div>Settings</div>
+      <div class="on">Models</div>
+      <div>API Keys</div>
+      <div>Meetings</div>
+      <div>Files</div>
+      <div>Transcriptions</div>
+      <footer>Manage subscription<br /><br />Check for updates</footer>
+    </aside>
+    <article>
+      <h1>Transcription Models</h1>
+      <small>Local Models</small>
+      <section class="on">
+        Cohere Transcribe 2 <i>Local</i><b>✓ Active</b>
+      </section>
+      <section>Parakeet V3 <i>Local</i><small>Delete</small></section>
+      <br /><small>Available to Download</small>
+      <section>
+        Moonshine Base <i>Local</i><small>Download 58.0 MB</small>
+      </section>
+      <br /><small>Cloud Models</small>
+      <section>Groq Whisper Large V3 <i>Cloud</i></section>
+      <section>Soniox STT v6 Live <i>Cloud</i></section>
+    </article>
+  </main>
+</html>
