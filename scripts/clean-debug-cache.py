@@ -46,10 +46,17 @@ def prune(root, limit_kib=20 * 1024 * 1024):
         if not paths:
             return
         sizes = subprocess.check_output(["du", "-sk", *paths], text=True)
-        kib = sum(int(line.split()[0]) for line in sizes.splitlines())
-        if kib < limit_kib:
+        sizes_kib = dict(zip(paths, (int(line.split()[0]) for line in sizes.splitlines())))
+        total_kib = sum(sizes_kib.values())
+        incremental = debug / "incremental"
+        incremental_bytes = sizes_kib.get(incremental, 0) * 1024
+        if total_kib >= limit_kib:
+            print(f"Uttr: clearing {total_kib / 1024**2:.1f} GiB of debug cache before rebuilding.")
+        elif incremental_bytes >= 1_000_000_000:
+            print(f"Uttr: clearing {incremental_bytes / 1e9:.2f} GB of incremental cache.")
+            paths = [incremental]
+        else:
             return
-        print(f"Uttr: clearing {kib / 1024**2:.1f} GiB of debug cache before rebuilding.")
         for folder in paths:
             shutil.rmtree(folder)
 

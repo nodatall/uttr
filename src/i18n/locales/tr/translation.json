@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "Kaydet",
     "files": "Files",
     "settings": "Settings"
   },
@@ -204,7 +204,7 @@
         "pressKeys": "Tuşlara basın...",
         "bindings": {
           "transcribe": {
-            "name": "Transkripsiyon Kısayolu",
+            "name": "Dikte kısayolu",
             "description": "Sesinizi kaydetmek ve metne dönüştürmek için klavye kısayolu."
           },
           "edit_mode": {
@@ -220,8 +220,8 @@
             "description": "İsteğe bağlı: Yapay zeka son işlemeyi açıp kapatan özel bir kısayol."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "Kayıt kısayolu",
+            "description": "Sistem sesini ve mikrofonu kaydetmeye başlayın veya kaydı durdurun."
           }
         },
         "errors": {
@@ -268,16 +268,6 @@
       "volume": {
         "title": "Ses Seviyesi",
         "description": "Sesli geri bildirimlerin ses seviyesini ayarlayın"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -286,7 +276,7 @@
         "app": "Uygulama",
         "output": "Çıktı",
         "transcription": "Transkripsiyon",
-        "history": "Geçmiş",
+        "history": "Dikteler",
         "experimental": "Deneysel"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "Kayıt silinemedi. Lütfen tekrar deneyin.",
       "eyebrow": "Arşiv",
       "showingLatest": "En son {{count}} kayıt gösteriliyor (eski kayıtlar hâlâ saklanır).",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "Dikteler",
+      "sessions": "Kayıtlar",
+      "openSession": "Kaydı aç",
+      "emptySessions": "Henüz kayıt yok.",
+      "emptyDictations": "Henüz dikte yok."
     },
     "debug": {
       "title": "Hata Ayıklama",
@@ -488,15 +478,15 @@
         "description": "Özel kelime düzeltmeleri için hassasiyet"
       },
       "historyLimit": {
-        "title": "Geçmiş Limiti",
+        "title": "Dikte sınırı",
         "description": "Saklanacak maksimum geçmiş kaydı sayısı",
         "entries": "kayıt"
       },
       "recordingRetention": {
-        "title": "Kayıtları Otomatik Sil",
+        "title": "Dikteleri otomatik sil",
         "description": "Alan tasarrufu için eski kayıtları otomatik olarak siler",
         "never": "Asla",
-        "preserveLimit": "Son {{count}} kaydı tut",
+        "preserveLimit": "Son {{count}} dikteyi sakla",
         "days3": "3 gün sonra",
         "weeks2": "2 hafta sonra",
         "months3": "3 ay sonra",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "Dil modelleri",
       "eyebrow": "Bulut erişimi",
       "title": "API Anahtarları",
       "description": "Transkripsiyon ve son işlem için kullanılan bulut sağlayıcılarının API anahtarlarını yönetin.",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "Kayıt başlığı",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "Başlık ve özet oluşturuluyor…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

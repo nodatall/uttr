@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "녹음",
     "files": "Files",
     "settings": "Settings"
   },
@@ -180,7 +180,7 @@
         "pressKeys": "키를 눌러주세요...",
         "bindings": {
           "transcribe": {
-            "name": "음성 텍스트 변환 단축키",
+            "name": "받아쓰기 단축키",
             "description": "음성을 녹음하고 테스트로 변환하는 키보드 단축키입니다."
           },
           "edit_mode": {
@@ -196,8 +196,8 @@
             "description": "선택 사항: AI 후처리를 켜거나 끄는 전용 단축키입니다."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "녹음 단축키",
+            "description": "시스템 오디오와 마이크 녹음을 시작하거나 중지합니다."
           }
         },
         "errors": {
@@ -244,16 +244,6 @@
       "volume": {
         "title": "볼륨",
         "description": "오디오 피드백 사운드의 볼륨 조절"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "models": {
@@ -286,7 +276,7 @@
         "app": "앱",
         "output": "출력",
         "transcription": "전사",
-        "history": "히스토리",
+        "history": "받아쓰기",
         "experimental": "실험적"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "항목 삭제에 실패했습니다. 다시 시도해주세요.",
       "eyebrow": "아카이브",
       "showingLatest": "최신 {{count}}개 항목을 표시합니다(이전 항목도 계속 저장됩니다).",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "받아쓰기",
+      "sessions": "녹음 목록",
+      "openSession": "녹음 열기",
+      "emptySessions": "아직 녹음이 없습니다.",
+      "emptyDictations": "아직 받아쓰기 기록이 없습니다."
     },
     "debug": {
       "title": "디버그",
@@ -488,15 +478,15 @@
         "description": "사용자 정의 단어 수정의 민감도"
       },
       "historyLimit": {
-        "title": "히스토리 제한",
+        "title": "받아쓰기 저장 한도",
         "description": "보관할 최대 히스토리 항목 수",
         "entries": "항목"
       },
       "recordingRetention": {
-        "title": "녹음 자동 삭제",
+        "title": "받아쓰기 자동 삭제",
         "description": "공간을 절약하기 위해 오래된 녹음을 자동으로 삭제합니다",
         "never": "안 함",
-        "preserveLimit": "최근 {{count}}개 유지",
+        "preserveLimit": "최근 받아쓰기 {{count}}개 유지",
         "days3": "3일 후",
         "weeks2": "2주 후",
         "months3": "3개월 후",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "언어 모델",
       "eyebrow": "클라우드 액세스",
       "title": "API 키",
       "description": "전사와 후처리에 사용하는 클라우드 제공업체의 API 키를 관리합니다.",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "녹음 제목",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "제목과 요약 생성 중…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

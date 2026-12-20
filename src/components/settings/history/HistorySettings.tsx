@@ -2,7 +2,17 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { AudioPlayer } from "../../ui/AudioPlayer";
 import { Button } from "../../ui/Button";
-import { Copy, Check, Trash2, FolderOpen, Video } from "lucide-react";
+import { MeetingContent } from "../../workspace/HomeWorkspace";
+import {
+  ArrowLeft,
+  AudioLines,
+  Copy,
+  Check,
+  Trash2,
+  FolderOpen,
+  Video,
+  Mic,
+} from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { readFile } from "@tauri-apps/plugin-fs";
@@ -12,6 +22,7 @@ import {
   type HistoryCursor,
   type MeetingPage,
 } from "@/bindings";
+import { MeetingTitle } from "./MeetingTitle";
 import { MeetingProgress } from "./MeetingProgress";
 import { meetingCopyLabel, meetingCopyText } from "./meetingCopy";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -62,26 +73,110 @@ const openRecordingsFolder = async () => {
   }
 };
 
+const HISTORY_TAB = "uttr.history.tab";
+
 interface HistorySettingsProps {
-  onReady?: () => void;
   focusRequest?: { entryId: number | null; token: number } | null;
-  onOpenSessionEntry?: (entry: HistoryPreview) => void;
-  reviewing?: boolean;
-  mode: "dictations" | "meetings";
-  compact?: boolean;
 }
 
 export const HistorySettings: React.FC<HistorySettingsProps> = ({
-  onReady,
   focusRequest,
-  onOpenSessionEntry,
+}) => {
+  const { t } = useTranslation();
+  const [meetings, setMeetings] = useState(() => {
+    if (focusRequest) return false;
+    try {
+      return localStorage.getItem(HISTORY_TAB) === "meetings";
+    } catch {
+      return false;
+    }
+  });
+  const selectTab = (showMeetings: boolean) => {
+    setMeetings(showMeetings);
+    try {
+      localStorage.setItem(
+        HISTORY_TAB,
+        showMeetings ? "meetings" : "transcriptions",
+      );
+    } catch {
+      // Still allow switching tabs when webview storage is unavailable.
+    }
+  };
+  const [preview, setPreview] = useState<HistoryPreview | null>(null);
+  const back = useCallback(() => setPreview(null), []);
+  const backLabel = t("workspace.home.backToHistory", {
+    defaultValue: "Back to history",
+  });
+  const recordingsLabel = t("settings.history.sessions");
+  return (
+    <div className="mx-auto w-full max-w-5xl space-y-5">
+      {preview ? (
+        <>
+          <div className="flex items-center gap-2">
+            <h1 className="page-title">{recordingsLabel}</h1>
+            <button
+              type="button"
+              autoFocus
+              onClick={back}
+              title={backLabel}
+              aria-label={backLabel}
+              className="grid size-7 cursor-pointer place-items-center rounded-md text-mid-gray hover:bg-white/5 hover:text-text"
+            >
+              <ArrowLeft className="size-4" />
+            </button>
+          </div>
+          <MeetingContent preview={preview} onMissing={back} />
+        </>
+      ) : (
+        <div className="meeting-actions flex flex-wrap items-center justify-between gap-3">
+          <fieldset className="flex min-w-0 overflow-hidden rounded-lg bg-(--field)">
+            <legend className="sr-only">{t("sidebar.history")}</legend>
+            <button
+              type="button"
+              aria-pressed={meetings}
+              onClick={() => selectTab(true)}
+            >
+              <Mic className="size-4" />
+              {recordingsLabel}
+            </button>
+            <button
+              type="button"
+              aria-pressed={!meetings}
+              onClick={() => selectTab(false)}
+            >
+              <AudioLines className="size-4" />
+              {t("settings.history.dictations")}
+            </button>
+          </fieldset>
+          {!meetings && (
+            <OpenRecordingsButton
+              onClick={openRecordingsFolder}
+              label={t("settings.history.openFolder")}
+            />
+          )}
+        </div>
+      )}
+      <HistoryList
+        key={meetings ? "meetings" : "dictations"}
+        reviewing={!!preview}
+        focusRequest={meetings ? null : focusRequest}
+        onOpenSessionEntry={meetings ? setPreview : undefined}
+      />
+    </div>
+  );
+};
+
+const HistoryList = ({
+  focusRequest,
   reviewing,
-  mode,
-  compact,
+  onOpenSessionEntry,
+}: HistorySettingsProps & {
+  reviewing: boolean;
+  onOpenSessionEntry?: (entry: HistoryPreview) => void;
 }) => {
   const { t } = useTranslation();
   const osType = useOsType();
-  const meetingsAreActive = mode === "meetings";
+  const meetingsAreActive = !!onOpenSessionEntry;
   const [page, setPage] = useState<MeetingPage | null>(null);
   const [failed, setFailed] = useState(false);
   const [cursors, setCursors] = useState<HistoryCursor[]>([]);
@@ -95,16 +190,13 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
   const loading = !page && !failed;
   const visibleEntries = page?.entries ?? [];
   const focusedEntryId = focusRequest?.entryId ?? null;
-  const containerClass = compact
-    ? "w-full space-y-4"
-    : "mx-auto w-full max-w-3xl space-y-5";
-  const titleLabel = meetingsAreActive
-    ? t("settings.history.meetingsTitle", { defaultValue: "Past meetings" })
-    : t("settings.history.title", { defaultValue: "Transcriptions" });
+  const containerClass = "w-full space-y-4";
   const emptyLabel = meetingsAreActive
-    ? t("settings.history.emptySessions", { defaultValue: "No meetings yet." })
+    ? t("settings.history.emptySessions", {
+        defaultValue: "No recordings yet.",
+      })
     : t("settings.history.emptyDictations", {
-        defaultValue: "No transcriptions yet.",
+        defaultValue: "No dictations yet.",
       });
 
   const load = useCallback(async () => {
@@ -159,7 +251,7 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
   };
 
   useEffect(() => {
-    if (reviewing || onReady || !page || restoreFocus.current === null) return;
+    if (reviewing || !page || restoreFocus.current === null) return;
     const id = restoreFocus.current;
     restoreFocus.current = null;
     const row =
@@ -167,10 +259,10 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
     if (row)
       document
         .querySelector<HTMLButtonElement>(
-          `[data-history-entry-id="${row.id}"] button:not(:disabled)`,
+          `[data-history-entry-id="${row.id}"] button:not(:disabled, [data-meeting-title])`,
         )
         ?.focus();
-  }, [page, onReady, reviewing]);
+  }, [page, reviewing]);
 
   useEffect(() => {
     if (focusedEntryId === null || loading) return;
@@ -252,17 +344,6 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
     [osType],
   );
 
-  useEffect(() => {
-    if (!onReady) return;
-    if (!loading) {
-      onReady();
-      return;
-    }
-    // Only show the loading panel if the read takes long enough to need feedback.
-    const timeout = window.setTimeout(onReady, 300);
-    return () => window.clearTimeout(timeout);
-  }, [loading, onReady]);
-
   if (reviewing) return null;
   if (failed)
     return (
@@ -279,17 +360,8 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
     );
   if (loading || !visibleEntries.length) {
     return (
-      <div className={containerClass}>
+      <div className={containerClass} data-page-loading={loading || undefined}>
         <div className="space-y-2">
-          {!compact && (
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <h1 className="page-title">{titleLabel}</h1>
-              <OpenRecordingsButton
-                onClick={openRecordingsFolder}
-                label={t("settings.history.openFolder")}
-              />
-            </div>
-          )}
           <div className="panel">
             <div className="px-4 py-6 text-center text-mid-gray">
               {loading ? t("settings.history.loading") : emptyLabel}
@@ -302,15 +374,6 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
 
   return (
     <div className={containerClass}>
-      {!compact && (
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <h1 className="page-title">{titleLabel}</h1>
-          <OpenRecordingsButton
-            onClick={openRecordingsFolder}
-            label={t("settings.history.openFolder")}
-          />
-        </div>
-      )}
       <div className="space-y-2">
         <div className="panel">
           <div className="divide-y divide-white/6">
@@ -342,14 +405,18 @@ export const HistorySettings: React.FC<HistorySettingsProps> = ({
               disabled={!cursor}
               onClick={() => goToPage(cursors.slice(0, -1))}
             >
-              {t("settings.history.newer", { defaultValue: "Newer meetings" })}
+              {t("settings.history.newer", {
+                defaultValue: "Newer recordings",
+              })}
             </Button>
             <Button
               variant="secondary"
               disabled={!page?.next}
               onClick={() => page?.next && goToPage([...cursors, page.next])}
             >
-              {t("settings.history.older", { defaultValue: "Older meetings" })}
+              {t("settings.history.older", {
+                defaultValue: "Older recordings",
+              })}
             </Button>
           </div>
         )}
@@ -390,7 +457,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
     formatHistoryPreviewText(displayText) ||
     (isSession
       ? t("settings.history.meetingRecording", {
-          defaultValue: "Meeting recording",
+          defaultValue: "Recording",
         })
       : "");
 
@@ -433,10 +500,22 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
           : ""
       }`}
     >
-      <div className="flex items-start justify-between gap-4 max-[580px]:flex-col max-[580px]:gap-1.5">
+      <div className="relative flex items-start justify-between gap-4 max-[580px]:flex-col max-[580px]:gap-1.5">
         <div className="min-w-0 space-y-2">
-          <p className="flex flex-wrap items-center gap-2 text-[13px] leading-5 font-medium tabular-nums">
-            {formattedDate}
+          <p
+            className={`flex flex-wrap items-center gap-2 leading-5 font-medium tabular-nums ${isSession ? "text-sm min-[581px]:pe-[72px]" : "text-[13px]"}`}
+          >
+            {isSession ? (
+              <>
+                <MeetingTitle id={entry.id} title={entry.meeting_title ?? ""} />
+                <span className="text-[13px] whitespace-nowrap font-normal text-mid-gray">
+                  {entry.meeting_title && "- "}
+                  <time>{formattedDate}</time>
+                </span>
+              </>
+            ) : (
+              formattedDate
+            )}
             {hasVideo && (
               <span role="img" aria-label={videoLabel} title={videoLabel}>
                 <Video className="h-4 w-4 text-logo-primary" />
@@ -444,6 +523,14 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
             )}
             <MeetingProgress status={entry.meeting} />
           </p>
+          {entry.meeting?.transcript === "ready" &&
+            entry.meeting.summary === "pending" && (
+              <p className="text-[13px] text-mid-gray" role="status">
+                {t("workspace.home.generatingRecap", {
+                  defaultValue: "Generating title and summary…",
+                })}
+              </p>
+            )}
           {!previewText ? (
             <p className="text-sm leading-[22px] text-(--soft-text) wrap-anywhere">
               {t("settings.history.failedDictation", {
@@ -460,13 +547,14 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
               title={
                 isSession
                   ? t("settings.history.openSession", {
-                      defaultValue: "Open meeting",
+                      defaultValue: "Open recording",
                     })
                   : t("settings.history.copyToClipboard")
               }
               style={{
                 display: "-webkit-box",
-                WebkitLineClamp: 3,
+                WebkitLineClamp:
+                  entry.meeting?.summary === "ready" ? undefined : 3,
                 WebkitBoxOrient: "vertical",
                 overflow: "hidden",
               }}
@@ -475,7 +563,9 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
             </button>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 max-[580px]:opacity-100">
+        <div
+          className={`flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 max-[580px]:opacity-100 ${isSession ? "min-[581px]:absolute min-[581px]:-top-1.5 min-[581px]:-end-1" : ""}`}
+        >
           <button
             type="button"
             onClick={handleCopyText}

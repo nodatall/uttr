@@ -3,7 +3,7 @@ import { subscribeWithSelector } from "zustand/middleware";
 import { produce } from "immer";
 import { listen } from "@tauri-apps/api/event";
 import { commands, type ModelInfo } from "@/bindings";
-import { COHERE_MODEL_ID } from "@/lib/constants/models";
+import { isCohereModel } from "@/lib/constants/models";
 
 interface DownloadProgress {
   model_id: string;
@@ -256,7 +256,7 @@ export const useModelStore = create<ModelsStore>()(
         const result = await commands.cancelDownload(modelId);
         if (result.status === "ok") {
           // Wait for the installer to release its staging directory.
-          if (modelId === COHERE_MODEL_ID) return true;
+          if (isCohereModel(modelId)) return true;
           set(
             produce((state) => {
               clearDownloadState(state, modelId);
@@ -416,10 +416,7 @@ export const useModelStore = create<ModelsStore>()(
 
         set({ initialized: true });
         const state = get();
-        if (
-          state.currentModel.trim() &&
-          state.currentModel !== COHERE_MODEL_ID
-        ) {
+        if (state.currentModel.trim() && !isCohereModel(state.currentModel)) {
           void state.prefetchModel(BACKGROUND_PARAKEET_MODEL_ID);
         }
       })().finally(() => {

@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "錄製",
     "files": "Files",
     "settings": "Settings"
   },
@@ -180,7 +180,7 @@
         "pressKeys": "請按鍵...",
         "bindings": {
           "transcribe": {
-            "name": "轉錄快捷鍵",
+            "name": "聽寫快捷鍵",
             "description": "用於錄製和轉錄語音的鍵盤快捷鍵"
           },
           "edit_mode": {
@@ -196,8 +196,8 @@
             "description": "選用：用於開啟或關閉 AI 後處理的專用快捷鍵。"
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "錄製快捷鍵",
+            "description": "開始或停止錄製系統音訊和麥克風音訊。"
           }
         },
         "errors": {
@@ -268,16 +268,6 @@
       "volume": {
         "title": "音量",
         "description": "調整聲音回饋的音量"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -286,7 +276,7 @@
         "app": "應用程式",
         "output": "輸出",
         "transcription": "轉錄",
-        "history": "歷史",
+        "history": "聽寫",
         "experimental": "實驗性"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "刪除條目失敗，請重試",
       "eyebrow": "封存",
       "showingLatest": "顯示最新的 {{count}} 筆項目（較舊的項目仍會保留）。",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "聽寫",
+      "sessions": "錄製紀錄",
+      "openSession": "開啟錄製內容",
+      "emptySessions": "尚無錄製紀錄。",
+      "emptyDictations": "尚無聽寫紀錄。"
     },
     "debug": {
       "title": "偵錯",
@@ -488,15 +478,15 @@
         "description": "自訂詞彙修正的靈敏度"
       },
       "historyLimit": {
-        "title": "歷史紀錄上限",
+        "title": "聽寫紀錄上限",
         "description": "歷史紀錄的最大保留筆數",
         "entries": "筆"
       },
       "recordingRetention": {
-        "title": "自動刪除錄音",
+        "title": "自動刪除聽寫紀錄",
         "description": "自動刪除舊錄音以節省空間",
         "never": "從不",
-        "preserveLimit": "保留最新 {{count}} 筆",
+        "preserveLimit": "保留最近 {{count}} 筆聽寫紀錄",
         "days3": "3 天後",
         "weeks2": "2 週後",
         "months3": "3 個月後",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "語言模型",
       "eyebrow": "雲端存取",
       "title": "API 金鑰",
       "description": "管理用於轉錄與後處理的雲端供應商 API 金鑰。",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "錄製標題",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "正在產生標題和摘要…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

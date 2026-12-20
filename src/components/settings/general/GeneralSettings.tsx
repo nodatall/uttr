@@ -1,8 +1,9 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
+import { SECTIONS_CONFIG } from "@/components/sidebarSections";
+import { CodexToggle } from "../CodexToggle";
 import { MicrophoneSelector } from "../MicrophoneSelector";
 import { ShortcutInput } from "../ShortcutInput";
-import { RecordFullSystemAudio } from "../RecordFullSystemAudio";
 import { SettingsGroup } from "../../ui/SettingsGroup";
 import { ToggleSwitch } from "../../ui/ToggleSwitch";
 import { PushToTalk } from "../PushToTalk";
@@ -23,7 +24,8 @@ import { useSettings } from "../../../hooks/useSettings";
 
 export const GeneralSettings: React.FC = () => {
   const { t } = useTranslation();
-  const { getSetting, updateSetting, isUpdating } = useSettings();
+  const { getSetting, updateSetting, isUpdating, settings, installAccess } =
+    useSettings();
   const postProcessEnabled = getSetting("post_process_enabled") || false;
   const editModeEnabled = Boolean(getSetting("edit_mode_enabled"));
   const postProcessPromptPreset =
@@ -38,6 +40,10 @@ export const GeneralSettings: React.FC = () => {
     <div className="max-w-3xl w-full mx-auto space-y-6">
       <SettingsGroup>
         <ShortcutInput shortcutId="transcribe" grouped={true} />
+        <ShortcutInput
+          shortcutId="transcribe_full_system_audio"
+          grouped={true}
+        />
         <ShortcutInput shortcutId="copy_last_transcript" grouped={true} />
         <PushToTalk descriptionMode="tooltip" grouped={true} />
         <AutostartToggle descriptionMode="tooltip" grouped={true} />
@@ -47,7 +53,6 @@ export const GeneralSettings: React.FC = () => {
       <SettingsGroup title={t("settings.sound.title")}>
         <MicrophoneSelector descriptionMode="tooltip" grouped={true} />
         <AlwaysOnMicrophone descriptionMode="tooltip" grouped={true} />
-        <RecordFullSystemAudio descriptionMode="tooltip" grouped={true} />
         <MuteWhileRecording descriptionMode="tooltip" grouped={true} />
       </SettingsGroup>
       <SettingsGroup title={t("settings.advanced.groups.transcription")}>
@@ -72,6 +77,11 @@ export const GeneralSettings: React.FC = () => {
         )}
         {postProcessEnabled && <PostProcessingSettingsAdvanced />}
       </SettingsGroup>
+      {!SECTIONS_CONFIG.apiKeys.enabled({ settings, installAccess }) && (
+        <SettingsGroup title={t("settings.apiKeys.languageModels")}>
+          <CodexToggle />
+        </SettingsGroup>
+      )}
       <SettingsGroup title={t("settings.advanced.groups.history")}>
         <HistoryLimit descriptionMode="tooltip" grouped={true} />
         <RecordingRetentionPeriodSelector

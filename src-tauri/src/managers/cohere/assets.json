@@ -303,5 +303,60 @@
       "size": 2567665059,
       "name": "model.safetensors"
     }
-  ]
+  ],
+  "nano": {
+    "revision": "a672c2ff33b580749bd81473b4526a1a0b021e9f",
+    "weights": [
+      {
+        "name": "alignment_tokenizer/tokenizer.json",
+        "sha256": "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587",
+        "size": 1639617
+      },
+      {
+        "name": "alignment_tokenizer/tokenizer_config.json",
+        "sha256": "0c661b8af99274bf302673793b8e85ae90050d330a8be42cf121f61c64c75f68",
+        "size": 269
+      },
+      {
+        "name": "config.json",
+        "sha256": "1d19bb6e8606415cc7471971fc8dd9fb06793167c2205a926584f1e98a73bc59",
+        "size": 2422
+      },
+      {
+        "name": "generation_config.json",
+        "sha256": "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4",
+        "size": 250
+      },
+      {
+        "name": "model.safetensors.index.json",
+        "sha256": "dec1badb7abe7cf7402daba85a426daafcfda7ca8c437b697013c9235f35dc74",
+        "size": 121012
+      },
+      {
+        "name": "processor_config.json",
+        "sha256": "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773",
+        "size": 1187
+      },
+      {
+        "name": "special_tokens_map.json",
+        "sha256": "d385b32b139031cd70ae6d5010b6ad47803e4e5e672418a8e2a10353eddb09bf",
+        "size": 4086
+      },
+      {
+        "name": "tokenizer.json",
+        "sha256": "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5",
+        "size": 1816684
+      },
+      {
+        "name": "tokenizer_config.json",
+        "sha256": "9acb489676f6933e83f121cb0974d1f055b283dca5b7bf7c99cc647c7942abc3",
+        "size": 4238
+      },
+      {
+        "name": "model.safetensors",
+        "sha256": "f2f6c7d47702ff49b4b17d94f1876d92e136d6abfd74cc2364ddf0769764790f",
+        "size": 564756357
+      }
+    ]
+  }
 }

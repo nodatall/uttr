@@ -985,7 +985,9 @@ pub fn change_post_process_api_key_setting(
     let mut settings = settings::get_settings(&app);
     if !matches!(
         provider_id.as_str(),
-        crate::byok_secrets::ELEVENLABS_SECRET_KEY | crate::byok_secrets::SONIOX_SECRET_KEY
+        crate::byok_secrets::ELEVENLABS_SECRET_KEY
+            | crate::byok_secrets::SONIOX_SECRET_KEY
+            | crate::meeting_title::PROVIDER
     ) {
         validate_provider_exists(&settings, &provider_id)?;
     }
@@ -1004,6 +1006,9 @@ pub fn change_post_process_api_key_setting(
         crate::byok_secrets::save_provider_api_key(&app, &provider_id, trimmed_api_key)?;
     }
 
+    if provider_id == crate::meeting_title::PROVIDER {
+        crate::meeting_title::clear_if_selected(&mut settings, crate::meeting_title::MODEL);
+    }
     if provider_id == "groq" {
         app.state::<Arc<TranscriptionManager>>().reset_groq_health();
         settings.byok_validation_state = ByokValidationState::Unknown;
@@ -1027,7 +1032,30 @@ pub fn change_post_process_model_setting(
     model: String,
 ) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
-    validate_provider_exists(&settings, &provider_id)?;
+    if provider_id == crate::meeting_title::TITLE_SETTING {
+        if model.is_empty() {
+            settings.post_process_models.remove(&provider_id);
+            settings::write_settings(&app, settings);
+            return Ok(());
+        }
+        match model.as_str() {
+            crate::meeting_title::CODEX_MODEL if settings.codex_enabled => {}
+            crate::meeting_title::MODEL => {
+                if crate::byok_secrets::load_provider_api_key(
+                    &app,
+                    &settings,
+                    crate::meeting_title::PROVIDER,
+                )?
+                .is_none()
+                {
+                    return Err("Save a Surplus key before enabling meeting titles.".into());
+                }
+            }
+            _ => return Err("This recording summary model is unavailable.".into()),
+        }
+    } else {
+        validate_provider_exists(&settings, &provider_id)?;
+    }
     settings.post_process_models.insert(provider_id, model);
     settings::write_settings(&app, settings);
     Ok(())

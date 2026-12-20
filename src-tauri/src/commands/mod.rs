@@ -65,18 +65,22 @@ pub fn show_main_window(app: AppHandle) -> Result<(), String> {
         return Err("Main window not found.".to_string());
     };
 
-    main_window
-        .show()
-        .map_err(|e| format!("Failed to show main window: {}", e))?;
-    main_window
-        .set_focus()
-        .map_err(|e| format!("Failed to focus main window: {}", e))?;
-
     #[cfg(target_os = "macos")]
-    app.set_activation_policy(tauri::ActivationPolicy::Regular)
-        .map_err(|e| format!("Failed to activate app: {}", e))?;
-
-    Ok(())
+    let present =
+        crate::macos_window::native(&main_window).and_then(crate::macos_window::prepare_show);
+    #[cfg(target_os = "macos")]
+    if let Err(error) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
+        log::error!("Failed to activate app: {error}");
+    }
+    let result = main_window
+        .show()
+        .and_then(|_| main_window.unminimize())
+        .and_then(|_| main_window.set_focus());
+    #[cfg(target_os = "macos")]
+    if let Some(present) = present {
+        present(&main_window);
+    }
+    result.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -127,6 +131,7 @@ pub fn get_post_process_api_key_statuses(app: AppHandle) -> Result<HashMap<Strin
         .chain([
             crate::byok_secrets::ELEVENLABS_SECRET_KEY,
             crate::byok_secrets::SONIOX_SECRET_KEY,
+            crate::meeting_title::PROVIDER,
         ]);
     Ok(provider_ids
         .map(|provider_id| {

@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "録音",
     "files": "Files",
     "settings": "Settings"
   },
@@ -204,7 +204,7 @@
         "pressKeys": "キーを押してください...",
         "bindings": {
           "transcribe": {
-            "name": "文字起こしショートカット",
+            "name": "音声入力ショートカット",
             "description": "音声を録音して文字起こしするためのキーボードショートカット。"
           },
           "edit_mode": {
@@ -220,8 +220,8 @@
             "description": "任意: AI ポスト処理のオン/オフを切り替える専用ホットキーです。"
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "録音ショートカット",
+            "description": "システム音声とマイクの録音を開始または停止します。"
           }
         },
         "errors": {
@@ -268,16 +268,6 @@
       "volume": {
         "title": "音量",
         "description": "音声フィードバックの音量を調整"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -286,7 +276,7 @@
         "app": "アプリ",
         "output": "出力",
         "transcription": "文字起こし",
-        "history": "履歴",
+        "history": "音声入力",
         "experimental": "実験的"
       },
       "experimentalToggle": {
@@ -459,11 +449,11 @@
       "deleteError": "エントリーの削除に失敗しました。もう一度お試しください。",
       "eyebrow": "アーカイブ",
       "showingLatest": "最新の{{count}}件を表示しています（古い項目も引き続き保存されます）。",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "音声入力",
+      "sessions": "録音一覧",
+      "openSession": "録音を開く",
+      "emptySessions": "録音はまだありません。",
+      "emptyDictations": "音声入力はまだありません。"
     },
     "debug": {
       "title": "デバッグ",
@@ -488,15 +478,15 @@
         "description": "カスタム単語修正の感度"
       },
       "historyLimit": {
-        "title": "履歴上限",
+        "title": "音声入力の保存件数",
         "description": "保持する履歴エントリーの最大数",
         "entries": "件"
       },
       "recordingRetention": {
-        "title": "録音の自動削除",
+        "title": "音声入力の自動削除",
         "description": "古い録音を自動的に削除して容量を節約",
         "never": "しない",
-        "preserveLimit": "最新{{count}}件を保持",
+        "preserveLimit": "最新の音声入力を{{count}}件保持",
         "days3": "3日後",
         "weeks2": "2週間後",
         "months3": "3ヶ月後",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "言語モデル",
       "eyebrow": "クラウドアクセス",
       "title": "APIキー",
       "description": "文字起こしと後処理で使うクラウドプロバイダーのAPIキーを管理します。",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "録音タイトル",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "タイトルと要約を生成中…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

@@ -150,6 +150,9 @@ pub fn connect_status_button(tray: &TrayIcon) {
     let app = tray.app_handle().clone();
     if let Err(e) = tray.with_inner_tray_icon(move |icon| {
         if let Some(item) = icon.ns_status_item() {
+            // Showing a hidden tray recreates its status button mid-recording.
+            let requested = *app.state::<TrayState>().requested.lock().unwrap();
+            macos::set_pulse(&item, requested);
             macos::bind(&item, move |action| match action {
                 macos::Action::Toggle => crate::toggle_tray_window(&app),
                 macos::Action::Menu => show_menu(&app),
@@ -214,6 +217,14 @@ fn render_tray(app: &AppHandle, refresh_settings: bool) {
             && tray.set_icon(Some(cache.icon(&handle, path))).is_ok()
         {
             cache.current_icon = Some(path);
+            #[cfg(target_os = "macos")]
+            if let Err(e) = tray.with_inner_tray_icon(move |icon| {
+                if let Some(item) = icon.ns_status_item() {
+                    macos::set_pulse(&item, requested);
+                }
+            }) {
+                warn!("Failed to update tray animation: {e}");
+            }
         }
 
         if refresh_settings || cache.key.as_ref().is_none_or(|key| key.theme != theme) {
@@ -339,6 +350,7 @@ pub(crate) fn last_transcript_text(entry: &HistoryEntry) -> Option<&str> {
     let text = entry
         .post_processed_text
         .as_deref()
+        .filter(|_| entry.recording_source != "full_system_audio")
         .unwrap_or(&entry.transcription_text);
     (!text.trim().is_empty()).then_some(text)
 }
@@ -536,6 +548,9 @@ mod tests {
         assert_eq!(last_transcript_text(&entry), Some("test"));
         entry.post_processed_text = Some("Test.".into());
         assert_eq!(last_transcript_text(&entry), Some("Test."));
+        entry.recording_source = "full_system_audio".into();
+        entry.post_processed_text = Some("Recording summary".into());
+        assert_eq!(last_transcript_text(&entry), Some("test"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ModelInfo } from "@/bindings";
-import { GROQ_MODEL_ID } from "@/lib/constants/models";
+import { COHERE_MODEL_ID, GROQ_MODEL_ID } from "@/lib/constants/models";
 import { formatModelSize } from "@/lib/utils/format";
 import { getTranslatedModelName } from "@/lib/utils/modelTranslation";
 import { useModelStore } from "@/stores/modelStore";
@@ -36,7 +36,7 @@ export default function ModelSetup({ onReady }: { onReady: () => void }) {
     else setChoice(null);
   };
 
-  const cohere = models.find((model) => model.engine_type === "Cohere");
+  const cohere = models.find((model) => model.id === COHERE_MODEL_ID);
   const parakeet = models.find((model) => model.engine_type === "Parakeet");
   const cloud = models.find((model) => model.id === GROQ_MODEL_ID);
 

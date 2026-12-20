@@ -104,7 +104,7 @@
     input[type="checkbox"][role="switch"]:checked,
     input[type="checkbox"].peer:checked + div
   ) {
-  background: var(--accent-gradient);
+  background: var(--switch-on, var(--accent-gradient));
 }
 
 .desktop-window [data-variant] {
@@ -296,16 +296,16 @@
   transition: background-color 150ms;
 }
 
-.model-row[role="button"] {
+.model-row[aria-pressed] {
   cursor: pointer;
 }
 
-.model-row[aria-disabled="true"] {
+.model-row:is([aria-disabled="true"], :disabled) {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.desktop-window .model-row:is([aria-pressed="true"], [role="button"]:hover) {
+.desktop-window .model-row:is([aria-pressed="true"], [aria-pressed]:hover) {
   background: var(--control);
 }
 
@@ -317,7 +317,7 @@
   font-weight: 440;
 }
 
-.model-row[aria-pressed="true"] h3 {
+.model-row[aria-pressed="true"] :is(h3, strong) {
   font-weight: 500;
 }
 
@@ -352,6 +352,7 @@
   white-space: nowrap;
 }
 
+.desktop-window button.model-row,
 .model-row:has(.model-actions:empty) {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -405,6 +406,7 @@
 }
 
 .settings-page {
+  --switch-on: linear-gradient(110deg, #9580fa 18%, var(--aqua) 96%);
   --text-sm: 13px;
   --text-sm--line-height: 18px;
   --text-xs: 12px;
@@ -416,6 +418,10 @@
 .settings-rows > div {
   min-height: 52px;
   padding: 10px 2px;
+}
+
+.settings-page .settings-rows:first-child {
+  border-top: 0;
 }
 
 .settings-page .settings-rows > div {
@@ -497,14 +503,13 @@
   min-width: 93px;
   padding-inline: 8px;
   font-size: 13px;
-  font-weight: 450;
+  font-weight: 500;
   color: var(--color-mid-gray);
 }
 
 .meeting-actions fieldset button[aria-pressed="true"] {
   background: var(--rule);
   color: var(--color-text);
-  font-weight: 500;
 }
 
 .meeting-actions fieldset button[aria-pressed="true"] svg {
@@ -555,4 +560,174 @@
 
 .desktop-window [data-alert="info"] p {
   color: var(--soft-text);
+}
+
+.record-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 24px;
+  min-height: 320px;
+  padding: 24px;
+}
+
+.record-button {
+  --slide: 360ms cubic-bezier(0.22, 0.75, 0.2, 1);
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 8px 15px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 500;
+  color: var(--color-text);
+  transition:
+    color 270ms,
+    background-color 270ms,
+    border-color 270ms;
+}
+
+/* Fade the gradient outline independently of the solid Stop border. */
+.record-button::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--accent-gradient);
+  mask:
+    linear-gradient(white 0 0) content-box,
+    linear-gradient(white 0 0);
+  mask-composite: exclude;
+  transition: opacity 270ms;
+}
+
+.record-button:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.record-button:enabled:hover {
+  background-color: #a0ceff10;
+}
+
+.record-action {
+  display: grid;
+}
+
+.record-action > span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  grid-area: 1 / 1;
+  transition:
+    opacity 120ms,
+    transform 240ms;
+}
+
+.record-action svg {
+  width: 16px;
+  height: 16px;
+}
+
+.record-stop {
+  opacity: 0;
+  transform: translateY(3px);
+}
+
+.record-time {
+  display: grid;
+  grid-template-columns: 0fr;
+  transition: grid-template-columns var(--slide);
+}
+
+.record-time span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-indent: 11px;
+  font-variant-numeric: tabular-nums;
+  transform: translateX(-8px);
+  opacity: 0;
+  transition:
+    opacity 115ms,
+    transform var(--slide);
+}
+
+.record-wave {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 66px;
+  width: 100%;
+}
+
+.record-wave svg {
+  width: 252px;
+  height: 96px;
+  max-width: 100%;
+  transition: width 280ms ease;
+}
+
+[data-recording="true"] {
+  .record-button {
+    background-color: #ff948e08;
+    border-color: #ff948eaa;
+    color: #ff948e;
+  }
+
+  .record-button:enabled:hover {
+    background-color: #ff948e18;
+  }
+
+  .record-button::before,
+  .record-start {
+    opacity: 0;
+  }
+
+  .record-start {
+    transform: translateY(-3px);
+  }
+
+  .record-stop {
+    opacity: 1;
+    transform: none;
+    transition-delay: 75ms, 0s;
+  }
+
+  .record-time {
+    grid-template-columns: 1fr;
+  }
+
+  .record-time span {
+    opacity: 1;
+    transform: none;
+    transition:
+      opacity 180ms ease 95ms,
+      transform var(--slide);
+  }
+
+  .record-wave svg {
+    width: 328px;
+    transition-duration: 360ms;
+  }
+}
+
+@media (width < 580px) {
+  .record-panel {
+    min-height: 280px;
+    padding: 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .record-button,
+  .record-button::before,
+  .record-button *,
+  .record-wave svg {
+    transition: none !important;
+  }
 }

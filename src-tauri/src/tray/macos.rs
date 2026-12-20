@@ -1,5 +1,6 @@
 //! AppKit can send a click directly to the status button instead of the
 //! tray-icon subview. Neither path should have a permanent NSStatusItem menu.
+use super::TrayIconState;
 use std::cell::OnceCell;
 use tauri_nspanel::objc2::{
     define_class, msg_send, rc::Retained, runtime::NSObject, sel, DeclaredClass, MainThreadMarker,
@@ -13,6 +14,23 @@ use tauri_nspanel::objc2_app_kit::{
 pub(super) enum Action {
     Toggle,
     Menu,
+}
+
+pub(super) fn set_pulse(item: &NSStatusItem, state: TrayIconState) {
+    extern "C" {
+        fn uttr_set_tray_pulse(button: *const std::ffi::c_void, recording: bool);
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let button = item.button(mtm).filter(|_| state != TrayIconState::Idle);
+    let ptr = button
+        .as_ref()
+        .map_or(std::ptr::null(), |button| Retained::as_ptr(button).cast());
+    // SAFETY: AppKit owns this button on the main thread. Swift only keeps
+    // a weak reference after the call. A null button stops the animation.
+    unsafe { uttr_set_tray_pulse(ptr, state == TrayIconState::Recording) }
 }
 
 fn action_for_event(event: Option<NSEventType>) -> Action {

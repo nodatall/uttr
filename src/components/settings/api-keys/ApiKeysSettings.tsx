@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/Button";
+import { CodexToggle } from "../CodexToggle";
 import { Input } from "@/components/ui/Input";
 import { useSettings } from "@/hooks/useSettings";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -33,12 +34,19 @@ const providers = [
   },
 ] as const;
 
+const surplus = {
+  id: "surplus",
+  name: "Surplus Intelligence",
+  providerName: "Surplus Intelligence",
+  keysUrl: "https://www.surplusintelligence.ai/app/buy/keys",
+} as const;
+
 const ProviderKeyField = ({
   id,
   name,
   providerName,
   keysUrl,
-}: (typeof providers)[number]) => {
+}: (typeof providers)[number] | typeof surplus) => {
   const { t } = useTranslation();
   const { postProcessApiKeyStatuses, updatePostProcessApiKey, isUpdating } =
     useSettings();
@@ -124,12 +132,23 @@ export const ApiKeysSettings: React.FC = () => {
 
   return (
     <div className="mx-auto grid w-full max-w-3xl gap-3.5">
-      <h1 className="mb-2.5 text-sm font-medium">
-        {t("settings.apiKeys.title", { defaultValue: "API Keys" })}
-      </h1>
+      <h2 className="section-title">
+        {t("settings.apiKeys.transcription", { defaultValue: "Transcription" })}
+      </h2>
       {providers.map((provider) => (
         <ProviderKeyField key={provider.id} {...provider} />
       ))}
+      <h2 className="section-title mt-2">
+        {t("settings.apiKeys.languageModels", {
+          defaultValue: "Language models",
+        })}
+      </h2>
+      <ProviderKeyField {...surplus} />
+      <section className="panel text-xs" aria-label="Codex CLI">
+        <div className="settings-rows px-4 max-[420px]:px-[10px]">
+          <CodexToggle />
+        </div>
+      </section>
     </div>
   );
 };

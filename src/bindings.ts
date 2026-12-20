@@ -176,6 +176,14 @@ async changePostProcessApiKeySetting(providerId: string, apiKey: string) : Promi
     else return { status: "error", error: e  as any };
 }
 },
+async changeCodexEnabledSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_codex_enabled_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changePostProcessModelSetting(providerId: string, model: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_post_process_model_setting", { providerId, model }) };
@@ -722,15 +730,6 @@ async playTestSound(soundType: string) : Promise<void> {
 async checkCustomSounds() : Promise<CustomSounds> {
     return await TAURI_INVOKE("check_custom_sounds");
 },
-async getFullSystemAudioSupportStatus() : Promise<FullSystemAudioSupportStatus> {
-    return await TAURI_INVOKE("get_full_system_audio_support_status");
-},
-async getFullSystemAudioReadinessStatus() : Promise<FullSystemAudioReadinessStatus> {
-    return await TAURI_INVOKE("get_full_system_audio_readiness_status");
-},
-async setRecordFullSystemAudioEnabled(enabled: boolean) : Promise<FullSystemAudioToggleResult> {
-    return await TAURI_INVOKE("set_record_full_system_audio_enabled", { enabled });
-},
 async getMeetingDisplays() : Promise<Result<MeetingDisplay[], string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_meeting_displays") };
@@ -831,6 +830,14 @@ async getMeetingHistory(cursor: HistoryCursor | null) : Promise<Result<MeetingPa
     else return { status: "error", error: e  as any };
 }
 },
+async renameMeeting(id: number, title: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("rename_meeting", { id, title }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getHistoryEntry(id: number) : Promise<Result<HistoryEntry | null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_history_entry", { id }) };
@@ -909,7 +916,7 @@ async isLaptop() : Promise<Result<boolean, string>> {
 /** user-defined types **/
 
 export type AccessState = "blocked" | "trialing" | "subscribed"
-export type AppSettings = { bindings: Partial<{ [key in string]: ShortcutBinding }>; push_to_talk: boolean; audio_feedback: boolean; record_full_system_audio?: boolean; audio_feedback_volume?: number; sound_theme?: SoundTheme; start_hidden?: boolean; autostart_enabled?: boolean; update_checks_enabled?: boolean; selected_model?: string; selected_model_is_explicit?: boolean; scribe_live_dictation?: boolean; soniox_live_dictation?: boolean; onboarding_completed?: boolean; install_id?: string; device_fingerprint_hash?: string; install_token?: string; anonymous_trial_state?: TrialState; access_state?: AccessState; entitlement_state?: EntitlementState; byok_enabled?: boolean; byok_validation_state?: ByokValidationState; always_on_microphone?: boolean; selected_microphone?: string | null; clamshell_microphone?: string | null; selected_output_device?: string | null; translate_to_english?: boolean; selected_language?: string; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; custom_vocabulary_terms?: string[]; edit_mode_enabled?: boolean; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_models?: Partial<{ [key in string]: string }>; post_process_timeout_secs?: number; post_process_cleaning_prompt_preset?: CleaningPromptPreset; post_process_preset_migrated?: boolean; post_process_system_prompt?: string; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; incremental_transcription_enabled?: boolean; keyboard_implementation?: KeyboardImplementation; show_tray_icon?: boolean; paste_delay_ms?: number; typing_tool?: TypingTool; file_transcription_history?: SavedFileTranscription[] }
+export type AppSettings = { bindings: Partial<{ [key in string]: ShortcutBinding }>; push_to_talk: boolean; audio_feedback: boolean; audio_feedback_volume?: number; sound_theme?: SoundTheme; start_hidden?: boolean; autostart_enabled?: boolean; update_checks_enabled?: boolean; selected_model?: string; selected_model_is_explicit?: boolean; scribe_live_dictation?: boolean; soniox_live_dictation?: boolean; onboarding_completed?: boolean; install_id?: string; device_fingerprint_hash?: string; install_token?: string; anonymous_trial_state?: TrialState; access_state?: AccessState; entitlement_state?: EntitlementState; byok_enabled?: boolean; byok_validation_state?: ByokValidationState; always_on_microphone?: boolean; selected_microphone?: string | null; clamshell_microphone?: string | null; selected_output_device?: string | null; translate_to_english?: boolean; selected_language?: string; overlay_position?: OverlayPosition; debug_mode?: boolean; log_level?: LogLevel; custom_words?: string[]; custom_vocabulary_terms?: string[]; edit_mode_enabled?: boolean; model_unload_timeout?: ModelUnloadTimeout; word_correction_threshold?: number; history_limit?: number; recording_retention_period?: RecordingRetentionPeriod; paste_method?: PasteMethod; clipboard_handling?: ClipboardHandling; auto_submit?: boolean; auto_submit_key?: AutoSubmitKey; post_process_enabled?: boolean; post_process_provider_id?: string; post_process_providers?: PostProcessProvider[]; post_process_models?: Partial<{ [key in string]: string }>; codex_enabled?: boolean; post_process_timeout_secs?: number; post_process_cleaning_prompt_preset?: CleaningPromptPreset; post_process_preset_migrated?: boolean; post_process_system_prompt?: string; mute_while_recording?: boolean; append_trailing_space?: boolean; app_language?: string; incremental_transcription_enabled?: boolean; keyboard_implementation?: KeyboardImplementation; show_tray_icon?: boolean; paste_delay_ms?: number; typing_tool?: TypingTool; file_transcription_history?: SavedFileTranscription[] }
 export type AskSelectionMessage = { role: string; text: string; pending: boolean }
 export type AskSelectionPayload = { state: string; text: string | null; selectedText: string | null; error: string | null; sessionId: number | null; messages: AskSelectionMessage[] }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
@@ -923,12 +930,9 @@ export type CustomSounds = { start: boolean; stop: boolean }
 export type EngineType = "Whisper" | "Parakeet" | "Cohere" | "Moonshine" | "MoonshineStreaming" | "SenseVoice"
 export type EntitlementState = "inactive" | "active" | "past_due" | "canceled" | "expired"
 export type FileTranscriptionResult = { file_name: string; transcription_text: string; post_processed_text: string | null }
-export type FullSystemAudioReadinessStatus = { supported: boolean; ready: boolean; screen_recording_permission_granted: boolean | null; reason: string | null }
-export type FullSystemAudioSupportStatus = { supported: boolean; reason: string | null }
-export type FullSystemAudioToggleResult = { requested_enabled: boolean; stored_enabled: boolean; support: FullSystemAudioSupportStatus; readiness: FullSystemAudioReadinessStatus; error: string | null }
 export type HistoryCursor = { timestamp: number; id: number }
 export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; recording_source: string; meeting: MeetingStatus | null }
-export type HistoryPreview = { id: number; file_name: string; timestamp: number; saved: boolean; display_text: string; meeting: MeetingStatus | null }
+export type HistoryPreview = { id: number; file_name: string; timestamp: number; saved: boolean; meeting_title: string | null; display_text: string; meeting: MeetingStatus | null }
 /**
  * Result of changing keyboard implementation
  */

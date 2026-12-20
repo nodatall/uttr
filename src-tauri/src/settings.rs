@@ -405,8 +405,6 @@ pub struct AppSettings {
     pub bindings: HashMap<String, ShortcutBinding>,
     pub push_to_talk: bool,
     pub audio_feedback: bool,
-    #[serde(default = "default_record_full_system_audio")]
-    pub record_full_system_audio: bool,
     #[serde(default = "default_audio_feedback_volume")]
     pub audio_feedback_volume: f32,
     #[serde(default = "default_sound_theme")]
@@ -493,6 +491,8 @@ pub struct AppSettings {
     pub post_process_api_keys: HashMap<String, String>,
     #[serde(default = "default_post_process_models")]
     pub post_process_models: HashMap<String, String>,
+    #[serde(default)]
+    pub codex_enabled: bool,
     #[serde(default = "default_post_process_timeout_secs")]
     pub post_process_timeout_secs: u64,
     #[serde(default)]
@@ -559,10 +559,6 @@ fn default_byok_validation_state() -> ByokValidationState {
 }
 
 fn default_always_on_microphone() -> bool {
-    false
-}
-
-fn default_record_full_system_audio() -> bool {
     false
 }
 
@@ -1160,7 +1156,6 @@ pub fn get_default_settings() -> AppSettings {
         byok_enabled: false,
         byok_validation_state: default_byok_validation_state(),
         always_on_microphone: false,
-        record_full_system_audio: default_record_full_system_audio(),
         selected_microphone: None,
         clamshell_microphone: None,
         selected_output_device: None,
@@ -1185,6 +1180,7 @@ pub fn get_default_settings() -> AppSettings {
         post_process_providers: default_post_process_providers(),
         post_process_api_keys: default_post_process_api_keys(),
         post_process_models: default_post_process_models(),
+        codex_enabled: false,
         post_process_timeout_secs: default_post_process_timeout_secs(),
         post_process_cleaning_prompt_preset: CleaningPromptPreset::Strict,
         post_process_preset_migrated: true,
@@ -1525,6 +1521,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_recording_switch_does_not_change_the_saved_shortcut() {
+        let mut saved = serde_json::to_value(get_default_settings()).unwrap();
+        saved["bindings"]["transcribe_full_system_audio"]["current_binding"] =
+            "ctrl+shift+r".into();
+        for enabled in [false, true] {
+            saved["record_full_system_audio"] = enabled.into();
+            let restored: AppSettings = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(
+                restored.bindings["transcribe_full_system_audio"].current_binding,
+                "ctrl+shift+r"
+            );
+            assert!(serde_json::to_value(restored)
+                .unwrap()
+                .get("record_full_system_audio")
+                .is_none());
+        }
+    }
+
+    #[test]
     fn default_settings_expose_supported_product_contracts() {
         let settings = get_default_settings();
 
@@ -1544,7 +1559,6 @@ mod tests {
         assert_eq!(settings.entitlement_state, EntitlementState::Inactive);
         assert!(!settings.byok_enabled);
         assert_eq!(settings.byok_validation_state, ByokValidationState::Unknown);
-        assert!(!settings.record_full_system_audio);
         assert!(settings.custom_vocabulary_terms.is_empty());
         assert!(!settings.edit_mode_enabled);
 

@@ -33,7 +33,7 @@
     "upgradeCaption": "{{status}} - $5/month",
     "upgradeOpenFailed": "Could not start checkout. Try again from Uttr in a moment.",
     "fileTranscription": "File Transcription",
-    "home": "Home",
+    "home": "تسجيل",
     "files": "Files",
     "settings": "Settings"
   },
@@ -176,7 +176,7 @@
         "pressKeys": "...اضغط على المفاتيح",
         "bindings": {
           "transcribe": {
-            "name": "اختصار التفريغ الصوتي",
+            "name": "اختصار الإملاء",
             "description": ".اختصار لوحة المفاتيح لتسجيل وتفريغ صوتك"
           },
           "edit_mode": {
@@ -192,8 +192,8 @@
             "description": "اختياري: اختصار مخصص يبدّل المعالجة اللاحقة بالذكاء الاصطناعي تشغيلًا أو إيقافًا."
           },
           "transcribe_full_system_audio": {
-            "name": "Meeting Recording Shortcut",
-            "description": "A dedicated shortcut that starts and stops meeting recording."
+            "name": "اختصار التسجيل",
+            "description": "ابدأ تسجيل صوت النظام والميكروفون أو أوقفه."
           }
         },
         "errors": {
@@ -240,16 +240,6 @@
       "volume": {
         "title": "مستوى الصوت",
         "description": "ضبط مستوى صوت تنبيهات الصوت"
-      },
-      "fullSystemAudio": {
-        "title": "Enable Meetings",
-        "description": "Record meetings with system audio and microphone together.",
-        "loading": "Checking Meetings support and Screen Recording readiness...",
-        "statusCheckFailed": "Uttr could not check Meetings support right now.",
-        "unsupportedDescription": "This feature is available only on macOS 13 or later.",
-        "permissionRequired": "Screen Recording access is required before Meetings can be enabled. Microphone access alone is not enough.",
-        "pendingDescription": "{{reason}} Microphone access is handled separately. Uttr will retry automatically when this window regains focus.",
-        "shortcutLabel": "Meeting Recording Shortcut"
       }
     },
     "advanced": {
@@ -258,7 +248,7 @@
         "app": "التطبيق",
         "output": "الإخراج",
         "transcription": "التفريغ الصوتي",
-        "history": "السجل",
+        "history": "الإملاءات",
         "experimental": "تجريبي"
       },
       "experimentalToggle": {
@@ -431,11 +421,11 @@
       "deleteError": ".فشل حذف الإدخال. يرجى المحاولة مرة أخرى",
       "eyebrow": "الأرشيف",
       "showingLatest": "يتم عرض أحدث {{count}} إدخالات (ولا تزال الإدخالات الأقدم محفوظة).",
-      "dictations": "Dictations",
-      "sessions": "Meetings",
-      "openSession": "Open meeting",
-      "emptySessions": "No meetings yet.",
-      "emptyDictations": "No transcriptions yet."
+      "dictations": "الإملاءات",
+      "sessions": "التسجيلات",
+      "openSession": "فتح التسجيل",
+      "emptySessions": "لا توجد تسجيلات بعد.",
+      "emptyDictations": "لا توجد إملاءات بعد."
     },
     "debug": {
       "title": "تصحيح الأخطاء",
@@ -460,15 +450,15 @@
         "description": "حساسية تصحيح الكلمات المخصصة"
       },
       "historyLimit": {
-        "title": "حد السجل",
+        "title": "حد الإملاءات",
         "description": "الحد الأقصى لعدد إدخالات السجل المراد الاحتفاظ بها",
         "entries": "إدخالات"
       },
       "recordingRetention": {
-        "title": "حذف التسجيلات تلقائياً",
+        "title": "حذف الإملاءات تلقائيًا",
         "description": "حذف التسجيلات القديمة تلقائياً لتوفير المساحة",
         "never": "أبداً",
-        "preserveLimit": "الاحتفاظ بآخر {{count}}",
+        "preserveLimit": "الاحتفاظ بآخر {{count}} إملاء",
         "days3": "بعد 3 أيام",
         "weeks2": "بعد أسبوعين",
         "months3": "بعد 3 أشهر",
@@ -572,6 +562,7 @@
       }
     },
     "apiKeys": {
+      "languageModels": "نماذج اللغة",
       "eyebrow": "الوصول السحابي",
       "title": "مفاتيح API",
       "description": "أدِر مفاتيح API لمزوّدي الخدمات السحابية المستخدمين في النسخ والمعالجة اللاحقة.",
@@ -710,6 +701,7 @@
   },
   "workspace": {
     "home": {
+      "meetingTitle": "عنوان التسجيل",
       "eyebrow": "Workspace",
       "title": "Open Uttr",
       "description": "Start a full-system recording with live session summarization.",
@@ -721,8 +713,9 @@
       "sources": "System audio + microphone",
       "recording": "Recording",
       "summary": "Summary",
+      "generatingRecap": "جارٍ إنشاء العنوان والملخص…",
       "liveSummary": "Live summary",
-      "completeBody": "The meeting transcript is saved in Meetings.",
+      "completeBody": "The transcript is ready in History.",
       "liveBody": "Uttr is recording system audio and microphone audio. The summary appears here as the session is processed.",
       "readyTitle": "Ready to start",
       "readyDescription": "Use Start for full-system audio recording and session summarization.",

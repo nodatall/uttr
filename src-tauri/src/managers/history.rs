@@ -96,6 +96,7 @@ pub struct HistoryPreview {
     file_name: String,
     timestamp: i64,
     saved: bool,
+    meeting_title: Option<String>,
     display_text: String,
     meeting: Option<MeetingStatus>,
 }
@@ -535,8 +536,9 @@ impl HistoryManager {
         // The existing timestamp index orders ties by rowid (id). Read one
         // extra row for navigation, without probing its media.
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved,
-                    substr(coalesce(nullif(post_processed_text, ''), transcription_text), 1, 400) AS display_text,
+            "SELECT id, file_name, timestamp, saved, title,
+                    substr(CASE WHEN post_process_prompt IN (?4, ?5) AND post_processed_text != ''
+                                THEN post_processed_text ELSE transcription_text END, 1, 400) AS display_text,
                     transcription_text != '' AS has_transcript,
                     coalesce(post_processed_text, '') != '' AS has_summary, meeting_status
              FROM transcription_history
@@ -548,7 +550,13 @@ impl HistoryManager {
             timestamp: i64::MAX,
             id: i64::MIN,
         });
-        let mut rows = stmt.query(params![after.timestamp, after.id, PAGE_SIZE + 1])?;
+        let mut rows = stmt.query(params![
+            after.timestamp,
+            after.id,
+            PAGE_SIZE + 1,
+            crate::meeting_title::RECAP_PROMPT,
+            crate::meeting_title::CODEX_PROMPT,
+        ])?;
         let mut entries = Vec::new();
         let mut next = None;
         while let Some(row) = rows.next()? {
@@ -790,6 +798,16 @@ fn history_preview(
         file_name: row.get("file_name")?,
         timestamp: row.get("timestamp")?,
         saved: row.get("saved")?,
+        meeting_title: if meeting.is_some() {
+            let title: String = row.get("title")?;
+            // Unnamed meetings historically store a local timestamp as their title.
+            // Recognize it even after a time zone change.
+            (!title.is_empty()
+                && chrono::NaiveDateTime::parse_from_str(&title, "%B %e, %Y - %l:%M%p").is_err())
+            .then_some(title)
+        } else {
+            None
+        },
         display_text: row.get("display_text")?,
         meeting,
     })
@@ -1102,7 +1120,7 @@ mod tests {
                 &conn,
                 if i == 40 { 4 } else { 5 },
                 &text,
-                None,
+                Some("Legacy summary"),
                 false,
                 "full_system_audio",
             );
@@ -1131,12 +1149,38 @@ mod tests {
         assert!(last.next.is_none());
     }
 
+    #[test]
+    fn rename_only_changes_meeting_titles() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let conn = manager.get_connection().unwrap();
+        insert_entry_with_source(&conn, 1, "Raw transcript", None, false, "full_system_audio");
+        insert_entry_with_source(&conn, 2, "Private dictation", None, false, "dictation");
+        assert!(manager.rename_meeting(2, "Wrong row").is_err());
+        assert!(manager.rename_meeting(3, "Missing").is_err());
+        manager.rename_meeting(1, "  Monday's review  ").unwrap();
+        let page = manager.get_meeting_history(None).unwrap();
+        assert_eq!(
+            page.entries[0].meeting_title.as_deref(),
+            Some("Monday's review")
+        );
+        assert_eq!(page.entries[0].display_text, "Raw transcript");
+        assert_eq!(page.entries[0].timestamp, 1);
+        manager.rename_meeting(1, "  ").unwrap();
+        assert!(manager.get_meeting_history(None).unwrap().entries[0]
+            .meeting_title
+            .is_none());
+    }
+
     #[tokio::test]
     async fn meeting_without_feed_uses_local_audio_independently_of_star_and_text() {
         let root = tempfile::tempdir().unwrap();
         let manager = std::sync::Arc::new(HistoryManager::new_for_test(root.path()).unwrap());
         let wav = crate::actions::MeetingWav::test_audio(root.path(), Uuid::new_v4(), &[0.1; 1600]);
         let id = save_meeting(&manager, &wav, "").unwrap();
+        assert!(manager.get_meeting_history(None).unwrap().entries[0]
+            .meeting_title
+            .is_none());
         let status = MeetingStatus {
             audio: MeetingPart::Ready,
             transcript: MeetingPart::Unavailable,

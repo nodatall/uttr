@@ -1,23 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { getVersion } from "@tauri-apps/api/app";
-import { useModelStore } from "@/stores/modelStore";
 import { useSettings } from "../hooks/useSettings";
 import UpdateChecker from "./update-checker/UpdateChecker";
 import { ManageSubscriptionButton } from "./settings/ManageSubscriptionButton";
 import { UpgradeButton } from "./settings/UpgradeButton";
-import {
-  SECTIONS_CONFIG,
-  type SectionConfig,
-  type SidebarSection,
-} from "./sidebarSections";
+import { SECTIONS_CONFIG, type SidebarSection } from "./sidebarSections";
 
 interface SidebarProps {
+  availableSections: SidebarSection[];
   activeSection: SidebarSection;
   onSectionChange: (section: SidebarSection) => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
+  availableSections,
   activeSection,
   onSectionChange,
 }) => {
@@ -27,9 +24,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const versionTapCountRef = useRef(0);
   const versionTapTimerRef = useRef<number | null>(null);
   const showAccountControls = installAccess !== null;
-  const hasCohere = useModelStore((state) =>
-    state.models.some((model) => model.engine_type === "Cohere"),
-  );
 
   useEffect(() => {
     const fetchVersion = async () => {
@@ -69,22 +63,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
-  const availableSections = Object.entries(SECTIONS_CONFIG).reduce<
-    Array<{ id: SidebarSection } & SectionConfig>
-  >((sections, [id, config]) => {
-    if (config.enabled({ settings, installAccess, hasCohere })) {
-      sections.push({ id: id as SidebarSection, ...config });
-    }
-
-    return sections;
-  }, []);
-
   return (
     <aside className="desktop-sidebar">
       <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto max-[760px]:flex-row max-[760px]:overflow-x-auto">
-        {availableSections.map((section) => {
+        {availableSections.map((id) => {
+          const section = SECTIONS_CONFIG[id];
           const Icon = section.icon;
-          const isActive = activeSection === section.id;
+          const isActive = activeSection === id;
           const label = t(section.labelKey, {
             defaultValue: section.defaultLabel,
           });
@@ -92,10 +77,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           return (
             <button
               type="button"
-              key={section.id}
+              key={id}
               aria-current={isActive ? "page" : undefined}
               className="flex shrink-0 items-center gap-3 rounded-lg px-3 py-2 text-start transition-colors"
-              onClick={() => onSectionChange(section.id)}
+              onClick={() => onSectionChange(id)}
             >
               <Icon
                 width={17}

@@ -4,7 +4,6 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  AudioLines,
   Ban,
   CheckCircle2,
   Copy,
@@ -440,7 +439,6 @@ const useFileTranscriptionController = () => {
   return {
     t,
     history,
-    supportedFormatsText,
     accessLoaded,
     premiumLocked,
     lockedMessage,
@@ -540,7 +538,6 @@ export const FileTranscriptionSettings: React.FC = () => {
   const {
     t,
     history,
-    supportedFormatsText,
     accessLoaded,
     premiumLocked,
     lockedMessage,
@@ -560,22 +557,12 @@ export const FileTranscriptionSettings: React.FC = () => {
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-2">
-          <h1 className="page-title">
-            {t("settings.fileTranscription.title", {
-              defaultValue: "File Transcription",
-            })}
-          </h1>
-          <p className="max-w-2xl text-sm text-mid-gray">
-            {premiumLocked
-              ? lockedMessage
-              : t("settings.fileTranscription.description", {
-                  defaultValue:
-                    "Drop in one audio file or choose one from disk. Uttr will transcribe it using your current language and post-processing settings.",
-                })}
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h1 className="page-title">
+          {t("settings.fileTranscription.title", {
+            defaultValue: "File Transcription",
+          })}
+        </h1>
         <div className="flex flex-wrap gap-2">
           <Button
             type="button"
@@ -597,22 +584,6 @@ export const FileTranscriptionSettings: React.FC = () => {
             <span>
               {t("settings.fileTranscription.clear", {
                 defaultValue: "Clear",
-              })}
-            </span>
-          </Button>
-          <Button
-            type="button"
-            variant="primary-soft"
-            onClick={() => {
-              void chooseAudioFile();
-            }}
-            disabled={isProcessing || premiumLocked || !accessLoaded}
-            className="flex items-center gap-2"
-          >
-            <Upload className="h-4 w-4" />
-            <span>
-              {t("settings.fileTranscription.chooseFile", {
-                defaultValue: "Choose Audio File",
               })}
             </span>
           </Button>
@@ -660,10 +631,10 @@ export const FileTranscriptionSettings: React.FC = () => {
       )}
 
       <div
-        className={`rounded-2xl border px-6 py-7 transition-colors ${
+        className={`rounded-2xl border border-dashed px-6 py-7 transition-colors ${
           isDragActive
             ? "border-logo-primary bg-logo-primary/10"
-            : "border-transparent bg-(--surface)"
+            : "border-white/20 bg-(--surface)"
         } ${premiumLocked ? "pointer-events-none opacity-55 saturate-50" : ""}`}
       >
         <div className="flex flex-col items-center gap-4 text-center">
@@ -676,39 +647,13 @@ export const FileTranscriptionSettings: React.FC = () => {
               <FileAudio className="h-7 w-7 text-(--soft-text)" />
             )}
           </div>
-          <div className="space-y-1">
-            <p className="text-base font-medium text-text">
-              {isProcessing
-                ? progress?.stage ||
-                  t("settings.fileTranscription.processing", {
-                    defaultValue: "Transcribing audio file...",
-                  })
-                : premiumLocked
-                  ? t("settings.fileTranscription.lockedTitle", {
-                      defaultValue: "File transcription is locked on trial",
-                    })
-                  : selectedFileName
-                    ? t("settings.fileTranscription.readyTitle", {
-                        defaultValue: "File selected and ready to transcribe",
-                      })
-                    : t("settings.fileTranscription.dropzoneTitle", {
-                        defaultValue: "Drag and drop one audio file here",
-                      })}
-            </p>
+          {isProcessing && !progress && (
             <p className="text-sm text-mid-gray">
-              {selectedFileName && !isProcessing
-                ? t("settings.fileTranscription.manualStartHint", {
-                    defaultValue:
-                      "Selecting a file does not start transcription. Click Transcribe when you want to begin.",
-                  })
-                : premiumLocked
-                  ? lockedMessage
-                  : t("settings.fileTranscription.dropzoneDescription", {
-                      defaultValue: "Supported formats: {{formats}}",
-                      formats: supportedFormatsText,
-                    })}
+              {t("settings.fileTranscription.processing", {
+                defaultValue: "Transcribing audio file...",
+              })}
             </p>
-          </div>
+          )}
           <Button
             type="button"
             variant="secondary"
@@ -718,10 +663,10 @@ export const FileTranscriptionSettings: React.FC = () => {
             disabled={isProcessing || premiumLocked || !accessLoaded}
             className="flex items-center gap-2"
           >
-            <AudioLines className="h-4 w-4" />
+            <Upload className="h-4 w-4" />
             <span>
-              {t("settings.fileTranscription.browse", {
-                defaultValue: "Browse for file",
+              {t("settings.fileTranscription.chooseFile", {
+                defaultValue: "Choose Audio File",
               })}
             </span>
           </Button>
@@ -804,18 +749,6 @@ export const FileTranscriptionSettings: React.FC = () => {
           })}
         </Alert>
       )}
-
-      {!errorMessage &&
-        !isProcessing &&
-        !selectedFilePath &&
-        history.length === 0 && (
-          <Alert variant="info">
-            {t("settings.fileTranscription.emptyState", {
-              defaultValue:
-                "Uttr keeps your five most recent file transcriptions here. They are not added to transcription history.",
-            })}
-          </Alert>
-        )}
 
       <FileTranscriptionHistoryList
         history={history}

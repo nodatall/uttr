@@ -20,6 +20,7 @@ mod macos_window;
 mod managers;
 mod meeting_displays;
 mod meeting_feed;
+mod meeting_title;
 mod overlay;
 mod scribe_live;
 mod settings;
@@ -141,8 +142,19 @@ fn show_tray_settings(app: &AppHandle) {
     show_main_window(app);
 }
 
-fn should_dismiss(visible: bool, minimized: bool, closing: bool, on_current_desktop: bool) -> bool {
-    visible && !minimized && !closing && on_current_desktop
+#[derive(Clone, Copy, Debug)]
+struct TrayWindowState {
+    visible: bool,
+    focused: bool,
+    minimized: bool,
+    closing: bool,
+    on_current_desktop: bool,
+}
+
+impl TrayWindowState {
+    fn should_dismiss(self) -> bool {
+        self.visible && self.focused && !self.minimized && !self.closing && self.on_current_desktop
+    }
 }
 
 fn toggle_tray_window(app: &AppHandle) {
@@ -163,14 +175,18 @@ fn handle_tray_window(app: &AppHandle, toggle: bool) {
     );
     #[cfg(not(target_os = "macos"))]
     let (closing, on_current_desktop) = (false, true);
-    if toggle
-        && should_dismiss(
-            window.is_visible().unwrap_or(false),
-            window.is_minimized().unwrap_or(false),
-            closing,
-            on_current_desktop,
-        )
-    {
+    // is_visible() includes windows covered by another app. A primary
+    // click should bring a background window forward before it can close it.
+    let state = TrayWindowState {
+        visible: window.is_visible().unwrap_or(false),
+        focused: window.is_focused().unwrap_or(false),
+        minimized: window.is_minimized().unwrap_or(false),
+        closing,
+        on_current_desktop,
+    };
+    let dismiss = toggle && state.should_dismiss();
+    log::debug!("Tray window: {state:?}, toggle={toggle}, dismiss={dismiss}");
+    if dismiss {
         // Share CloseRequested with Escape and the native close button.
         if let Err(e) = window.close() {
             log::error!("Failed to close Uttr from the tray: {e}");
@@ -213,28 +229,8 @@ fn dismiss_main_window(window: &tauri::Window) {
 }
 
 fn show_main_window(app: &AppHandle) {
-    if let Some(main_window) = app.get_webview_window("main") {
-        #[cfg(target_os = "macos")]
-        let fade = macos_window::native(&main_window).and_then(macos_window::prepare_show);
-        #[cfg(target_os = "macos")]
-        if let Err(e) = app.set_activation_policy(tauri::ActivationPolicy::Regular) {
-            log::error!("Failed to set activation policy to Regular: {}", e);
-        }
-        if let Err(e) = main_window.show() {
-            log::error!("Failed to show window: {}", e);
-        }
-        if let Err(e) = main_window.unminimize() {
-            log::error!("Failed to restore window: {}", e);
-        }
-        if let Err(e) = main_window.set_focus() {
-            log::error!("Failed to focus window: {}", e);
-        }
-        #[cfg(target_os = "macos")]
-        if let Some(fade_in) = fade {
-            fade_in();
-        }
-    } else {
-        log::error!("Main window not found.");
+    if let Err(error) = commands::show_main_window(app.clone()) {
+        log::error!("Failed to open Uttr: {error}");
     }
 }
 
@@ -448,6 +444,7 @@ pub fn run() {
         shortcut::change_post_process_enabled_setting,
         shortcut::change_post_process_base_url_setting,
         shortcut::change_post_process_api_key_setting,
+        meeting_title::change_codex_enabled_setting,
         shortcut::change_post_process_model_setting,
         shortcut::set_post_process_provider,
         shortcut::fetch_post_process_models,
@@ -518,9 +515,6 @@ pub fn run() {
         commands::audio::get_selected_output_device,
         commands::audio::play_test_sound,
         commands::audio::check_custom_sounds,
-        commands::audio::get_full_system_audio_support_status,
-        commands::audio::get_full_system_audio_readiness_status,
-        commands::audio::set_record_full_system_audio_enabled,
         commands::audio::get_meeting_displays,
         meeting_displays::set_meeting_display_outline,
         actions::get_meeting_feed_status,
@@ -536,6 +530,7 @@ pub fn run() {
         commands::transcription::transcribe_audio_file,
         commands::history::get_dictation_history,
         commands::history::get_meeting_history,
+        commands::history::rename_meeting,
         commands::history::get_history_entry,
         commands::history::toggle_history_entry_saved,
         commands::history::get_audio_file_path,
@@ -610,12 +605,11 @@ pub fn run() {
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
 
             #[cfg(target_os = "macos")]
-            if let Some(native) = app_handle
-                .get_webview_window("main")
-                .as_ref()
-                .and_then(macos_window::native)
-            {
-                macos_window::configure(&native);
+            if let Some(main) = app_handle.get_webview_window("main") {
+                macos_window::listen_for_frames(&main);
+                if let Some(native) = macos_window::native(&main) {
+                    macos_window::configure(&native);
+                }
             }
             initialize_core_logic(&app_handle);
             initialize_release_smoke_input(&app_handle);
@@ -662,10 +656,45 @@ pub fn run() {
 }
 
 #[test]
-fn tray_only_dismisses_an_open_window_on_the_active_space() {
-    assert!(should_dismiss(true, false, false, true));
-    assert!(!should_dismiss(false, false, false, true));
-    assert!(!should_dismiss(true, true, false, true));
-    assert!(!should_dismiss(true, false, true, true));
-    assert!(!should_dismiss(true, false, false, false));
+fn tray_only_dismisses_a_foreground_window_on_the_active_desktop() {
+    let foreground = TrayWindowState {
+        visible: true,
+        focused: true,
+        minimized: false,
+        closing: false,
+        on_current_desktop: true,
+    };
+    // A background window stays ordered in even if another app covers it.
+    let behind = TrayWindowState {
+        focused: false,
+        ..foreground
+    };
+    assert!(
+        !behind.should_dismiss(),
+        "first click must bring Uttr forward"
+    );
+    assert!(
+        foreground.should_dismiss(),
+        "second click must still close Uttr"
+    );
+    assert!(!TrayWindowState {
+        visible: false,
+        ..foreground
+    }
+    .should_dismiss());
+    assert!(!TrayWindowState {
+        minimized: true,
+        ..foreground
+    }
+    .should_dismiss());
+    assert!(!TrayWindowState {
+        closing: true,
+        ..foreground
+    }
+    .should_dismiss());
+    assert!(!TrayWindowState {
+        on_current_desktop: false,
+        ..foreground
+    }
+    .should_dismiss());
 }

@@ -4,7 +4,6 @@ import { Monitor } from "lucide-react";
 import { toast } from "sonner";
 import { commands, type MeetingDisplay } from "@/bindings";
 import { Button } from "@/components/ui/Button";
-import { SettingsGroup } from "@/components/ui/SettingsGroup";
 
 // Only keep a name and id after the dialog closes. Previews can contain private content.
 export type ScreenChoice = Pick<MeetingDisplay, "id" | "name"> & {
@@ -14,6 +13,8 @@ export type ScreenChoice = Pick<MeetingDisplay, "id" | "name"> & {
 interface MeetingScreenProps {
   choice: ScreenChoice | null;
   onChange: (choice: ScreenChoice | null) => void;
+  locked: boolean;
+  capturing: boolean;
 }
 
 const outline = (id: number | null, close = false) => {
@@ -23,14 +24,14 @@ const outline = (id: number | null, close = false) => {
 export const MeetingScreen: React.FC<MeetingScreenProps> = ({
   choice,
   onChange,
+  locked,
+  capturing,
 }) => {
   const { t } = useTranslation();
   const dialog = useRef<HTMLDialogElement>(null);
   const request = useRef(0);
   const [displays, setDisplays] = useState<MeetingDisplay[]>([]);
-  const [candidate, setCandidate] = useState<number | null>(null);
   const [highlight, setHighlight] = useState<number | null>(null);
-  const selected = displays.find(({ id }) => id === candidate);
 
   function identify(id: number | null) {
     if (!dialog.current?.open) return;
@@ -66,7 +67,6 @@ export const MeetingScreen: React.FC<MeetingScreenProps> = ({
 
   async function choose() {
     const current = ++request.current;
-    setCandidate(choice?.id ?? null);
     dialog.current?.showModal();
     try {
       const result = await commands.getMeetingDisplays();
@@ -86,7 +86,9 @@ export const MeetingScreen: React.FC<MeetingScreenProps> = ({
 
   return (
     <>
-      <SettingsGroup>
+      <div
+        className={`settings-rows border-b border-(--rule) ${locked ? "pointer-events-none opacity-65" : ""}`}
+      >
         <div className="flex min-h-14 items-center justify-between gap-3 px-4 py-3">
           <div className="min-w-0">
             <label
@@ -97,14 +99,14 @@ export const MeetingScreen: React.FC<MeetingScreenProps> = ({
                 defaultValue: "Record screen",
               })}
             </label>
-            {choice && (
+            {!locked && choice && (
               <p className="mt-1 truncate text-sm text-text/58">
                 {choice.name}
               </p>
             )}
           </div>
           <div className="flex shrink-0 items-center gap-3">
-            {choice?.multiple && (
+            {!locked && choice?.multiple && (
               <Button
                 variant="secondary"
                 aria-haspopup="dialog"
@@ -117,13 +119,14 @@ export const MeetingScreen: React.FC<MeetingScreenProps> = ({
               id="meeting-screen"
               type="checkbox"
               role="switch"
-              checked={!!choice}
+              disabled={locked}
+              checked={locked ? capturing : !!choice}
               onChange={() => (choice ? onChange(null) : void choose())}
               className="relative h-6 w-11 cursor-pointer appearance-none rounded-full bg-white/[0.09] transition-colors after:absolute after:start-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform checked:bg-background-ui checked:after:translate-x-full focus-visible:ring-4 focus-visible:ring-logo-primary/25"
             />
           </div>
         </div>
-      </SettingsGroup>
+      </div>
       <dialog
         ref={dialog}
         aria-labelledby="choose-monitor"
@@ -155,55 +158,42 @@ export const MeetingScreen: React.FC<MeetingScreenProps> = ({
         </p>
         {displays.length > 0 && (
           <div className="mt-4 grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 min-[640px]:grid-cols-3">
-            {displays.map(({ id, name, thumbnail }) => (
-              <label
-                key={id}
-                onMouseEnter={() => identify(id)}
-                onMouseLeave={() => identify(null)}
-                className="grid min-w-0 cursor-pointer gap-2 rounded-xl border border-white/8 bg-white/[0.025] p-2 has-checked:border-logo-primary/50 has-checked:bg-logo-primary/7"
-              >
-                <span
-                  className={`grid aspect-[16/10] place-items-center overflow-hidden rounded-lg border border-white/12 bg-black/30 ${highlight === id ? "outline-2 outline-offset-2 outline-logo-primary" : ""}`}
+            {displays.map((display) => {
+              const { id, name, thumbnail } = display;
+              return (
+                <button
+                  type="button"
+                  aria-pressed={choice?.id === id}
+                  onClick={() => select(display, displays.length > 1)}
+                  onFocus={() => identify(id)}
+                  onBlur={() => identify(null)}
+                  key={id}
+                  onMouseEnter={() => identify(id)}
+                  onMouseLeave={() => identify(null)}
+                  className="grid min-w-0 cursor-pointer gap-2 rounded-xl border border-white/8 bg-white/[0.025] p-2 aria-pressed:border-logo-primary/50 aria-pressed:bg-logo-primary/7"
                 >
-                  {thumbnail ? (
-                    <img
-                      className="h-full w-full object-contain"
-                      src={`data:image/jpeg;base64,${thumbnail}`}
-                      alt=""
-                    />
-                  ) : (
-                    <Monitor aria-hidden className="text-text/50" />
-                  )}
-                </span>
-                <span className="flex items-center gap-2 text-sm">
-                  <input
-                    type="radio"
-                    name="meeting-monitor"
-                    value={id}
-                    checked={candidate === id}
-                    onChange={() => setCandidate(id)}
-                    onFocus={() => identify(id)}
-                    onBlur={() => identify(null)}
-                    className="accent-background-ui"
-                  />
-                  <span className="break-words">{name}</span>
-                </span>
-              </label>
-            ))}
+                  <span
+                    className={`grid aspect-[16/10] place-items-center overflow-hidden rounded-lg border border-white/12 bg-black/30 ${highlight === id ? "outline-2 outline-offset-2 outline-logo-primary" : ""}`}
+                  >
+                    {thumbnail ? (
+                      <img
+                        className="h-full w-full object-contain"
+                        src={`data:image/jpeg;base64,${thumbnail}`}
+                        alt=""
+                      />
+                    ) : (
+                      <Monitor aria-hidden className="text-text/50" />
+                    )}
+                  </span>
+                  <span className="text-left text-sm break-words">{name}</span>
+                </button>
+              );
+            })}
           </div>
         )}
         <div className="mt-4 flex justify-end gap-2">
           <Button variant="secondary" onClick={dismiss}>
             {t("common.cancel", { defaultValue: "Cancel" })}
-          </Button>
-          <Button
-            variant="primary-soft"
-            disabled={!selected}
-            onClick={() => selected && select(selected, displays.length > 1)}
-          >
-            {t("workspace.home.selectMonitor", {
-              defaultValue: "Select monitor",
-            })}
           </Button>
         </div>
       </dialog>

@@ -20,15 +20,14 @@ let nextEventId = 1;
 
 const bindings = {
   transcribe: {
-    name: "Transcribe Shortcut",
+    name: "Dictation Shortcut",
     description: "The keyboard shortcut to record and transcribe your voice.",
     default_binding: "ctrl+space",
     current_binding: "ctrl+space",
   },
   transcribe_full_system_audio: {
-    name: "Meeting Recording Shortcut",
-    description:
-      "A dedicated shortcut that starts and stops meeting recording.",
+    name: "Recording Shortcut",
+    description: "Start or stop recording system audio and your microphone.",
     default_binding: "ctrl+fn",
     current_binding: "ctrl+fn",
   },
@@ -60,7 +59,6 @@ const bindings = {
 };
 
 const sampleSettings = {
-  record_full_system_audio: false,
   always_on_microphone: false,
   selected_microphone: "Default",
   clamshell_microphone: "Default",
@@ -127,7 +125,7 @@ const sessionStates = {
   saved: {
     stage: "complete",
     title: "Session saved",
-    subtitle: "The transcript is ready under Meetings.",
+    subtitle: "The transcript is ready in History.",
     progressLabel: "Complete",
     progressValue: 1,
     summaryText: sampleHistoryEntries[0].post_processed_text,
@@ -137,7 +135,7 @@ const sessionStates = {
   "missing-summary": {
     stage: "complete",
     title: "Session saved",
-    subtitle: "The transcript is ready under Meetings.",
+    subtitle: "The transcript is ready in History.",
     progressLabel: "Complete",
     progressValue: 1,
     summaryText: null,
@@ -194,7 +192,7 @@ const installUxReviewToolbar = () => {
     ["live", "Live"],
     ["saved", "Saved"],
     ["missing-summary", "No summary"],
-    ["history", "Transcriptions"],
+    ["history", "History"],
   ];
 
   toolbar.innerHTML = states
@@ -225,10 +223,10 @@ const installInitialNavigation = () => {
   }
 
   window.setTimeout(() => {
-    const transcriptionsButton = Array.from(
-      document.querySelectorAll("button"),
-    ).find((button) => button.textContent?.trim() === "Transcriptions");
-    transcriptionsButton?.click();
+    const historyButton = Array.from(document.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "History",
+    );
+    historyButton?.click();
   }, 250);
 };
 
@@ -248,17 +246,6 @@ const installInitialNavigation = () => {
     dev_access_override: null,
   },
   customSounds: { start: true, stop: true },
-  fullSystemAudio: {
-    supportStatus: {
-      supported: true,
-      reason: "Full-system audio recording is supported in UX review mode.",
-    },
-    readinessStatus: {
-      supported: true,
-      ready: true,
-      reason: "Screen Recording access is mocked in UX review mode.",
-    },
-  },
   historyEntries: sampleHistoryEntries,
   sessionWindowState: sessionStates[reviewState] || sessionStates.saved,
 };
@@ -353,21 +340,6 @@ const installInitialNavigation = () => {
         return [];
       case "check_custom_sounds":
         return review.customSounds;
-      case "get_full_system_audio_support_status":
-        return review.fullSystemAudio.supportStatus;
-      case "get_full_system_audio_readiness_status":
-        return review.fullSystemAudio.readinessStatus;
-      case "set_record_full_system_audio_enabled":
-        review.settings = {
-          ...review.settings,
-          record_full_system_audio: Boolean(args.enabled),
-        };
-        return {
-          requested_enabled: Boolean(args.enabled),
-          stored_enabled: Boolean(args.enabled),
-          support: review.fullSystemAudio.supportStatus,
-          readiness: review.fullSystemAudio.readinessStatus,
-        };
       case "get_history_entry":
       case "get_dictation_history":
       case "get_meeting_history": {
@@ -380,7 +352,10 @@ const installInitialNavigation = () => {
             return {
               ...entry,
               post_processed_text: summary,
-              display_text: summary || entry.transcription_text,
+              display_text:
+                entry.recording_source === "full_system_audio"
+                  ? entry.transcription_text
+                  : summary || entry.transcription_text,
               meeting:
                 entry.recording_source === "full_system_audio"
                   ? {
