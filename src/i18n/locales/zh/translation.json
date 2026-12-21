@@ -122,6 +122,7 @@
       "grant": "授予权限",
       "granted": "已授予",
       "waiting": "等待中...",
+      "settingsHint": "在“隐私与安全性”中启用 Uttr。如果已经启用，请退出 Uttr，然后从“应用程序”文件夹重新打开。",
       "allGranted": "全部完成！",
       "retry": "重试",
       "errors": {

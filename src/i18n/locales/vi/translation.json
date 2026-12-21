@@ -122,6 +122,7 @@
       "grant": "Cấp quyền",
       "granted": "Đã cấp",
       "waiting": "Đang chờ...",
+      "settingsHint": "Bật Uttr trong Quyền riêng tư & Bảo mật. Nếu đã bật, hãy thoát Uttr rồi mở lại từ thư mục Ứng dụng.",
       "allGranted": "Hoàn tất!",
       "retry": "Thử lại",
       "errors": {

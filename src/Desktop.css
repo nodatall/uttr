@@ -5,7 +5,7 @@
   font-display: swap;
 }
 
-/* Keep the main window's Tailwind tokens local to the completed setup flow. */
+/* Keep the main window's Tailwind tokens local to the workspace and permission screens. */
 .desktop-window {
   --color-background: #171819;
   --surface: #1d1e20;

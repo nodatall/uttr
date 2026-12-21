@@ -1,5 +1,3 @@
-import { NextResponse } from "next/server";
-
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
@@ -23,7 +21,7 @@ type GitHubRelease = {
 
 type MacArch = "aarch64" | "x64";
 
-function readRequestedArch(request: Request): MacArch {
+function readRequestedArch(request: Request): MacArch | null {
   const url = new URL(request.url);
   const archParam = url.searchParams.get("arch")?.toLowerCase();
 
@@ -39,6 +37,13 @@ function readRequestedArch(request: Request): MacArch {
     return "aarch64";
   }
 
+  // The legacy Mac user agent also says "Intel" on Apple Silicon.
+  const platform = request.headers
+    .get("sec-ch-ua-platform")
+    ?.replaceAll('"', "")
+    .toLowerCase();
+  if (platform && platform !== "macos") return null;
+
   const clientHintArch = request.headers
     .get("sec-ch-ua-arch")
     ?.replaceAll('"', "")
@@ -48,33 +53,29 @@ function readRequestedArch(request: Request): MacArch {
     return "x64";
   }
 
-  return "aarch64";
+  if (
+    clientHintArch === "arm" ||
+    clientHintArch === "arm64" ||
+    clientHintArch === "aarch64"
+  ) {
+    return "aarch64";
+  }
+
+  return null;
 }
 
 export function selectMacDmgAsset(
   assets: GitHubReleaseAsset[] | undefined,
   arch: MacArch,
 ) {
-  const dmgAssets = (assets || []).filter((asset) => {
-    return (
-      asset.state === "uploaded" &&
-      typeof asset.name === "string" &&
-      asset.name.endsWith(".dmg") &&
-      typeof asset.browser_download_url === "string"
-    );
-  });
-
-  const preferredPattern =
-    arch === "x64" ? /_x64\.dmg$/i : /_(aarch64|arm64)\.dmg$/i;
-
+  const suffix = arch === "x64" ? /_x64\.dmg$/i : /_(aarch64|arm64)\.dmg$/i;
   return (
-    dmgAssets.find((asset) => preferredPattern.test(asset.name || "")) ||
-    dmgAssets.find((asset) =>
-      /_(aarch64|arm64)\.dmg$/i.test(asset.name || ""),
-    ) ||
-    dmgAssets.find((asset) => /_x64\.dmg$/i.test(asset.name || "")) ||
-    dmgAssets[0] ||
-    null
+    assets?.find(
+      (asset) =>
+        asset.state === "uploaded" &&
+        suffix.test(asset.name ?? "") &&
+        typeof asset.browser_download_url === "string",
+    ) ?? null
   );
 }
 
@@ -84,6 +85,17 @@ export function getDirectMacAppDownloadUrl(arch: MacArch) {
 
 export async function GET(request: Request) {
   const arch = readRequestedArch(request);
+  // Cache the release metadata, never a visitor's architecture choice.
+  const redirect = (location: string) =>
+    new Response(null, {
+      status: 302,
+      headers: {
+        location,
+        "cache-control": "private, no-store",
+        vary: "Sec-CH-UA-Arch, Sec-CH-UA-Platform",
+      },
+    });
+  if (!arch) return redirect("/download/mac");
 
   try {
     const response = await fetch(LATEST_RELEASE_API, {
@@ -99,12 +111,7 @@ export async function GET(request: Request) {
       const asset = selectMacDmgAsset(release.assets, arch);
 
       if (asset?.browser_download_url) {
-        return NextResponse.redirect(asset.browser_download_url, {
-          status: 302,
-          headers: {
-            "cache-control": "public, s-maxage=300",
-          },
-        });
+        return redirect(asset.browser_download_url);
       }
     }
 
@@ -116,7 +123,5 @@ export async function GET(request: Request) {
     console.error("download_asset_lookup_failed", error);
   }
 
-  return NextResponse.redirect(getDirectMacAppDownloadUrl(arch), {
-    status: 302,
-  });
+  return redirect(getDirectMacAppDownloadUrl(arch));
 }

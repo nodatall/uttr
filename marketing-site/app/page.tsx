@@ -114,6 +114,12 @@ export default function Home() {
                   >
                     Download for macOS
                   </a>
+                  <a
+                    href="/download/mac"
+                    className="text-sm text-cosmic-100 underline decoration-white/40 underline-offset-4 hover:decoration-white"
+                  >
+                    Choose Mac version
+                  </a>
                 </div>
               </div>
 

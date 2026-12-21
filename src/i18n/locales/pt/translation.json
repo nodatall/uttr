@@ -122,6 +122,7 @@
       "grant": "Conceder Permissão",
       "granted": "Concedido",
       "waiting": "Aguardando...",
+      "settingsHint": "Ative o Uttr em Privacidade e Segurança. Se já estiver ativo, encerre o Uttr e abra-o novamente pela pasta Aplicativos.",
       "allGranted": "Tudo pronto!",
       "retry": "Tentar novamente",
       "errors": {

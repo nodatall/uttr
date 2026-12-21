@@ -118,6 +118,11 @@ type FullSystemAudioTestState = {
 declare global {
   interface Window {
     __testState: FullSystemAudioTestState;
+    __shortcut: (
+      hotkey_string: string,
+      key: string | null,
+      is_key_down: boolean,
+    ) => void;
     __showSettings: () => void;
     __presentMain: (id: number) => void;
     __micLevel: (levels: number[]) => void;
@@ -282,6 +287,12 @@ async function installBrowserMocks(
       });
     window.__presentMain = (id) =>
       dispatchTauriEvent("main-window-present", id);
+    window.__shortcut = (hotkey_string, key, is_key_down) =>
+      dispatchTauriEvent("handy-keys-event", {
+        hotkey_string,
+        key,
+        is_key_down,
+      });
     window.__showSettings = () => dispatchTauriEvent("show-settings", null);
     window.__micLevel = (levels) => dispatchTauriEvent("mic-level", levels);
     window.__historyUpdated = (id) => dispatchTauriEvent("history-updated", id);
@@ -786,6 +797,8 @@ async function installBrowserMocks(
               );
             }
             return null;
+          case "plugin:opener|open_url":
+            return null;
           case "change_binding":
             return { success: true, error: null };
           case "reset_binding":
@@ -1031,6 +1044,125 @@ for (const keyboard of ["tauri", "handy_keys"] as const) {
       ),
     ).toBe(false);
   });
+}
+
+async function editDictationShortcut(
+  page: Page,
+  keyboard: "tauri" | "handy_keys",
+) {
+  const state = createTestState();
+  state.settings.keyboard_implementation = keyboard;
+  await installBrowserMocks(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page
+    .getByRole("main")
+    .getByRole("button", { name: "Ctrl + Space", exact: true })
+    .click();
+  await expect(page.getByText("Press keys...", { exact: true })).toBeVisible();
+}
+
+function savedShortcuts(page: Page) {
+  return page.evaluate(() =>
+    window.__testState.invokedCommands
+      .filter(({ cmd }) => cmd === "change_binding")
+      .map(({ args }) => args.binding),
+  );
+}
+
+for (const keyboard of ["tauri", "handy_keys"] as const) {
+  test(
+    keyboard + " captures Command when WebKit omits the main key release",
+    async ({ page }) => {
+      await editDictationShortcut(page, keyboard);
+      await page.keyboard.press("Meta");
+      await page.keyboard.down("Meta");
+      await page.keyboard.down("Slash");
+      await page.keyboard.up("Meta");
+      await expect.poll(() => savedShortcuts(page)).toEqual(["command+/"]);
+      await page.keyboard.up("Slash");
+      expect(await savedShortcuts(page)).toEqual(["command+/"]);
+    },
+  );
+}
+
+test("native capture ignores Command alone and keeps the full combination through a partial event", async ({
+  page,
+}) => {
+  await editDictationShortcut(page, "handy_keys");
+  await page.evaluate(() => {
+    window.__shortcut("command_left", null, true);
+    window.__shortcut("", null, false);
+    window.__shortcut("command_left", null, true);
+    window.__shortcut("command_left+0", "0", true);
+    window.__shortcut("command_left", null, true);
+    window.__shortcut("command_left+0", "0", false);
+    window.__shortcut("", null, false);
+  });
+  await expect.poll(() => savedShortcuts(page)).toEqual(["command_left+0"]);
+});
+
+for (const timing of ["before", "after"]) {
+  test(
+    "keeps Command when the native listener reports only a digit " +
+      timing +
+      " the window event",
+    async ({ page }) => {
+      await editDictationShortcut(page, "handy_keys");
+      await page.keyboard.down("Meta");
+      const digit = () =>
+        page.evaluate(() => window.__shortcut("0", "0", true));
+      if (timing === "before") await digit();
+      await page.keyboard.down("Digit0");
+      if (timing === "after") await digit();
+      await page.keyboard.up("Digit0");
+      await page.keyboard.up("Meta");
+      await expect
+        .poll(() => savedShortcuts(page), { timeout: 1000 })
+        .toEqual(["command+0"]);
+    },
+  );
+}
+
+test("native capture still accepts fn alone", async ({ page }) => {
+  await editDictationShortcut(page, "handy_keys");
+  await page.evaluate(() => {
+    window.__shortcut("fn", null, true);
+    window.__shortcut("", null, false);
+  });
+  await expect.poll(() => savedShortcuts(page)).toEqual(["fn"]);
+});
+
+for (const [code, key] of [
+  ["Slash", "/"],
+  ["Quote", "'"],
+  ["Digit0", "0"],
+] as const) {
+  test(
+    "captures Command with " +
+      code +
+      " even when the native listener only reports Command",
+    async ({ page }, testInfo) => {
+      await editDictationShortcut(page, "handy_keys");
+      await page.evaluate(() => window.__shortcut("command_left", null, true));
+      await expect(
+        page.getByText("Left Command", { exact: true }),
+      ).toBeVisible();
+      await page.keyboard.down("Meta");
+      await page.keyboard.down(code);
+      await page.evaluate(() => window.__shortcut("", null, false));
+      await page.keyboard.up(code);
+      await page.keyboard.up("Meta");
+      await expect.poll(() => savedShortcuts(page)).toEqual(["command+" + key]);
+      await expect(
+        page.getByRole("button", { name: "Command + " + key, exact: true }),
+      ).toBeVisible();
+      if (code === "Quote")
+        await page.screenshot({
+          path: testInfo.outputPath("command-quote.png"),
+        });
+    },
+  );
 }
 
 test("desktop title bar keeps only the Uttr brand and the drag region", async ({
@@ -1346,6 +1478,96 @@ test.describe("input startup", () => {
     expect(invoked.filter((cmd) => cmd === "initialize_input")).toHaveLength(1);
     expect(invoked).not.toContain("show_main_window");
     expect(invoked).not.toContain("complete_onboarding");
+  });
+
+  test("each permission gets one native prompt while the user switches to Settings", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    state.permissions = { microphone: false, accessibility: false };
+    state.settings.onboarding_completed = false;
+    await installBrowserMocks(page, state);
+    await page.setViewportSize({ width: 920, height: 760 });
+    await page.goto("/");
+    const request = page.getByRole("button", { name: "Grant Permission" });
+    await expect(request).toHaveCount(2);
+    await page.screenshot({ path: testInfo.outputPath("permissions.png") });
+    for (const kind of ["accessibility", "microphone"] as const) {
+      const button =
+        kind === "accessibility" ? request.last() : request.first();
+      await button.evaluate((el) => {
+        for (let i = 0; i < 5; i++) (el as HTMLButtonElement).click();
+      });
+      const count = () =>
+        page.evaluate(
+          (kind) =>
+            window.__testState.invokedCommands.filter(
+              ({ cmd }) =>
+                cmd ===
+                "plugin:macos-permissions|request_" + kind + "_permission",
+            ).length,
+          kind,
+        );
+      await expect.poll(count, { timeout: 1200 }).toBe(1);
+      const settings = page.getByRole("button", {
+        name: "Open System Settings",
+      });
+      await expect(settings).toBeEnabled();
+      await page.screenshot({
+        path: testInfo.outputPath(kind + "-pending.png"),
+      });
+      await settings.click();
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              window.__testState.invokedCommands
+                .filter(({ cmd }) => cmd === "plugin:opener|open_url")
+                .at(-1)?.args.url,
+          ),
+        )
+        .toBe(
+          "x-apple.systempreferences:com.apple.preference.security?Privacy_" +
+            (kind === "accessibility" ? "Accessibility" : "Microphone"),
+        );
+      expect(await count()).toBe(1);
+      expect(await calls(page)).not.toContain("initialize_input");
+      await page.evaluate((kind) => {
+        window.__testState.permissions![kind] = true;
+      }, kind);
+      if (kind === "accessibility")
+        await expect(page.getByText("Granted", { exact: true })).toBeVisible();
+    }
+    const invoked = await ready(page);
+    expect(invoked.filter((cmd) => cmd === "initialize_input")).toHaveLength(1);
+  });
+
+  test("a failed native request can be retried without completing setup", async ({
+    page,
+  }) => {
+    const state = createTestState();
+    state.permissions = { microphone: true, accessibility: false };
+    state.commandFailures = {
+      "plugin:macos-permissions|request_accessibility_permission": {
+        error: "synthetic failure",
+      },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const grant = page.getByRole("button", { name: "Grant Permission" });
+    await grant.click();
+    await expect(page.getByRole("alert")).toContainText(
+      "Failed to request permission",
+    );
+    await page.evaluate(() => {
+      window.__testState.commandFailures = {};
+    });
+    await grant.click();
+    await expect(
+      page.getByRole("button", { name: "Waiting..." }),
+    ).toBeDisabled();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(await calls(page)).not.toContain("initialize_input");
   });
 
   test("shows hidden first-run recovery and waits for both current grants", async ({

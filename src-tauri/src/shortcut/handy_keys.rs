@@ -2338,6 +2338,21 @@ mod tests {
     }
 
     #[test]
+    fn command_with_punctuation_or_a_digit_is_a_complete_shortcut() {
+        for raw in ["command_left+/", "command_right+'", "command+0"] {
+            validate_shortcut(raw).unwrap();
+            let normalized = normalize_shortcut_for_registration(raw);
+            let hotkey = normalized.parse::<Hotkey>().unwrap();
+            assert!(hotkey.key.is_some());
+            assert!(hotkey.modifiers.contains(handy_keys::Modifiers::CMD));
+            super::super::tauri_impl::validate_shortcut(&normalized).unwrap();
+            normalized
+                .parse::<tauri_plugin_global_shortcut::Shortcut>()
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn validate_shortcut_rejects_single_non_fn_modifier() {
         assert!(validate_shortcut("ctrl").is_err());
     }

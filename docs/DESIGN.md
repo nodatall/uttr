@@ -67,7 +67,7 @@ Use this file as the shared design source of truth. It should stay broad enough 
 
 # Colors
 
-Scope the desktop palette to `.desktop-window` after setup. Onboarding, the recording overlay and floating panels keep their own colors and typography.
+Scope the desktop palette to `.desktop-window` in the workspace and permission recovery. Model setup, the recording overlay and floating panels keep their own colors and typography.
 
 Use graphite for the canvas, lighter surfaces for rows and the control color for selections. Separate sections with fine gray rules. Reserve the iris-to-aqua gradient for action outlines, enabled switches, active badges and the meeting waveform. Use muted text for captions and metadata. Preserve distinct warning and destructive states.
 

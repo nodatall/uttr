@@ -122,6 +122,7 @@
       "grant": "권한 부여",
       "granted": "승인됨",
       "waiting": "대기 중...",
+      "settingsHint": "개인정보 보호 및 보안에서 Uttr을 허용하세요. 이미 허용한 경우 Uttr을 종료한 다음 응용 프로그램 폴더에서 다시 여세요.",
       "allGranted": "모두 설정 완료!",
       "retry": "다시 시도",
       "errors": {

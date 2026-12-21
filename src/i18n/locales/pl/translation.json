@@ -122,6 +122,7 @@
       "grant": "Przyznaj uprawnienie",
       "granted": "Przyznano",
       "waiting": "Oczekiwanie...",
+      "settingsHint": "Włącz Uttr w sekcji Prywatność i ochrona. Jeśli dostęp jest już włączony, zamknij Uttr i otwórz ponownie z folderu Aplikacje.",
       "allGranted": "Wszystko gotowe!",
       "retry": "Spróbuj ponownie",
       "errors": {

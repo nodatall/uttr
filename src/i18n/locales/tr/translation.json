@@ -122,6 +122,7 @@
       "grant": "İzin Ver",
       "granted": "Verildi",
       "waiting": "Bekleniyor...",
+      "settingsHint": "Gizlilik ve Güvenlik bölümünde Uttr’a izin verin. İzin zaten açıksa Uttr’dan çıkıp Uygulamalar klasöründen yeniden açın.",
       "allGranted": "Her şey hazır!",
       "retry": "Tekrar dene",
       "errors": {

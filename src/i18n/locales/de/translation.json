@@ -122,6 +122,7 @@
       "grant": "Berechtigung erteilen",
       "granted": "Erteilt",
       "waiting": "Warten...",
+      "settingsHint": "Aktiviere Uttr unter „Datenschutz & Sicherheit“. Ist es bereits aktiviert, beende Uttr und öffne es erneut über „Programme“.",
       "allGranted": "Alles bereit!",
       "retry": "Erneut versuchen",
       "errors": {

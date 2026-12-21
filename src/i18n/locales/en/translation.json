@@ -126,6 +126,7 @@
       "grant": "Grant Permission",
       "granted": "Granted",
       "waiting": "Waiting...",
+      "settingsHint": "Enable Uttr in Privacy & Security. If it’s already on, quit Uttr and reopen it from Applications.",
       "allGranted": "All set!",
       "retry": "Try again",
       "errors": {

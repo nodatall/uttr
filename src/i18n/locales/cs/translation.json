@@ -122,6 +122,7 @@
       "grant": "Udělit oprávnění",
       "granted": "Uděleno",
       "waiting": "Čekání...",
+      "settingsHint": "Povolte Uttr v části Soukromí a zabezpečení. Pokud už má oprávnění, ukončete Uttr a znovu ho otevřete ze složky Aplikace.",
       "allGranted": "Vše připraveno!",
       "retry": "Zkusit znovu",
       "errors": {

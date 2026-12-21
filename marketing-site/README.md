@@ -44,7 +44,7 @@ npm run dev
 The site expects these runtime variables:
 
 - `NEXT_PUBLIC_SITE_URL` - public site URL used for redirects and checkout success/cancel links.
-- `NEXT_PUBLIC_DOWNLOAD_URL` - public macOS download URL used by marketing and account CTAs. Use `/download` to redirect visitors straight to the latest macOS release asset.
+- `NEXT_PUBLIC_DOWNLOAD_URL` - public macOS download URL used by marketing and account CTAs. Use `/download` to detect the Mac architecture when the browser supplies it.
 - `NEXT_PUBLIC_SUPPORT_EMAIL` - public support address shown in site UI.
 - `NEXT_PUBLIC_STRIPE_PRICE_ID_MONTHLY` - Stripe monthly subscription price ID.
 - `NEXT_PUBLIC_AGENTATION_DEV_TOOLBAR` - optional development-only Agentation toolbar toggle; set to `true` when annotating UI.
@@ -116,7 +116,7 @@ Copy the emitted signing secret to `STRIPE_WEBHOOK_SECRET`.
 - `/` landing page
 - `/account` account and subscription page
 - `/claim` anonymous install claim page
-- `/download` redirect to the latest macOS release download
+- `/download` uses the browser architecture hint to select a matching macOS installer. Without a usable hint it opens `/download/mac`. Direct links `/download?arch=intel` and `/download?arch=apple-silicon` always override detection.
 - `/legal` legal page
 - `/success` checkout success page
 - `/cancel` checkout cancellation page

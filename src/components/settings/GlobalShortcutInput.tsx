@@ -97,8 +97,18 @@ const useGlobalShortcutInputController = ({
       const rawKey = getKeyName(e, osType);
       const key = normalizeKey(rawKey);
 
-      // Remove from currently pressed keys
+      // Ignore late releases after Command has already completed the shortcut.
+      if (!keyPressedRef.current.includes(key)) return;
       keyPressedRef.current = keyPressedRef.current.filter((k) => k !== key);
+
+      // WebKit can omit the main keyup while Command is down.
+      if (osType === "macos" && key === "command" && !e.metaKey) {
+        keyPressedRef.current = [];
+        if (recordedKeys.length === 1 && recordedKeys[0] === "command") {
+          setRecordedKeys([]);
+          return;
+        }
+      }
 
       // If no keys are pressed anymore, commit the shortcut
       const updatedKeyPressed = keyPressedRef.current;

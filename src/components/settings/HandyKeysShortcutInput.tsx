@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
-import { formatKeyCombination } from "../../lib/utils/keyboard";
+import { formatKeyCombination, getKeyName } from "../../lib/utils/keyboard";
 import { ResetButton } from "../ui/ResetButton";
 import { SettingContainer } from "../ui/SettingContainer";
 import { useSettings } from "../../hooks/useSettings";
@@ -40,8 +40,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
   const [currentKeys, setCurrentKeys] = useState<string>("");
   const shortcutRef = useRef<HTMLDivElement | null>(null);
   const unlistenRef = useRef<(() => void) | null>(null);
-  // Use a ref to track currentKeys for the event handler (avoids stale closure)
-  const currentKeysRef = useRef<string>("");
   const osType = useOsType();
 
   const bindings = getSetting("bindings") || {};
@@ -70,7 +68,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
 
     setIsRecording(false);
     setCurrentKeys("");
-    currentKeysRef.current = "";
   }, [isRecording, shortcutId, stopRecordingSession, t]);
 
   // Set up event listener for handy-keys events
@@ -80,72 +77,119 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     let cleanup = false;
     let localUnlisten: (() => void) | null = null;
 
+    // A native modifier event can arrive after the webview has already seen
+    // the whole chord. Keep the main key until the first release from either.
+    let candidate = "";
+    let hasMainKey = false;
+    let webKey = "";
+    let finished = false;
+
+    const hasChord = () => hasMainKey && candidate.includes("+");
+    const remember = (shortcut: string, withKey: boolean) => {
+      // Neither half of a partial event may overwrite a complete shortcut.
+      if ((hasMainKey && !withKey) || (hasChord() && !shortcut.includes("+")))
+        return;
+      candidate = shortcut;
+      hasMainKey = withKey;
+      setCurrentKeys(shortcut);
+    };
+
+    const finish = async () => {
+      if (cleanup || finished || !candidate) return;
+      if (!hasMainKey && candidate !== "fn" && !candidate.includes("+")) {
+        // Let a lone Command/Shift/etc. go without ending capture.
+        candidate = "";
+        setCurrentKeys("");
+        return;
+      }
+      finished = true;
+      await stopRecordingSession();
+      setIsRecording(false);
+      setCurrentKeys("");
+
+      try {
+        await updateBinding(shortcutId, candidate);
+      } catch (error) {
+        console.error("Failed to change binding:", error);
+        toast.error(
+          t("settings.general.shortcut.errors.set", { error: String(error) }),
+        );
+        try {
+          await commands.resumeBinding(shortcutId);
+        } catch (resetError) {
+          console.error("Failed to reset binding:", resetError);
+          toast.error(t("settings.general.shortcut.errors.reset"));
+        }
+      }
+    };
+
     const setupListener = async () => {
-      // Listen for key events from backend
       const unlisten = await listen<HandyKeysEvent>(
         "handy-keys-event",
-        async (event) => {
-          if (cleanup) return;
-
-          const { hotkey_string, is_key_down } = event.payload;
-
-          if (is_key_down && hotkey_string) {
-            // Update both state (for display) and ref (for release handler)
-            currentKeysRef.current = hotkey_string;
-            setCurrentKeys(hotkey_string);
-          } else if (!is_key_down && currentKeysRef.current) {
-            // Key released - commit the shortcut using the ref value
-            const keysToCommit = currentKeysRef.current;
-            await stopRecordingSession();
-            setIsRecording(false);
-            setCurrentKeys("");
-            currentKeysRef.current = "";
-
-            try {
-              await updateBinding(shortcutId, keysToCommit);
-            } catch (error) {
-              console.error("Failed to change binding:", error);
-              toast.error(
-                t("settings.general.shortcut.errors.set", {
-                  error: String(error),
-                }),
-              );
-
-              try {
-                await commands.resumeBinding(shortcutId);
-              } catch (resetError) {
-                console.error("Failed to reset binding:", resetError);
-                toast.error(t("settings.general.shortcut.errors.reset"));
-              }
+        ({ payload }) => {
+          if (cleanup || finished) return;
+          const { hotkey_string, is_key_down, key } = payload;
+          if (is_key_down) {
+            if (hotkey_string) remember(hotkey_string, key !== null);
+          } else {
+            if (!hasChord() && key && hotkey_string.includes("+")) {
+              remember(hotkey_string, true);
             }
+            void finish();
           }
         },
       );
 
-      if (cleanup) {
+      if (cleanup || finished) {
         unlisten();
         return;
       }
-
       localUnlisten = unlisten;
       unlistenRef.current = unlisten;
     };
 
-    setupListener();
+    void setupListener();
 
-    // Handle escape key to cancel
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (finished || e.repeat) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        cancelRecording();
+        finished = true;
+        void cancelRecording();
+        return;
       }
+      if (osType !== "macos" || !e.metaKey || e.getModifierState("Fn")) return;
+      const key = getKeyName(e, osType);
+      if (key.length !== 1 || key === "+") return;
+      e.preventDefault();
+      webKey = e.code;
+      if (!hasChord() && !candidate.split("+").includes("fn")) {
+        remember(
+          [
+            e.ctrlKey && "ctrl",
+            e.altKey && "option",
+            e.shiftKey && "shift",
+            "command",
+            key,
+          ]
+            .filter(Boolean)
+            .join("+"),
+          true,
+        );
+      }
+    };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      // WebKit may deliver only Command's release for a Command shortcut.
+      if (webKey && (e.code === webKey || e.key === "Meta")) void finish();
     };
 
     window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("keyup", handleKeyUp, true);
 
     return () => {
       cleanup = true;
       window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("keyup", handleKeyUp, true);
       if (localUnlisten) {
         localUnlisten();
       }
@@ -154,6 +198,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     };
   }, [
     isRecording,
+    osType,
     shortcutId,
     updateBinding,
     cancelRecording,
@@ -186,10 +231,10 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
 
     // Start backend recording
     try {
-      await commands.startHandyKeysRecording(shortcutId);
+      const result = await commands.startHandyKeysRecording(shortcutId);
+      if (result.status === "error") throw new Error(result.error);
       setIsRecording(true);
       setCurrentKeys("");
-      currentKeysRef.current = "";
     } catch (error) {
       console.error("Failed to start recording:", error);
       await commands.resumeBinding(shortcutId).catch(console.error);
