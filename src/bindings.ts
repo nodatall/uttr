@@ -240,10 +240,6 @@ async changeEditModeEnabledSetting(enabled: boolean) : Promise<Result<null, stri
     else return { status: "error", error: e  as any };
 }
 },
-/**
- * Temporarily unregister a binding while the user is editing it in the UI.
- * This avoids firing the action while keys are being recorded.
- */
 async suspendBinding(id: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("suspend_binding", { id }) };
@@ -252,9 +248,6 @@ async suspendBinding(id: string) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-/**
- * Re-register the binding after the user has finished editing.
- */
 async resumeBinding(id: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("resume_binding", { id }) };
@@ -921,7 +914,7 @@ export type AskSelectionMessage = { role: string; text: string; pending: boolean
 export type AskSelectionPayload = { state: string; text: string | null; selectedText: string | null; error: string | null; sessionId: number | null; messages: AskSelectionMessage[] }
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
-export type BindingResponse = { success: boolean; binding: ShortcutBinding | null; error: string | null }
+export type BindingResponse = { kind: "saved"; binding: ShortcutBinding; macos_conflict: boolean } | { kind: "conflict"; owner: string } | { kind: "unsupported" } | { kind: "unavailable" } | { kind: "restore_failed" }
 export type ByokValidationState = "unknown" | "valid" | "invalid"
 export type ClaimTokenResult = { claim_token: string; claim_url: string; expires_at: string }
 export type CleaningPromptPreset = "strict" | "nuanced" | "custom"

@@ -136,6 +136,8 @@ If macOS input permissions are missing, show both grant states even on a hidden 
 
 List **Dictation Shortcut** and **Recording Shortcut** together at the top. Recording has no enable switch. Only an explicit start or screen selection may request screen recording access. Keep the dictation limit and auto-delete controls under **Dictations**.
 
+Show one dismissible amber warning below the affected shortcut. Name the Uttr action that owns a duplicate and link to its shortcut when available. Keep the existing shortcut on a conflict or registration failure, including resets. An enabled macOS shortcut gets an advisory after saving. Allow possible third-party overlaps unless registration fails.
+
 Settings groups are single rounded containers with internal row dividers. Each row has label content on the left and the control on the right. Descriptions should be short and only visible when they help the user decide.
 
 On supported Apple Silicon Macs, show Cohere first with the download size and a primary action during setup. Offer Parakeet and cloud dictation as alternatives. Reuse the model card for progress and cancellation.

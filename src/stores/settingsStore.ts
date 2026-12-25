@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import type {
   AppSettings as Settings,
   AudioDevice,
+  BindingResponse,
   InstallAccessSnapshot,
 } from "@/bindings";
 import { commands } from "@/bindings";
@@ -60,8 +61,7 @@ interface SettingsStore {
   refreshInstallAccess: () => Promise<void>;
   refreshAudioDevices: () => Promise<void>;
   refreshOutputDevices: () => Promise<void>;
-  updateBinding: (id: string, binding: string) => Promise<void>;
-  resetBinding: (id: string) => Promise<void>;
+  updateBinding: (id: string, binding?: string) => Promise<BindingResponse>;
   getSetting: <K extends keyof Settings>(key: K) => Settings[K] | undefined;
   isUpdatingKey: (key: string) => boolean;
   playTestSound: (soundType: "start" | "stop") => Promise<void>;
@@ -477,97 +477,28 @@ export const useSettingsStore = create<SettingsStore>()(
       }
     },
 
-    // Update a specific binding
+    // Changes and resets share the native checks. Display a new shortcut only
+    // after the OS registration and settings write have both succeeded.
     updateBinding: async (id, binding) => {
-      const { settings, setUpdating } = get();
+      const { setUpdating } = get();
       const updateKey = `binding_${id}`;
-      const originalBinding = settings?.bindings?.[id]?.current_binding;
-
       setUpdating(updateKey, true);
-
       try {
-        // Optimistic update
-        set((state) => ({
-          settings: state.settings
-            ? {
-                ...state.settings,
-                bindings: {
-                  ...state.settings.bindings,
-                  [id]: {
-                    ...state.settings.bindings[id]!,
-                    current_binding: binding,
-                  },
-                },
-              }
-            : null,
-        }));
-
-        const result = await commands.changeBinding(id, binding);
-
-        // Check if the command executed successfully
-        if (result.status === "error") {
-          throw new Error(result.error);
-        }
-
-        // Check if the binding change was successful
-        if (!result.data.success) {
-          throw new Error(result.data.error || "Failed to update binding");
-        }
-
-        if (result.data.binding && get().settings) {
-          set((state) => ({
-            settings: state.settings
-              ? {
-                  ...state.settings,
-                  bindings: {
-                    ...state.settings.bindings,
-                    [id]: result.data.binding!,
-                  },
-                }
-              : null,
+        const result =
+          binding === undefined
+            ? await commands.resetBinding(id)
+            : await commands.changeBinding(id, binding);
+        if (result.status === "error") throw new Error(result.error);
+        const response = result.data;
+        if (response.kind === "saved") {
+          set(({ settings }) => ({
+            settings: settings && {
+              ...settings,
+              bindings: { ...settings.bindings, [id]: response.binding },
+            },
           }));
         }
-      } catch (error) {
-        console.error(`Failed to update binding ${id}:`, error);
-
-        // Rollback on error
-        if (originalBinding && get().settings) {
-          set((state) => ({
-            settings: state.settings
-              ? {
-                  ...state.settings,
-                  bindings: {
-                    ...state.settings.bindings,
-                    [id]: {
-                      ...state.settings.bindings[id]!,
-                      current_binding: originalBinding,
-                    },
-                  },
-                }
-              : null,
-          }));
-        }
-
-        // Re-throw to let the caller know it failed
-        throw error;
-      } finally {
-        setUpdating(updateKey, false);
-      }
-    },
-
-    // Reset a specific binding
-    resetBinding: async (id) => {
-      const { setUpdating, refreshSettings } = get();
-      const updateKey = `binding_${id}`;
-
-      setUpdating(updateKey, true);
-
-      try {
-        checkCommandResult(await commands.resetBinding(id));
-        await refreshSettings();
-      } catch (error) {
-        console.error(`Failed to reset binding ${id}:`, error);
-        toast.error(settingErrorMessage(error));
+        return response;
       } finally {
         setUpdating(updateKey, false);
       }

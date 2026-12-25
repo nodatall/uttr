@@ -1,6 +1,10 @@
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { indexTurns } from "../../src/components/workspace/activeTurns";
-import type { MeetingPlayback, MeetingStatus } from "../../src/bindings";
+import type {
+  BindingResponse,
+  MeetingPlayback,
+  MeetingStatus,
+} from "../../src/bindings";
 
 type SessionWindowState = {
   stage: string;
@@ -15,6 +19,8 @@ type SessionWindowState = {
 };
 
 type FullSystemAudioTestState = {
+  shortcutFailure?: Exclude<BindingResponse, { kind: "saved" }>;
+  macosConflict?: boolean;
   useSettingsIpc?: boolean;
   delayKeyStatus?: boolean;
   permissions?: { microphone: boolean | "timeout"; accessibility: boolean };
@@ -118,6 +124,7 @@ type FullSystemAudioTestState = {
 declare global {
   interface Window {
     __testState: FullSystemAudioTestState;
+    __registeredShortcut: (id: string, shortcut: string) => void;
     __shortcut: (
       hotkey_string: string,
       key: string | null,
@@ -287,6 +294,8 @@ async function installBrowserMocks(
       });
     window.__presentMain = (id) =>
       dispatchTauriEvent("main-window-present", id);
+    window.__registeredShortcut = (id, shortcut) =>
+      dispatchTauriEvent("tauri-shortcut-captured", [id, shortcut]);
     window.__shortcut = (hotkey_string, key, is_key_down) =>
       dispatchTauriEvent("handy-keys-event", {
         hotkey_string,
@@ -800,9 +809,22 @@ async function installBrowserMocks(
           case "plugin:opener|open_url":
             return null;
           case "change_binding":
-            return { success: true, error: null };
-          case "reset_binding":
-            return { success: true, error: null };
+          case "reset_binding": {
+            if (e2eState.shortcutFailure) return e2eState.shortcutFailure;
+            const id = String(args.id);
+            const previous = e2eState.settings.bindings[id];
+            return {
+              kind: "saved",
+              binding: {
+                ...previous,
+                id,
+                current_binding: String(
+                  args.binding ?? previous.default_binding,
+                ),
+              },
+              macos_conflict: !!e2eState.macosConflict,
+            } satisfies BindingResponse;
+          }
           case "start_handy_keys_recording":
           case "stop_handy_keys_recording":
           case "suspend_binding":
@@ -1085,6 +1107,160 @@ for (const keyboard of ["tauri", "handy_keys"] as const) {
     },
   );
 }
+
+test("shortcut conflict stays inline and links to the owning action", async ({
+  page,
+}, testInfo) => {
+  const state = createTestState();
+  state.settings.keyboard_implementation = "handy_keys";
+  state.settings.byok_enabled = true;
+  state.settings.bindings = {
+    ...bindings,
+    transcribe: {
+      ...bindings.transcribe,
+      default_binding: "ctrl+fn",
+      current_binding: "option+space",
+    },
+    copy_last_transcript: {
+      ...bindings.copy_last_transcript,
+      current_binding: "command+fn",
+    },
+  };
+  state.shortcutFailure = { kind: "conflict", owner: "copy_last_transcript" };
+  await page.setViewportSize({ width: 920, height: 760 });
+  await installBrowserMocks(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dictation = page.getByRole("button", {
+    name: "Option + Space",
+    exact: true,
+  });
+  await dictation.click();
+  await expect(page.getByText("Press keys...")).toBeVisible();
+  await page.evaluate(() => {
+    window.__shortcut("fn", null, true);
+    window.__shortcut("command_left+fn", null, true);
+    window.__shortcut("fn", null, false);
+    window.__shortcut("", null, false);
+  });
+  const alert = page.getByRole("alert");
+  await expect(alert).toHaveText(
+    "Command + fn is already used by Copy Last Transcript.",
+  );
+  await expect(dictation).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Command + fn", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("Try another")).toHaveCount(0);
+  await page.screenshot({
+    animations: "disabled",
+    path: testInfo.outputPath("shortcut-conflict.png"),
+  });
+  await alert
+    .getByRole("button", { name: "Copy Last Transcript", exact: true })
+    .click();
+  await expect(alert).toHaveCount(0);
+  await expect(page.getByText("Press keys...")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => {
+    window.__testState.shortcutFailure = {
+      kind: "conflict",
+      owner: "transcribe_full_system_audio",
+    };
+  });
+  await page.getByRole("button", { name: "Reset Dictation Shortcut" }).click();
+  await expect(alert).toHaveText("Ctrl + fn is already used by Recording.");
+  await expect(dictation).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss shortcut warning" }).click();
+  await expect(alert).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Reset Dictation Shortcut" }).click();
+  await expect(alert).toBeVisible();
+  await page.getByRole("button", { name: "Ctrl + fn", exact: true }).click();
+  await expect(page.getByText("Press keys...")).toBeVisible();
+  await page.evaluate(() => {
+    delete window.__testState.shortcutFailure;
+    window.__shortcut("option+fn", null, true);
+    window.__shortcut("option", null, false);
+  });
+  await expect(
+    page.getByRole("button", { name: "Option + fn", exact: true }),
+  ).toBeVisible();
+  await expect(alert).toHaveCount(0);
+  await expect(dictation).toBeVisible();
+});
+
+test("macOS shortcut warning permits saving and clears on a successful retry", async ({
+  page,
+}, testInfo) => {
+  await editDictationShortcut(page, "handy_keys");
+  await page.evaluate(() => {
+    window.__testState.macosConflict = true;
+    window.__shortcut("command+space", "space", true);
+    window.dispatchEvent(new Event("blur"));
+    window.__shortcut("command", "space", false);
+  });
+  await expect(page.getByRole("alert")).toHaveText(
+    "macOS also uses Command + Space.",
+  );
+  const shortcut = page.getByRole("button", {
+    name: "Command + Space",
+    exact: true,
+  });
+  await expect(shortcut).toBeVisible();
+  expect(await savedShortcuts(page)).toEqual(["command+space"]);
+  await page.screenshot({
+    animations: "disabled",
+    path: testInfo.outputPath("shortcut-macos.png"),
+  });
+  await shortcut.click();
+  await expect(page.getByText("Press keys...")).toBeVisible();
+  await page.evaluate(() => {
+    window.__testState.macosConflict = false;
+    window.__shortcut("option+space", "space", true);
+    window.__shortcut("option", "space", false);
+  });
+  await expect(
+    page.getByRole("button", { name: "Option + Space", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("global shortcut editor captures registered keys and keeps the previous binding on registration failure", async ({
+  page,
+}, testInfo) => {
+  await editDictationShortcut(page, "tauri");
+  await page.evaluate(() => {
+    window.__testState.shortcutFailure = {
+      kind: "conflict",
+      owner: "edit_mode",
+    };
+    window.__registeredShortcut("transcribe", "ctrl+shift+e");
+  });
+  const alert = page.getByRole("alert");
+  await expect(alert).toHaveText(
+    "Ctrl + Shift + E is already used by Ask Selection.",
+  );
+  await page.evaluate(() => {
+    window.__testState.shortcutFailure = { kind: "unavailable" };
+  });
+  const original = page.getByRole("button", {
+    name: "Ctrl + Space",
+    exact: true,
+  });
+  await original.click();
+  await expect(page.getByText("Press keys...")).toBeVisible();
+  await page.keyboard.press("Alt+Space");
+  await expect(alert).toHaveText(
+    "Uttr couldn’t register Option + Space. Another app may be using it.",
+  );
+  await expect(original).toBeVisible();
+  await page.screenshot({
+    animations: "disabled",
+    path: testInfo.outputPath("shortcut-unavailable.png"),
+  });
+  expect(await savedShortcuts(page)).toEqual(["ctrl+shift+e", "option+space"]);
+});
 
 test("native capture ignores Command alone and keeps the full combination through a partial event", async ({
   page,

@@ -434,6 +434,53 @@
   font-weight: 420;
 }
 
+.shortcut-warning {
+  --warning: #f4c46f;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 6px 5px 12px;
+  color: var(--soft-text);
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 19%, transparent);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.shortcut-warning > svg {
+  flex-shrink: 0;
+  color: var(--warning);
+}
+
+.shortcut-warning :is(strong, div button) {
+  color: var(--color-text);
+  font-weight: 550;
+}
+
+.shortcut-warning div button {
+  text-decoration: underline;
+  text-decoration-color: #fff6;
+  text-underline-offset: 3px;
+}
+
+.shortcut-warning div button:hover {
+  color: var(--color-logo-primary);
+}
+
+.shortcut-warning > button {
+  padding: 6px;
+  border-radius: 4px;
+  color: var(--color-mid-gray);
+}
+
+.shortcut-warning > button:hover {
+  color: var(--color-text);
+  background: var(--control);
+}
+
 .settings-page
   :is(button, button .text-sm, input[type="number"], .text-mid-gray, p) {
   font-size: var(--text-xs);

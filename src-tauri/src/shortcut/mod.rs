@@ -185,11 +185,104 @@ pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<
 // Binding Management Commands
 // ============================================================================
 
-#[derive(Serialize, Type)]
-pub struct BindingResponse {
-    success: bool,
-    binding: Option<ShortcutBinding>,
-    error: Option<String>,
+#[derive(Debug, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BindingResponse {
+    Saved {
+        binding: ShortcutBinding,
+        macos_conflict: bool,
+    },
+    Conflict {
+        owner: String,
+    },
+    Unsupported,
+    Unavailable,
+    RestoreFailed,
+}
+
+// Compare the shortcuts as the active backend interprets them. Include inactive
+// actions and Cancel, since their shortcuts can become live without another edit.
+fn same_shortcut(a: &str, b: &str, backend: KeyboardImplementation) -> bool {
+    if backend == KeyboardImplementation::Tauri {
+        use tauri_plugin_global_shortcut::Shortcut;
+        if let (Ok(a), Ok(b)) = (a.parse::<Shortcut>(), b.parse::<Shortcut>()) {
+            return a == b;
+        }
+    }
+    let parse = |raw: &str| {
+        handy_keys::normalize_shortcut_for_registration(raw).parse::<::handy_keys::Hotkey>()
+    };
+    matches!((parse(a), parse(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn checked_binding(
+    settings: &settings::AppSettings,
+    id: &str,
+    raw: &str,
+) -> Result<ShortcutBinding, BindingResponse> {
+    let backend = settings.keyboard_implementation;
+    let binding = match backend {
+        KeyboardImplementation::HandyKeys => handy_keys::normalize_shortcut_for_registration(raw),
+        KeyboardImplementation::Tauri => raw.to_owned(),
+    };
+    let Some(previous) = settings.bindings.get(id) else {
+        return Err(BindingResponse::Unsupported);
+    };
+    if let Some((owner, _)) = settings.bindings.iter().find(|(other, saved)| {
+        other.as_str() != id && same_shortcut(&binding, &saved.current_binding, backend)
+    }) {
+        return Err(BindingResponse::Conflict {
+            owner: owner.clone(),
+        });
+    }
+    if let Err(error) = validate_shortcut_for_implementation(&binding, backend) {
+        warn!("Unsupported shortcut for {id}: {error}");
+        return Err(BindingResponse::Unsupported);
+    }
+    Ok(ShortcutBinding {
+        current_binding: binding,
+        ..previous.clone()
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_conflict(binding: &str) -> bool {
+    use std::ffi::{c_char, CString};
+    extern "C" {
+        fn uttr_system_shortcut_in_use(shortcut: *const c_char) -> bool;
+    }
+    let Ok(hotkey) = binding.parse::<::handy_keys::Hotkey>() else {
+        return false;
+    };
+    if hotkey.key.is_none() {
+        return false;
+    }
+    let Ok(shortcut) = CString::new(hotkey.to_handy_string()) else {
+        return false;
+    };
+    // The Swift bridge reads the string synchronously and retains no pointer.
+    unsafe { uttr_system_shortcut_in_use(shortcut.as_ptr()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_conflict(_: &str) -> bool {
+    false
+}
+
+fn register_or_restore(
+    updated: &ShortcutBinding,
+    previous: &ShortcutBinding,
+    mut register: impl FnMut(&ShortcutBinding) -> Result<(), String>,
+) -> Result<(), BindingResponse> {
+    if let Err(error) = register(updated) {
+        warn!("Could not register {}: {error}", updated.id);
+        if let Err(error) = register(previous) {
+            error!("Failed to restore {}: {error}", previous.id);
+            return Err(BindingResponse::RestoreFailed);
+        }
+        return Err(BindingResponse::Unavailable);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -199,148 +292,65 @@ pub fn change_binding(
     id: String,
     binding: String,
 ) -> Result<BindingResponse, String> {
-    let binding = binding_for_active_implementation(&app, &binding);
-
-    // Reject empty bindings — every shortcut should have a value
-    if binding.trim().is_empty() {
-        return Err("Binding cannot be empty".to_string());
+    let settings = get_settings(&app);
+    let updated = match checked_binding(&settings, &id, &binding) {
+        Ok(binding) => binding,
+        Err(response) => return Ok(response),
+    };
+    let previous = &settings.bindings[&id];
+    // Cancel is only registered during a recording. Never activate it globally.
+    let replace = id != "cancel" && previous.current_binding != updated.current_binding;
+    if replace {
+        if let Err(error) = unregister_shortcut(&app, previous.clone()) {
+            warn!("Could not unregister {id}: {error}");
+        }
+        if let Err(response) = register_or_restore(&updated, previous, |binding| {
+            register_shortcut(&app, binding.clone())
+        }) {
+            return Ok(response);
+        }
     }
 
-    let mut settings = settings::get_settings(&app);
-
-    // Get the binding to modify, or create it from defaults if it doesn't exist
-    let binding_to_modify = match settings.bindings.get(&id) {
-        Some(binding) => binding.clone(),
-        None => {
-            // Try to get the default binding for this id
-            let default_settings = settings::get_default_settings();
-            match default_settings.bindings.get(&id) {
-                Some(default_binding) => {
-                    warn!(
-                        "Binding '{}' not found in settings, creating from defaults",
-                        id
-                    );
-                    default_binding.clone()
-                }
-                None => {
-                    let error_msg = format!("Binding with id '{}' not found in defaults", id);
-                    warn!("change_binding error: {}", error_msg);
-                    return Ok(BindingResponse {
-                        success: false,
-                        binding: None,
-                        error: Some(error_msg),
-                    });
-                }
+    if let Err(error) = settings::update_settings(&app, |latest| {
+        latest.bindings.insert(id.clone(), updated.clone());
+    }) {
+        if replace {
+            let _ = unregister_shortcut(&app, updated.clone());
+            if let Err(error) = register_shortcut(&app, previous.clone()) {
+                error!("Failed to restore {id}: {error}");
+                return Ok(BindingResponse::RestoreFailed);
             }
         }
-    };
-
-    // If this is the cancel binding, just update the settings and return
-    // It's managed dynamically, so we don't register/unregister here
-    if id == "cancel" {
-        if let Some(mut b) = settings.bindings.get(&id).cloned() {
-            b.current_binding = binding;
-            settings.bindings.insert(id.clone(), b.clone());
-            settings::write_settings(&app, settings);
-            tray::refresh_tray(&app);
-            return Ok(BindingResponse {
-                success: true,
-                binding: Some(b.clone()),
-                error: None,
-            });
-        }
+        return Err(error);
     }
-
-    // Validate the new shortcut for the current keyboard implementation
-    if let Err(e) = validate_shortcut_for_implementation(&binding, settings.keyboard_implementation)
-    {
-        warn!("change_binding validation error: {}", e);
-        return Err(e);
-    }
-
-    // Unregister the existing binding only after the new binding validates.
-    if let Err(e) = unregister_shortcut(&app, binding_to_modify.clone()) {
-        let error_msg = format!("Failed to unregister shortcut: {}", e);
-        error!("change_binding error: {}", error_msg);
-    }
-
-    // Create an updated binding
-    let mut updated_binding = binding_to_modify.clone();
-    updated_binding.current_binding = binding;
-
-    // Register the new binding
-    if let Err(e) = register_shortcut(&app, updated_binding.clone()) {
-        let error_msg = format!("Failed to register shortcut: {}", e);
-        error!("change_binding error: {}", error_msg);
-        if let Err(restore_err) = register_shortcut(&app, binding_to_modify.clone()) {
-            error!(
-                "change_binding failed to restore original shortcut '{}': {}",
-                binding_to_modify.current_binding, restore_err
-            );
-        }
-        return Ok(BindingResponse {
-            success: false,
-            binding: None,
-            error: Some(error_msg),
-        });
-    }
-
-    // Update the binding in the settings
-    settings.bindings.insert(id, updated_binding.clone());
-
-    // Save the settings
-    settings::write_settings(&app, settings);
     tray::refresh_tray(&app);
-
-    // Return the updated binding
-    Ok(BindingResponse {
-        success: true,
-        binding: Some(updated_binding),
-        error: None,
+    Ok(BindingResponse::Saved {
+        macos_conflict: macos_conflict(&updated.current_binding),
+        binding: updated,
     })
-}
-
-fn binding_for_active_implementation(app: &AppHandle, binding: &str) -> String {
-    match get_settings(app).keyboard_implementation {
-        KeyboardImplementation::HandyKeys => {
-            handy_keys::normalize_shortcut_for_registration(binding)
-        }
-        KeyboardImplementation::Tauri => binding.to_string(),
-    }
 }
 
 #[tauri::command]
 #[specta::specta]
 pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, String> {
-    let binding = settings::get_stored_binding(&app, &id);
+    let binding = settings::get_bindings(&app)
+        .remove(&id)
+        .ok_or("Unknown shortcut")?;
     change_binding(app, id, binding.default_binding)
 }
 
-/// Temporarily unregister a binding while the user is editing it in the UI.
-/// This avoids firing the action while keys are being recorded.
+// Keep registrations intact during capture so a rejected shortcut never
+// displaces the current one, even when another app is competing for it.
 #[tauri::command]
 #[specta::specta]
-pub fn suspend_binding(app: AppHandle, id: String) -> Result<(), String> {
-    if let Some(b) = settings::get_bindings(&app).get(&id).cloned() {
-        if let Err(e) = unregister_shortcut(&app, b) {
-            error!("suspend_binding error for id '{}': {}", id, e);
-            return Err(e);
-        }
-    }
-    Ok(())
+pub fn suspend_binding(id: String) -> Result<(), String> {
+    tauri_impl::set_capture(id, true)
 }
 
-/// Re-register the binding after the user has finished editing.
 #[tauri::command]
 #[specta::specta]
-pub fn resume_binding(app: AppHandle, id: String) -> Result<(), String> {
-    if let Some(b) = settings::get_bindings(&app).get(&id).cloned() {
-        if let Err(e) = register_shortcut(&app, b) {
-            error!("resume_binding error for id '{}': {}", id, e);
-            return Err(e);
-        }
-    }
-    Ok(())
+pub fn resume_binding(id: String) -> Result<(), String> {
+    tauri_impl::set_capture(id, false)
 }
 
 // ============================================================================
@@ -1198,6 +1208,99 @@ pub fn change_show_tray_icon_setting(app: AppHandle, enabled: bool) -> Result<()
 mod tests {
     use super::*;
     use crate::managers::model::DEFAULT_LOCAL_MODEL_ID;
+
+    #[test]
+    fn shortcut_conflict_uses_physical_keys_and_includes_inactive_actions() {
+        let mut settings = settings::get_default_settings();
+        settings.keyboard_implementation = KeyboardImplementation::HandyKeys;
+        settings
+            .bindings
+            .get_mut("copy_last_transcript")
+            .unwrap()
+            .current_binding = "command+fn".into();
+        for candidate in ["command+fn", "fn+command_right", "Cmd_Left + Function"] {
+            assert!(matches!(
+                checked_binding(&settings, "transcribe", candidate),
+                Err(BindingResponse::Conflict { owner }) if owner == "copy_last_transcript"
+            ));
+        }
+        assert!(checked_binding(&settings, "copy_last_transcript", "fn+cmd").is_ok());
+        assert!(checked_binding(&settings, "transcribe", "fn").is_ok());
+        assert!(checked_binding(&settings, "transcribe", "command+/").is_ok());
+        assert!(matches!(
+            checked_binding(&settings, "transcribe", "escape"),
+            Err(BindingResponse::Conflict { owner }) if owner == "cancel"
+        ));
+        assert!(matches!(
+            checked_binding(&settings, "cancel", "fn+cmd"),
+            Err(BindingResponse::Conflict { owner }) if owner == "copy_last_transcript"
+        ));
+    }
+
+    #[test]
+    fn shortcut_conflict_prevents_reset_onto_another_binding_on_both_backends() {
+        let mut settings = settings::get_default_settings();
+        let prior = settings.bindings.get_mut("transcribe").unwrap();
+        prior.current_binding = "ctrl+/".into();
+        prior.default_binding = "ctrl+shift+9".into();
+        settings
+            .bindings
+            .get_mut("edit_mode")
+            .unwrap()
+            .current_binding = "shift+control+9".into();
+        for backend in [
+            KeyboardImplementation::Tauri,
+            KeyboardImplementation::HandyKeys,
+        ] {
+            settings.keyboard_implementation = backend;
+            assert!(matches!(
+                checked_binding(&settings, "transcribe", &settings.bindings["transcribe"].default_binding),
+                Err(BindingResponse::Conflict { owner }) if owner == "edit_mode"
+            ));
+            assert_eq!(settings.bindings["transcribe"].current_binding, "ctrl+/");
+            assert!(checked_binding(&settings, "transcribe", "ctrl+shift+0").is_ok());
+        }
+    }
+
+    #[test]
+    fn shortcut_conflict_only_rejects_an_external_shortcut_if_registration_fails() {
+        let mut settings = settings::get_default_settings();
+        settings.keyboard_implementation = KeyboardImplementation::Tauri;
+        settings
+            .bindings
+            .get_mut("transcribe")
+            .unwrap()
+            .current_binding = "ctrl+9".into();
+        let previous = &settings.bindings["transcribe"];
+        let candidate = checked_binding(&settings, "transcribe", "alt+space").unwrap();
+        assert!(matches!(
+            checked_binding(&settings, "transcribe", "ctrl+invalid-key"),
+            Err(BindingResponse::Unsupported)
+        ));
+        let mut attempts = vec![];
+        let saved = register_or_restore(&candidate, previous, |binding| {
+            attempts.push(binding.current_binding.clone());
+            Ok(())
+        });
+        assert!(saved.is_ok());
+        assert_eq!(attempts, ["alt+space"]);
+
+        attempts.clear();
+        let unavailable = register_or_restore(&candidate, previous, |binding| {
+            attempts.push(binding.current_binding.clone());
+            if binding.current_binding == "alt+space" {
+                Err("in use".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(unavailable, Err(BindingResponse::Unavailable)));
+        assert_eq!(attempts, ["alt+space", "ctrl+9"]);
+        assert!(matches!(
+            register_or_restore(&candidate, previous, |_| Err("unavailable".into())),
+            Err(BindingResponse::RestoreFailed)
+        ));
+    }
 
     #[test]
     fn saved_tauri_fn_recovers_only_after_handy_keys_registration_succeeds() {

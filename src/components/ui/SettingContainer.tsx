@@ -4,6 +4,7 @@ interface SettingContainerProps {
   title: string;
   description: string;
   children: React.ReactNode;
+  feedback?: React.ReactNode;
   descriptionMode?: "inline" | "tooltip";
   grouped?: boolean;
   layout?: "horizontal" | "stacked";
@@ -15,6 +16,7 @@ export const SettingContainer: React.FC<SettingContainerProps> = ({
   title,
   description,
   children,
+  feedback,
   grouped = false,
   layout = "horizontal",
   disabled = false,
@@ -42,7 +44,13 @@ export const SettingContainer: React.FC<SettingContainerProps> = ({
     : "flex min-h-[56px] flex-col items-start gap-3 rounded-2xl border border-white/7 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-6";
 
   return (
-    <div className={horizontalContainerClasses}>
+    <div
+      className={
+        feedback
+          ? `${horizontalContainerClasses} flex-wrap !gap-y-2`
+          : horizontalContainerClasses
+      }
+    >
       <div className="w-full min-w-0 sm:max-w-[58%]">
         <h3
           className={`text-[15px] leading-5 font-medium ${disabled ? "opacity-50" : "text-text/92"}`}
@@ -51,6 +59,7 @@ export const SettingContainer: React.FC<SettingContainerProps> = ({
         </h3>
       </div>
       <div className="relative w-full sm:w-auto">{children}</div>
+      {feedback}
     </div>
   );
 };

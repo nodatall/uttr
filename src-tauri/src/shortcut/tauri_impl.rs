@@ -4,12 +4,27 @@
 //! global-shortcut plugin.
 
 use log::{error, warn};
-use tauri::AppHandle;
+use std::sync::Mutex;
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::settings::{self, get_settings, ShortcutBinding};
 
 use super::handler::handle_shortcut_event;
+
+// A registered global shortcut can be consumed before it reaches the webview.
+// Forward it to the active editor instead of running its action.
+static CAPTURE: Mutex<Option<String>> = Mutex::new(None);
+
+pub(super) fn set_capture(id: String, active: bool) -> Result<(), String> {
+    let mut editor = CAPTURE.lock().map_err(|_| "Shortcut editor unavailable")?;
+    if active {
+        *editor = Some(id);
+    } else if editor.as_ref() == Some(&id) {
+        *editor = None;
+    }
+    Ok(())
+}
 
 /// Initialize shortcuts using Tauri's global-shortcut plugin
 pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
@@ -43,6 +58,10 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
 /// Validate a shortcut string for the Tauri global-shortcut implementation.
 /// Tauri requires at least one non-modifier key and doesn't support the fn key.
 pub fn validate_shortcut(raw: &str) -> Result<(), String> {
+    parse_shortcut(raw).map(|_| ())
+}
+
+fn parse_shortcut(raw: &str) -> Result<Shortcut, String> {
     if raw.trim().is_empty() {
         return Err("Shortcut cannot be empty".into());
     }
@@ -63,36 +82,17 @@ pub fn validate_shortcut(raw: &str) -> Result<(), String> {
     // Check for at least one non-modifier key
     let has_non_modifier = parts.iter().any(|part| !modifiers.contains(&part.as_str()));
 
-    if has_non_modifier {
-        Ok(())
-    } else {
-        Err("Tauri shortcuts must include a main key (letter, number, F-key, etc.) in addition to modifiers".into())
+    if !has_non_modifier {
+        return Err("Tauri shortcuts must include a main key (letter, number, F-key, etc.) in addition to modifiers".into());
     }
+    // Parse before dropping an existing registration. A parse error does not
+    // mean another application has claimed the shortcut.
+    raw.parse::<Shortcut>().map_err(|e| e.to_string())
 }
 
 /// Register a shortcut using Tauri's global-shortcut plugin
 pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
-    // Validate for Tauri requirements
-    if let Err(e) = validate_shortcut(&binding.current_binding) {
-        warn!(
-            "register_tauri_shortcut validation error for binding '{}': {}",
-            binding.current_binding, e
-        );
-        return Err(e);
-    }
-
-    // Parse shortcut and return error if it fails
-    let shortcut = match binding.current_binding.parse::<Shortcut>() {
-        Ok(s) => s,
-        Err(e) => {
-            let error_msg = format!(
-                "Failed to parse shortcut '{}': {}",
-                binding.current_binding, e
-            );
-            error!("register_tauri_shortcut parse error: {}", error_msg);
-            return Err(error_msg);
-        }
-    };
+    let shortcut = parse_shortcut(&binding.current_binding)?;
 
     // Prevent duplicate registrations that would silently shadow one another
     if app.global_shortcut().is_registered(shortcut) {
@@ -103,10 +103,18 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
 
     // Clone binding.id for use in the closure
     let binding_id_for_closure = binding.id.clone();
+    let registered = binding.current_binding.clone();
 
     app.global_shortcut()
         .on_shortcut(shortcut, move |app_handle, scut, event| {
             if scut == &shortcut {
+                let editor = CAPTURE.lock().ok().and_then(|editor| editor.clone());
+                if let Some(editor) = editor {
+                    if event.state == ShortcutState::Pressed {
+                        let _ = app_handle.emit("tauri-shortcut-captured", (editor, &registered));
+                    }
+                    return;
+                }
                 let shortcut_string = scut.into_string();
                 let is_pressed = event.state == ShortcutState::Pressed;
                 handle_shortcut_event(

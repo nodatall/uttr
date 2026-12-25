@@ -331,8 +331,10 @@ impl HandyKeysState {
 
         // Start the manager thread
         let app_clone = app.clone();
+        let recording_running = Arc::new(AtomicBool::new(false));
+        let capturing = Arc::clone(&recording_running);
         let thread_handle = thread::spawn(move || {
-            Self::manager_thread(cmd_rx, app_clone);
+            Self::manager_thread(cmd_rx, app_clone, capturing);
         });
 
         Ok(Self {
@@ -341,12 +343,16 @@ impl HandyKeysState {
             recording_listener: Mutex::new(None),
             is_recording: AtomicBool::new(false),
             recording_binding_id: Mutex::new(None),
-            recording_running: Arc::new(AtomicBool::new(false)),
+            recording_running,
         })
     }
 
     /// The main manager thread - owns the HotkeyManager and processes commands
-    fn manager_thread(cmd_rx: Receiver<ManagerCommand>, app: AppHandle) {
+    fn manager_thread(
+        cmd_rx: Receiver<ManagerCommand>,
+        app: AppHandle,
+        capturing: Arc<AtomicBool>,
+    ) {
         info!("handy-keys manager thread started");
 
         // Create the HotkeyManager in this thread
@@ -395,6 +401,11 @@ impl HandyKeysState {
         loop {
             // Check for hotkey events (non-blocking)
             while let Some(event) = manager.try_recv() {
+                // The editor's independent listener receives these keys. Do not
+                // trigger another action (especially Copy Last) during capture.
+                if capturing.load(Ordering::Acquire) && event.state == HotkeyState::Pressed {
+                    continue;
+                }
                 if let Some((binding_id, hotkey_string)) = hotkey_to_binding.get(&event.id) {
                     debug!(
                         "handy-keys event: binding={}, hotkey={}, state={:?}",
@@ -423,6 +434,9 @@ impl HandyKeysState {
                         break;
                     };
                     let received_at = Instant::now();
+                    if capturing.load(Ordering::Acquire) && event.is_key_down {
+                        continue;
+                    }
                     let isolated_fn_down = starts_isolated_fn_press(
                         &event,
                         fn_gesture.down,

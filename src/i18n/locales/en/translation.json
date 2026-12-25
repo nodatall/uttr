@@ -179,6 +179,25 @@
         "none": "No shortcuts configured",
         "notFound": "Shortcut not found",
         "pressKeys": "Press keys...",
+        "reset": "Reset {{name}}",
+        "dismiss": "Dismiss shortcut warning",
+        "actions": {
+          "transcribe": "Dictation",
+          "transcribe_full_system_audio": "Recording",
+          "copy_last_transcript": "Copy Last Transcript",
+          "transcribe_with_post_process": "Post-Processing",
+          "edit_mode": "Ask Selection",
+          "cancel": "Cancel Recording"
+        },
+        "warnings": {
+          "conflict": "<keycap>{{shortcut}}</keycap> is already used by <action>{{owner}}</action>.",
+          "saved": "macOS also uses <keycap>{{shortcut}}</keycap>.",
+          "unsupported": "Uttr doesn’t support <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Uttr couldn’t register <keycap>{{shortcut}}</keycap>. Another app may be using it.",
+          "restore_failed": "Uttr couldn’t restore your shortcut. Choose a new one.",
+          "capture": "Uttr couldn’t listen for a shortcut.",
+          "save": "Uttr couldn’t save your shortcut."
+        },
         "bindings": {
           "transcribe": {
             "name": "Dictation Shortcut",
