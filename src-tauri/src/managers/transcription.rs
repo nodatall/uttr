@@ -1617,11 +1617,7 @@ impl TranscriptionManager {
         }
     }
 
-    fn apply_transcription_filters(
-        &self,
-        raw_transcription: String,
-        settings: &AppSettings,
-    ) -> String {
+    fn apply_transcription_filters(raw_transcription: String, settings: &AppSettings) -> String {
         let corrected_result = if !settings.custom_words.is_empty() {
             apply_custom_words(
                 &raw_transcription,
@@ -1640,10 +1636,10 @@ impl TranscriptionManager {
         raw: String,
         samples: &[f32],
     ) -> DictationTranscription {
-        let text = self.filter_with_audio_levels(
+        let text = Self::filter_with_audio_levels(
             raw,
             &get_settings(&self.app_handle),
-            audio_levels(samples),
+            || audio_levels(samples),
             DICTATION_NO_SPEECH_CUTOFF.is_some(),
         );
         if text.trim().is_empty() {
@@ -1654,18 +1650,18 @@ impl TranscriptionManager {
     }
 
     fn filter_with_audio_levels(
-        &self,
         raw_transcription: String,
         settings: &AppSettings,
-        levels: Option<(f32, f32)>,
+        levels: impl FnOnce() -> Option<(f32, f32)>,
         retire_phrase_filter: bool,
     ) -> String {
-        let mut filtered_result = self.apply_transcription_filters(raw_transcription, settings);
+        let mut filtered_result = Self::apply_transcription_filters(raw_transcription, settings);
         let suppress = if retire_phrase_filter {
+            // Only punctuation left after cleanup needs a scan of the recording at Stop.
             is_punctuation_only_transcription(&filtered_result)
-                && levels.is_some_and(is_near_silent_punctuation_candidate)
+                && levels().is_some_and(is_near_silent_punctuation_candidate)
         } else {
-            should_suppress_silence_hallucination(levels, &filtered_result)
+            should_suppress_silence_hallucination(levels(), &filtered_result)
         };
         if suppress {
             info!("Suppressing likely silence hallucination for near-silent audio");
@@ -3409,9 +3405,9 @@ impl TranscriptionManager {
 
         let settings = get_settings(&self.app_handle);
         let final_result = if local {
-            self.filter_with_audio_levels(raw, &settings, audio_levels(full_samples), true)
+            Self::filter_with_audio_levels(raw, &settings, || audio_levels(full_samples), true)
         } else {
-            self.apply_transcription_filters(raw, &settings)
+            Self::apply_transcription_filters(raw, &settings)
         };
         info!(
             "Incremental transcription finalized with {} chunk(s)",
@@ -3443,7 +3439,7 @@ impl TranscriptionManager {
         }
 
         let settings = get_settings(&self.app_handle);
-        let final_result = self.apply_transcription_filters(raw, &settings);
+        let final_result = Self::apply_transcription_filters(raw, &settings);
         info!(
             "Incremental transcription finalized from completed chunks reason={} completed_chunks={} next_chunk_start={} tail_samples={}",
             reason,
@@ -3583,7 +3579,7 @@ impl TranscriptionManager {
                 &settings,
                 None,
             )?;
-            let text = manager.filter_with_audio_levels(result.text, &settings, levels, false);
+            let text = Self::filter_with_audio_levels(result.text, &settings, || levels, false);
             manager.maybe_unload_immediately("meeting phrase");
             let segments = result.segments.unwrap_or_default();
             let mut phrases = Vec::new();
@@ -3594,7 +3590,7 @@ impl TranscriptionManager {
                     return Ok(vec![text.into()]);
                 }
                 phrases.push(MeetingTranscription {
-                    text: manager.apply_transcription_filters(segment.text, &settings),
+                    text: Self::apply_transcription_filters(segment.text, &settings),
                     offsets: Some((start, end)),
                 });
             }
@@ -3713,10 +3709,10 @@ impl TranscriptionManager {
             return Ok(DictationTranscription::NoSpeech);
         };
         let raw_empty = raw_transcription.trim().is_empty();
-        let filtered_result = self.filter_with_audio_levels(
+        let filtered_result = Self::filter_with_audio_levels(
             raw_transcription,
             settings,
-            levels,
+            || levels,
             retire_phrase_filter,
         );
         if let Some(id) = operation.filter(|_| filtered_result.trim().is_empty()) {
@@ -4430,6 +4426,40 @@ mod tests {
             *sample += 0.0009 * phase.sin();
         }
         assert!(!context.reject_output(evidence, &room, None, "Thank you."));
+    }
+
+    #[test]
+    fn dictation_only_reads_audio_levels_for_punctuation_after_cleanup() {
+        let settings = crate::settings::get_default_settings();
+        for (raw, expected) in [
+            ("Um, send it.", "send it."),
+            ("uh", ""),
+            ("Thank you.", "Thank you."),
+        ] {
+            let text = TranscriptionManager::filter_with_audio_levels(
+                raw.into(),
+                &settings,
+                || panic!("unnecessary audio scan for {raw}"),
+                true,
+            );
+            assert_eq!(text, expected);
+        }
+        for (samples, expected) in [(&[0.001][..], ""), (&[0.1], "..."), (&[], "...")] {
+            let text = TranscriptionManager::filter_with_audio_levels(
+                "Um, ...".into(),
+                &settings,
+                || audio_levels(samples),
+                true,
+            );
+            assert_eq!(text, expected);
+        }
+        assert!(TranscriptionManager::filter_with_audio_levels(
+            "Thank you.".into(),
+            &settings,
+            || audio_levels(&[0.001]),
+            false,
+        )
+        .is_empty());
     }
 
     #[test]
