@@ -936,14 +936,25 @@ fn meeting_playback(root: &Path, file_name: &str) -> Option<MeetingPlayback> {
 fn read_meeting_turns(file: File) -> Vec<MeetingTurn> {
     // Stream the feed, bounding even a damaged line. Only complete, final
     // speech events can supply timing. Media paths never come from the feed.
-    let mut reader = BufReader::new(file);
+    const MAX_LINE_BYTES: usize = 256 * 1024;
+    let mut reader = BufReader::with_capacity(MAX_LINE_BYTES / 4, file);
     let mut line = Vec::new();
     let mut turns = Vec::new();
     loop {
+        // "transcript" needs an 'n' or a JSON escape. Ignore 'n' in null
+        // cursor coordinates. Skip only complete rows in this smaller buffer
+        // so split and oversized rows still go through the bounded read.
+        let buffered = reader.buffer();
+        let candidate = memchr::memchr2_iter(b'n', b'\\', buffered)
+            .find(|&i| !buffered[i..].starts_with(b"null"))
+            .unwrap_or(buffered.len());
+        if let Some(newline) = memchr::memrchr(b'\n', &buffered[..candidate]) {
+            reader.consume(newline + 1);
+        }
         line.clear();
         if reader
             .by_ref()
-            .take(256 * 1024)
+            .take(MAX_LINE_BYTES as u64)
             .read_until(b'\n', &mut line)
             .is_err()
             || !line.ends_with(b"\n")
@@ -1315,6 +1326,39 @@ mod tests {
         assert_eq!(playback.turns.len(), 2);
         assert_eq!(playback.turns[0].text, "first");
         assert!(playback.turns[1].approximate);
+    }
+
+    #[test]
+    fn meeting_playback_keeps_escaped_and_split_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let cursor = r#"{"type":"cursor","x":null,"y":null}"#;
+        let turn = r#"{"type":"transcript","final":true,"source":"microphone","text":"split","start_ms":1,"end_ms":2,"approximate":false}"#;
+        let escaped = turn.replace('n', r"\u006e").replace("split", "escaped");
+        let split = turn.replacen('{', r#"{"x":null,"#, 1);
+        let prefix = format!("{cursor}\n{cursor}\n{escaped}\n{cursor}\n");
+        // End the first buffer just before the 'n' in "transcript".
+        let padding = " ".repeat(64 * 1024 - prefix.len() - split.find("nscript").unwrap());
+        fs::write(&path, format!("{prefix}{padding}{split}\n")).unwrap();
+        let turns = read_meeting_turns(File::open(&path).unwrap());
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].text, "escaped");
+        assert_eq!(turns[1].text, "split");
+    }
+
+    #[test]
+    fn meeting_playback_stops_at_oversized_non_speech_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let turn = r#"{"type":"transcript","final":true,"source":"microphone","text":"ok","start_ms":1,"end_ms":2,"approximate":false}"#;
+        for (bytes, expected) in [(256 * 1024, 2), (256 * 1024 + 1, 1)] {
+            let damaged = "x".repeat(bytes - 1);
+            fs::write(&path, format!("{turn}\n{damaged}\n{turn}\n")).unwrap();
+            assert_eq!(
+                read_meeting_turns(File::open(&path).unwrap()).len(),
+                expected
+            );
+        }
     }
 
     #[cfg(unix)]

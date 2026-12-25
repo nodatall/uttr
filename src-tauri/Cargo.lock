@@ -2875,6 +2875,7 @@ dependencies = [
  "hound",
  "libc",
  "log",
+ "memchr",
  "natural",
  "ndarray",
  "objc2-core-foundation",
