@@ -144,7 +144,7 @@ const MIN_ONE_CHUNK_INCREMENTAL_FINALIZATION_SAMPLES: usize = SAMPLE_RATE * 15;
 // Calibrated and activated together with dictation phrase-filter retirement.
 // None collects content-free evidence without rejecting audio during calibration.
 // Synchronized eight-phase evidence, including model-only terminal context.
-const DICTATION_NO_SPEECH_CUTOFF: Option<f32> = Some(0.16);
+const DICTATION_NO_SPEECH_CUTOFF: Option<f32> = SpeechEvidence::NO_SPEECH_CUTOFF;
 
 pub(crate) fn is_accidental_fn_tap(observed_fn_hold: Option<Duration>) -> bool {
     // This is a gesture policy. Pre-roll, upload padding, speech scores, and
@@ -234,9 +234,7 @@ impl DictationRequestContext {
         text: &str,
         empty_soniox: bool,
     ) -> Option<String> {
-        if !text.trim().is_empty()
-            || !matches!(evidence, SpeechEvidence::Complete { max_score } if (0.5..=1.0).contains(&max_score))
-        {
+        if !text.trim().is_empty() || !evidence.is_positive() {
             return None;
         }
         if empty_soniox {
@@ -344,10 +342,10 @@ impl DictationRequestContext {
             .zip(max_score)
             .is_some_and(|(cutoff, score)| score < cutoff);
         info!(
-            "Dictation speech gate operation={} boundary={} start={} end={} max_score={:?} enabled={} rejected={}",
+            "Dictation speech gate operation={} boundary={} start={} end={} evidence={:?} enabled={} rejected={}",
             self.operation_id, boundary,
             ranges.first().map_or(0, |range| range.start),
-            ranges.last().map_or(0, |range| range.end), max_score,
+            ranges.last().map_or(0, |range| range.end), evidence,
             DICTATION_NO_SPEECH_CUTOFF.is_some(), reject
         );
         if reject {
@@ -4356,6 +4354,7 @@ mod tests {
         for ms in [86, 111, 143] {
             for evidence in [
                 SpeechEvidence::Unknown,
+                SpeechEvidence::PositivePrefix,
                 SpeechEvidence::Complete { max_score: 1.0 },
             ] {
                 for text in ["Thank you.", "Bye.", "Yes."] {
@@ -4489,11 +4488,19 @@ mod tests {
     }
 
     #[test]
+    fn speech_gate_only_rejects_complete_scores_below_the_cutoff() {
+        let context = DictationRequestContext::new("transcribe", 59, None);
+        let rejects = |evidence| context.reject_evidence(evidence, &[0..1000], "request");
+        assert!(rejects(SpeechEvidence::Complete { max_score: 0.159 }));
+        assert!(!rejects(SpeechEvidence::Complete { max_score: 0.16 }));
+        assert!(!rejects(SpeechEvidence::PositivePrefix));
+        assert!(!rejects(SpeechEvidence::Unknown));
+    }
+
+    #[test]
     fn empty_dictation_requires_a_failed_route_and_positive_speech_evidence() {
         let context = DictationRequestContext::new("transcribe", 60, None);
-        let speech = SpeechEvidence::Complete {
-            max_score: 0.9619064,
-        };
+        let speech = SpeechEvidence::Complete { max_score: 0.5 };
         assert!(context.empty_dictation_reason(speech, "", false).is_none());
         assert_eq!(
             context.empty_dictation_reason(speech, "", true).as_deref(),
@@ -4501,6 +4508,10 @@ mod tests {
         );
         context.attempts.lock().unwrap().groq_fallback =
             Some(groq_client::DirectTranscriptionErrorKind::NetworkError);
+        assert_eq!(
+            context.empty_dictation_reason(SpeechEvidence::PositivePrefix, "", false),
+            context.empty_dictation_reason(speech, "", false)
+        );
         assert_eq!(
             context
                 .empty_dictation_reason(speech, "  ", false)
@@ -4514,6 +4525,7 @@ mod tests {
             SpeechEvidence::Unknown,
             SpeechEvidence::Complete { max_score: 0.01 },
             SpeechEvidence::Complete { max_score: 0.29 },
+            SpeechEvidence::Complete { max_score: 0.499 },
             SpeechEvidence::Complete {
                 max_score: f32::NAN,
             },
