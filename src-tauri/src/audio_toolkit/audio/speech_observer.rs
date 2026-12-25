@@ -3,7 +3,7 @@ use ndarray::{Array1, Array2, Array3};
 use ort::{session::builder::GraphOptimizationLevel, value::Value};
 use std::{
     collections::VecDeque,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -25,10 +25,29 @@ const MAX_RETAINED_BLOCKS: usize = MAX_SAMPLES / CAPTURE_FRAME_SAMPLES + 32;
 // At most one capture frame or one terminal batch can be ahead of other phases.
 const MAX_PENDING_SCORES: usize = TERMINAL_FRAMES + 2;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum SpeechEvidence {
+    #[default]
     Unknown,
-    Complete { max_score: f32 },
+    Complete {
+        max_score: f32,
+    },
+    /// A synchronized interval settled both gates. The exact maximum is unknown.
+    PositivePrefix,
+}
+
+impl SpeechEvidence {
+    // None collects full scores for calibration and keeps the phrase filter enabled.
+    pub(crate) const NO_SPEECH_CUTOFF: Option<f32> = Some(0.16);
+    const POSITIVE_SCORES: RangeInclusive<f32> = 0.5..=1.0;
+
+    pub(crate) fn is_positive(self) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Complete { max_score } => Self::POSITIVE_SCORES.contains(&max_score),
+            Self::PositivePrefix => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -36,9 +55,8 @@ struct EvidenceState {
     retained_blocks: usize,
     retained_samples: usize,
     retained_source_end: usize,
-    max_score: f32,
+    evidence: SpeechEvidence,
     raw_samples: usize,
-    complete: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -167,12 +185,10 @@ impl DictationAnalysis {
         let Ok(state) = self.session.state.try_lock() else {
             return SpeechEvidence::Unknown;
         };
-        if !state.complete || self.session.invalid.load(Ordering::Acquire) {
+        if self.session.invalid.load(Ordering::Acquire) {
             return SpeechEvidence::Unknown;
         }
-        SpeechEvidence::Complete {
-            max_score: state.max_score,
-        }
+        state.evidence
     }
 
     /// The deadline belongs to release, not to the later ASR/output completion.
@@ -419,6 +435,7 @@ struct WorkerSession {
     session: Arc<Session>,
     phases: [Phase; 8],
     raw_samples: usize,
+    positive_prefix: Option<usize>,
     cursor: i64,
     max_score: f64,
     intervals: usize,
@@ -431,6 +448,7 @@ impl WorkerSession {
             session,
             phases: PHASES.map(Phase::new),
             raw_samples: 0,
+            positive_prefix: None,
             cursor: 0,
             max_score: 0.0,
             intervals: 0,
@@ -495,6 +513,9 @@ impl WorkerSession {
             return;
         }
         self.raw_samples += samples.len();
+        if self.positive_prefix.is_some() {
+            return;
+        }
         for index in 0..PHASES.len() {
             self.phases[index].pending.extend_from_slice(samples);
             while self.phases[index].pending.len() >= MODEL_FRAME_SAMPLES {
@@ -507,10 +528,18 @@ impl WorkerSession {
                 }
             }
         }
+        // The maximum across synchronized intervals can only increase. Keep
+        // validating and counting every subsequent block until Finish.
+        let max_score = self.max_score as f32;
+        if SpeechEvidence::NO_SPEECH_CUTOFF.is_some_and(|cutoff| max_score >= cutoff)
+            && SpeechEvidence::POSITIVE_SCORES.contains(&max_score)
+        {
+            self.positive_prefix = Some(self.raw_samples);
+        }
     }
 
     fn finish(&mut self, model: &mut Model) {
-        if self.raw_samples < MODEL_FRAME_SAMPLES {
+        if self.raw_samples < MODEL_FRAME_SAMPLES || self.positive_prefix.is_some() {
             return;
         }
         for index in 0..PHASES.len() {
@@ -534,6 +563,17 @@ impl WorkerSession {
                 }
             }
         }
+    }
+
+    fn covered(&self) -> bool {
+        self.phases.iter().all(|phase| match self.positive_prefix {
+            // Only claim coverage up to the last synchronized interval.
+            Some(prefix) => {
+                phase.covered_samples >= self.cursor as usize
+                    && phase.covered_samples + phase.pending.len() == prefix
+            }
+            None => phase.covered_samples == self.raw_samples,
+        })
     }
 }
 
@@ -611,10 +651,7 @@ fn run_worker(model_path: PathBuf, rx: mpsc::Receiver<Message>) {
                 let terminal_micros = terminal_started.elapsed().as_micros();
                 let mut state = session.state.lock().unwrap();
                 state.raw_samples = worker.raw_samples;
-                let covered = worker
-                    .phases
-                    .iter()
-                    .all(|phase| phase.covered_samples == worker.raw_samples);
+                let covered = worker.covered();
                 if state.retained_source_end > worker.raw_samples
                     || (worker.raw_samples >= MODEL_FRAME_SAMPLES && !covered)
                 {
@@ -622,12 +659,19 @@ fn run_worker(model_path: PathBuf, rx: mpsc::Receiver<Message>) {
                     session.invalidate(3);
                     state = session.state.lock().unwrap();
                 }
-                state.complete = !session.invalid.load(Ordering::Acquire)
+                let complete = !session.invalid.load(Ordering::Acquire)
                     && covered
                     && worker.raw_samples >= MODEL_FRAME_SAMPLES
                     && worker.intervals > 0;
-                state.max_score = worker.max_score as f32;
-                let complete = state.complete;
+                state.evidence = if !complete {
+                    SpeechEvidence::Unknown
+                } else if worker.positive_prefix.is_some() {
+                    SpeechEvidence::PositivePrefix
+                } else {
+                    SpeechEvidence::Complete {
+                        max_score: worker.max_score as f32,
+                    }
+                };
                 let retained_samples = state.retained_samples;
                 drop(state);
                 // Publish after releasing the evidence lock. A late cancellation still wins.
@@ -642,6 +686,7 @@ fn run_worker(model_path: PathBuf, rx: mpsc::Receiver<Message>) {
                     5 => "model-error",
                     _ if worker.raw_samples < MODEL_FRAME_SAMPLES => "insufficient-real-audio",
                     _ if !complete => "incomplete-analysis",
+                    _ if worker.positive_prefix.is_some() => "positive-prefix",
                     _ => "complete",
                 };
                 let release_elapsed = session
@@ -651,7 +696,7 @@ fn run_worker(model_path: PathBuf, rx: mpsc::Receiver<Message>) {
                     .map(|readiness| readiness.deadline - OUTPUT_WAIT)
                     .map(|released| released.elapsed().as_micros());
                 log::info!(
-                    "[speech-observer] binding={} operation={} raw_samples={} retained_samples={} max_score={:.9} complete={} reason={} init_us={} process_us={} terminal_us={} release_elapsed_us={:?}",
+                    "[speech-observer] binding={} operation={} raw_samples={} retained_samples={} observed_max_score={:.9} complete={} reason={} init_us={} process_us={} terminal_us={} release_elapsed_us={:?}",
                     session.binding_id, session.operation_id, worker.raw_samples, retained_samples,
                     worker.max_score, complete, reason, init_micros, worker.process_micros,
                     terminal_micros, release_elapsed,
@@ -661,5 +706,91 @@ fn run_worker(model_path: PathBuf, rx: mpsc::Receiver<Message>) {
     }
     if let Some(worker) = active {
         worker.session.invalidate(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_until(ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready() {
+            assert!(Instant::now() < deadline, "observer did not drain");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn analyze(
+        observer: &SpeechObserver,
+        operation_id: u64,
+        samples: &[f32],
+        retained_end: usize,
+    ) -> DictationAnalysis {
+        let analysis = observer.begin("transcribe", operation_id);
+        analysis.observe(samples, Some(samples.len()));
+        analysis.retain(retained_end, 0..retained_end);
+        // The retained block is queued after all samples, including any positive prefix.
+        wait_until(|| analysis.session.state.lock().unwrap().retained_blocks == 1);
+        assert!(matches!(
+            analysis.whole_recording_evidence(),
+            SpeechEvidence::Unknown
+        ));
+        analysis.finish();
+        wait_until(|| *analysis.session.completion.borrow() != Completion::Pending);
+        analysis
+    }
+
+    fn positive_samples() -> Vec<f32> {
+        // A synthetic harmonic sweep crosses the positive threshold before the quiet tail.
+        let mut samples: Vec<f32> = (0..16_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let phase = std::f32::consts::TAU * (130.0 + 120.0 * t) * t;
+                (1..=32)
+                    .map(|k| (phase * k as f32).sin() / k as f32)
+                    .sum::<f32>()
+                    * (0.1 + 0.09 * (34.0 * t).sin())
+            })
+            .collect();
+        samples.resize(32_001, 0.0);
+        samples
+    }
+
+    #[test]
+    fn positive_prefix_still_requires_the_entire_retained_range() {
+        let observer = SpeechObserver::new("resources/models/silero_vad_v4.onnx".into());
+        let samples = positive_samples();
+        let invalid = analyze(&observer, 1, &samples, samples.len() + 1);
+        assert!(invalid.session.invalid.load(Ordering::Acquire));
+        assert!(matches!(
+            invalid.whole_recording_evidence(),
+            SpeechEvidence::Unknown
+        ));
+    }
+
+    #[test]
+    fn positive_prefix_expires_on_invalidation_and_never_carries_into_silence() {
+        let observer = SpeechObserver::new("resources/models/silero_vad_v4.onnx".into());
+        let samples = positive_samples();
+        let valid = analyze(&observer, 1, &samples, samples.len());
+        assert!(matches!(
+            valid.whole_recording_evidence(),
+            SpeechEvidence::PositivePrefix
+        ));
+        let state = valid.session.state.lock().unwrap();
+        assert_eq!(state.raw_samples, samples.len());
+        assert_eq!(state.retained_samples, samples.len());
+        drop(state);
+
+        let silence = analyze(&observer, 2, &[0.0; 1_001], 1_001);
+        assert!(matches!(silence.whole_recording_evidence(),
+            SpeechEvidence::Complete { max_score } if max_score < 0.16));
+
+        valid.invalidate();
+        assert!(matches!(
+            valid.whole_recording_evidence(),
+            SpeechEvidence::Unknown
+        ));
     }
 }
