@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { expectBundledFont } from "./fixtures/local-fonts";
 
 const sessionPayload = (sessionId: number, text: string) => ({
   state: "result",
@@ -99,6 +100,11 @@ async function installAskMocks(page: Page) {
     page.getByRole("button", { name: "First answer", exact: true }),
   ).toBeVisible();
 }
+
+test("the answer uses bundled Inter", async ({ page }) => {
+  await installAskMocks(page);
+  await expectBundledFont(page.getByRole("button", { name: "First answer" }));
+});
 
 for (const error of [false, true]) {
   test(`ignores an older follow-up ${error ? "error" : "result"} after a new session opens`, async ({

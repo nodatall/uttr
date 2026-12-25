@@ -73,7 +73,7 @@ Use graphite for the canvas, lighter surfaces for rows and the control color for
 
 # Typography
 
-Use locally bundled Inter in the desktop window. Reserve JetBrains Mono for code, paths, logs and other fixed-width technical text.
+Use locally bundled Inter in the desktop window, model setup, recording bar and Ask Selection panel. Keep startup independent of remote stylesheets and fonts. Reserve JetBrains Mono for code, paths, logs and other fixed-width technical text.
 
 - Set page titles at 16px. Settings, Models, API Keys and History use the selected sidebar label instead of a page title.
 - Use 14px body text and model names with a 20px line height.

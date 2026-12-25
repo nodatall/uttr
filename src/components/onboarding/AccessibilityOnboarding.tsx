@@ -1,4 +1,3 @@
-import "./onboarding-fonts.css";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";

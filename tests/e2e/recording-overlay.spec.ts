@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { expectBundledFont } from "./fixtures/local-fonts";
 
 test.use({ deviceScaleFactor: 2 });
 
@@ -129,6 +130,11 @@ test.beforeEach(async ({ page }) => {
     () => (window as any).__overlayListeners.size === 4,
   );
   await expect(page.locator(".recording-overlay")).toHaveCSS("opacity", "0");
+});
+
+test("the warming label uses bundled Inter", async ({ page }) => {
+  await emitOverlayEvent(page, "show-overlay", "warming");
+  await expectBundledFont(page.locator(".overlay-status-title"));
 });
 
 function sampleFade(page: Page, state: "recording" | "fn-preview" | "hide") {

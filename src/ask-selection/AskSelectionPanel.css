@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap");
+@import "../inter.css";
 
 .ask-selection-shell {
   width: 100%;
@@ -6,7 +6,7 @@
   padding: 0;
   box-sizing: border-box;
   background: transparent;
-  font-family: "Space Grotesk", "Avenir Next", "Segoe UI", sans-serif;
+  font-family: Inter, system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   color: #e6edf3;
 }
