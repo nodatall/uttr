@@ -3426,6 +3426,77 @@ test.describe("full-system audio settings", () => {
     });
   }
 
+  test("keeps long untimed speaker groups readable until timestamps arrive", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    const lines = Array.from({ length: 131 }, (_, i) =>
+      i === 130 ? "Final decision." : `Review item ${i}.`,
+    );
+    const raw = lines
+      .map((text, i) => (i % 2 ? "Them: " : "Me: ") + text)
+      .join("\n\n");
+    state.historyEntries = [
+      {
+        id: 7,
+        file_name: "meeting.wav",
+        timestamp: 1_717_200_000,
+        saved: false,
+        title: "Session",
+        transcription_text: raw,
+        post_processed_text: null,
+        post_process_prompt: null,
+        recording_source: "full_system_audio",
+      },
+    ];
+    state.meetingPlayback = {
+      7: { video_path: null, audio_path: meetingAudioUrl(), turns: [] },
+    };
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    await openMeetingHistory(page);
+    await page.getByTitle("Open recording", { exact: true }).click();
+    const detail = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    const rows = detail.locator("article");
+    await expect(rows).toHaveCount(lines.length);
+    await expect(rows.locator("p")).toHaveText(lines);
+    await expect(rows.last().locator("..")).toHaveCSS(
+      "content-visibility",
+      "auto",
+    );
+    await expect(detail.locator("[data-start-ms]")).toHaveCount(0);
+    await rows.last().scrollIntoViewIfNeeded();
+    await expect(rows.last()).toBeInViewport();
+    await expect(rows.last().locator("span")).toHaveText("Me");
+    await page.screenshot({ path: testInfo.outputPath("untimed-end.png") });
+
+    const audio = detail.locator("audio");
+    await expect(audio).toHaveJSProperty("duration", 10);
+    await audio.focus();
+    await audio.evaluate((el: HTMLAudioElement) => {
+      el.currentTime = 2;
+      window.__testState.meetingPlayback![7].turns = [
+        {
+          source: "microphone",
+          start_ms: 4000,
+          end_ms: 9000,
+          approximate: false,
+          text: "Final decision.",
+        },
+      ];
+      window.__historyUpdated(7);
+    });
+    const final = detail.getByRole("button", { name: /Final decision/ });
+    await expect(final).toBeEnabled();
+    await expect(audio).toBeFocused();
+    await expect(audio).toHaveJSProperty("currentTime", 2);
+    await final.press("Enter");
+    await expect(final).toHaveAttribute("aria-current", "time");
+  });
+
   test("seeks the saved meeting video from speech and opens a silent recording", async ({
     page,
   }, testInfo) => {
