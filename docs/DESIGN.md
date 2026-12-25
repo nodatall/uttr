@@ -208,7 +208,7 @@ Keep previously starred entries in the latest 20 dictations. Omit star controls 
 
 Use the same progress messages in History and the saved meeting view. Offer playback as soon as audio is saved. Name pending, failed or interrupted work separately for transcription and video. Keep partial text and playable audio available. Enable a new Start when the current operation releases, even if video is still pending.
 
-Keep the open player's source, position and focus through updates. Offer newly finished video on reopen. Highlight all active phrases, including overlaps, and clear highlights in gaps. Keep timed phrases keyboard accessible even in long transcripts.
+Keep the open player's source, position and focus through updates. Offer newly finished video on reopen. Highlight all active phrases, including overlaps, and clear highlights in gaps. Keep timed phrases keyboard accessible even in long transcripts. For long recordings without timestamps, show the player and the first speaker turns while the remaining text loads. Keep the entire transcript searchable.
 
 ## Meeting Screen Capture
 

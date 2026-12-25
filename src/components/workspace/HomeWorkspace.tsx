@@ -690,6 +690,66 @@ const MeetingRecap = ({ entry }: { entry: HistoryEntry }) => {
   );
 };
 
+function LabeledTranscript({ turns }: { turns: RawTranscriptTurn[] }) {
+  const groups = Math.ceil(turns.length / TURN_GROUP_SIZE);
+  const [showRemaining, setShowRemaining] = useState(false);
+  useEffect(() => {
+    if (groups <= 1 || showRemaining) return;
+    // Give WebKit a frame for the player before it lays out the rest.
+    const frame = requestAnimationFrame(() => {
+      React.startTransition(() => setShowRemaining(true));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [groups, showRemaining]);
+
+  const renderTurn = (turn: RawTranscriptTurn, index: number) => (
+    <article
+      key={`${turn.speaker}-${index}`}
+      className="grid grid-cols-[4.25rem_minmax(0,1fr)] items-start gap-3 max-sm:grid-cols-1 max-sm:gap-2"
+    >
+      <span
+        className={`inline-grid min-h-7 place-items-center justify-self-start rounded-full border px-3 text-xs font-semibold ${
+          turn.speaker === "Me"
+            ? "border-logo-primary/25 bg-logo-primary/12 text-logo-primary"
+            : "border-white/10 bg-white/[0.045] text-text/68"
+        }`}
+      >
+        {turn.speaker}
+      </span>
+      <p className="whitespace-pre-wrap text-sm leading-7 text-text/72">
+        {turn.text}
+      </p>
+    </article>
+  );
+  if (groups <= 1) {
+    return <div className="grid gap-4">{turns.map(renderTurn)}</div>;
+  }
+
+  // An older recording may have speaker labels without any timestamps.
+  // Leave every phrase searchable and defer layout of offscreen groups.
+  return (
+    <div className="grid gap-4">
+      {Array.from({ length: showRemaining ? groups : 1 }, (_, i) => {
+        const start = i * TURN_GROUP_SIZE;
+        const group = turns.slice(start, start + TURN_GROUP_SIZE);
+        return (
+          <div
+            key={i}
+            className="grid gap-4"
+            style={{
+              contentVisibility: "auto",
+              // One 28px line per speaker, with 16px between rows.
+              containIntrinsicBlockSize: `auto ${group.length * 44 - 16}px`,
+            }}
+          >
+            {group.map(renderTurn)}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 const MeetingDetail: React.FC<{
   playback: MeetingPlayback | null;
   progress: React.ReactNode;
@@ -747,27 +807,7 @@ const MeetingDetail: React.FC<{
           <div className="overflow-auto p-5">
             {labeledTranscriptTurns.length > 0 &&
             (playback || labeledTranscriptTurns.length <= TURN_GROUP_SIZE) ? (
-              <div className="grid gap-4">
-                {labeledTranscriptTurns.map((turn, index) => (
-                  <article
-                    key={`${turn.speaker}-${index}`}
-                    className="grid grid-cols-[4.25rem_minmax(0,1fr)] items-start gap-3 max-sm:grid-cols-1 max-sm:gap-2"
-                  >
-                    <span
-                      className={`inline-grid min-h-7 place-items-center justify-self-start rounded-full border px-3 text-xs font-semibold ${
-                        turn.speaker === "Me"
-                          ? "border-logo-primary/25 bg-logo-primary/12 text-logo-primary"
-                          : "border-white/10 bg-white/[0.045] text-text/68"
-                      }`}
-                    >
-                      {turn.speaker}
-                    </span>
-                    <p className="whitespace-pre-wrap text-sm leading-7 text-text/72">
-                      {turn.text}
-                    </p>
-                  </article>
-                ))}
-              </div>
+              <LabeledTranscript turns={labeledTranscriptTurns} />
             ) : (
               <p className="whitespace-pre-wrap text-sm leading-7 text-text/72">
                 {rawTranscript}
