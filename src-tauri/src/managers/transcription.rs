@@ -21,6 +21,7 @@ use anyhow::Result;
 use groq_health::{GroqHealth, GroqRoute};
 use log::{debug, error, info, warn};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -558,6 +559,30 @@ enum CloudTranscriptionRoute {
 struct ChunkRange {
     start: usize,
     end: usize,
+}
+
+#[derive(Default)]
+struct CloudChunkBuffer {
+    start: usize,
+    samples: VecDeque<f32>,
+}
+
+impl CloudChunkBuffer {
+    fn chunk(&mut self, range: Range<usize>, saw_pause: bool) -> Option<Vec<f32>> {
+        // The published range already includes overlap. Keep it and any backlog
+        // even when the preceding chunk was skipped by the speech gate.
+        self.samples.drain(..range.start - self.start);
+        self.start = range.start;
+        let wait = if saw_pause {
+            0
+        } else {
+            CHUNK_FORCE_WAIT_SAMPLES
+        };
+        if self.samples.len() < range.len() + wait {
+            return None;
+        }
+        Some(self.samples.range(..range.len()).copied().collect())
+    }
 }
 
 struct IncrementalRuntime {
@@ -3027,7 +3052,7 @@ impl TranscriptionManager {
         let local = runtime
             .local_context()
             .map(|ctx| audio_manager.local_chunk_reader(&binding_id, ctx.operation_id));
-        let mut cloud_buffer = Vec::<f32>::new();
+        let mut cloud_buffer = CloudChunkBuffer::default();
         let mut saw_pause = false;
 
         loop {
@@ -3046,7 +3071,7 @@ impl TranscriptionManager {
                 }
                 if let Some(delta) = audio_manager.drain_recording_delta(&binding_id) {
                     if !delta.samples.is_empty() {
-                        cloud_buffer.extend_from_slice(&delta.samples);
+                        cloud_buffer.samples.extend(delta.samples);
                         made_progress = true;
                     }
                     saw_pause |= delta.saw_pause;
@@ -3071,12 +3096,10 @@ impl TranscriptionManager {
                     chunk
                 } else {
                     let chunk_end = next_start + CHUNK_SAMPLES;
-                    if cloud_buffer.len() < chunk_end
-                        || (!saw_pause && cloud_buffer.len() - chunk_end < CHUNK_FORCE_WAIT_SAMPLES)
-                    {
+                    let Some(chunk) = cloud_buffer.chunk(chunk_start..chunk_end, saw_pause) else {
                         break;
-                    }
-                    (cloud_buffer[chunk_start..chunk_end].to_vec(), chunk_end)
+                    };
+                    (chunk, chunk_end)
                 };
                 let (chunk_samples, dictation_request) = if let Some(context) = &runtime.dictation {
                     let Some((samples, request)) =
@@ -3836,6 +3859,40 @@ mod tests {
                 GROQ_MODEL_WHISPER_LARGE_V3,
                 None
             ));
+        }
+    }
+
+    #[test]
+    fn cloud_chunks_retain_only_overlap_and_pending_audio() {
+        let pcm: Vec<_> = (0..CHUNK_SAMPLES * 4)
+            .map(|i| i as f32 / 1_000_000.0)
+            .collect();
+        let mut buffer = CloudChunkBuffer::default();
+        buffer.samples.extend(&pcm[..CHUNK_SAMPLES]);
+        assert!(buffer.chunk(0..CHUNK_SAMPLES, false).is_none());
+        assert_eq!(
+            buffer.chunk(0..CHUNK_SAMPLES, true).unwrap(),
+            &pcm[..CHUNK_SAMPLES]
+        );
+
+        let second = CHUNK_SAMPLES - CHUNK_OVERLAP_SAMPLES..2 * CHUNK_SAMPLES;
+        assert!(buffer.chunk(second.clone(), true).is_none());
+        assert_eq!(buffer.samples.len(), CHUNK_OVERLAP_SAMPLES);
+        let ready = second.end + CHUNK_FORCE_WAIT_SAMPLES;
+        buffer.samples.extend(&pcm[CHUNK_SAMPLES..ready - 1]);
+        assert!(buffer.chunk(second.clone(), false).is_none());
+        buffer.samples.push_back(pcm[ready - 1]);
+        assert_eq!(buffer.chunk(second.clone(), false).unwrap(), &pcm[second]);
+
+        // A delayed response can leave several chunks ready in one drain.
+        buffer.samples.extend(&pcm[ready..]);
+        for n in [2, 3] {
+            let range = n * CHUNK_SAMPLES - CHUNK_OVERLAP_SAMPLES..(n + 1) * CHUNK_SAMPLES;
+            assert_eq!(
+                buffer.chunk(range.clone(), true).unwrap(),
+                &pcm[range.clone()]
+            );
+            assert_eq!(buffer.samples.len(), pcm.len() - range.start);
         }
     }
 
