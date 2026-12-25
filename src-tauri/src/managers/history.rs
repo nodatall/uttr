@@ -125,6 +125,7 @@ pub struct HistoryEntry {
     pub post_process_prompt: Option<String>,
     pub recording_source: String,
     pub meeting: Option<MeetingStatus>,
+    pub video_path: Option<String>,
 }
 
 pub struct HistoryManager {
@@ -567,7 +568,7 @@ impl HistoryManager {
                 });
                 break;
             }
-            let status = meeting_status(
+            let (status, _) = meeting_status(
                 &self.recordings_dir,
                 &row.get::<_, String>("file_name")?,
                 row.get("has_transcript")?,
@@ -819,8 +820,8 @@ fn history_entry(row: &rusqlite::Row<'_>, root: &Path) -> rusqlite::Result<Histo
     let transcription_text: String = row.get("transcription_text")?;
     let post_processed_text: Option<String> = row.get("post_processed_text")?;
     let status = row.get("meeting_status")?;
-    let meeting = (recording_source == "full_system_audio").then(|| {
-        meeting_status(
+    let (meeting, video) = if recording_source == "full_system_audio" {
+        let (status, video) = meeting_status(
             root,
             &file_name,
             !transcription_text.is_empty(),
@@ -828,8 +829,11 @@ fn history_entry(row: &rusqlite::Row<'_>, root: &Path) -> rusqlite::Result<Histo
                 .as_ref()
                 .is_some_and(|text| !text.is_empty()),
             status,
-        )
-    });
+        );
+        (Some(status), video)
+    } else {
+        (None, None)
+    };
     Ok(HistoryEntry {
         id: row.get("id")?,
         file_name,
@@ -841,6 +845,7 @@ fn history_entry(row: &rusqlite::Row<'_>, root: &Path) -> rusqlite::Result<Histo
         post_process_prompt: row.get("post_process_prompt")?,
         recording_source,
         meeting,
+        video_path: video.map(|path| path.to_string_lossy().into_owned()),
     })
 }
 
@@ -888,7 +893,7 @@ fn meeting_status(
     has_transcript: bool,
     has_summary: bool,
     persisted: Option<String>,
-) -> MeetingStatus {
+) -> (MeetingStatus, Option<PathBuf>) {
     let (audio, video) = meeting_media(root, file_name);
     let part = |ready: bool| {
         if ready {
@@ -904,14 +909,15 @@ fn meeting_status(
         if video.is_some() || status.video == MeetingPart::Ready {
             status.video = part(video.is_some());
         }
-        return status;
+        return (status, video);
     }
-    MeetingStatus {
+    let status = MeetingStatus {
         audio: part(audio.is_some()),
         video: part(video.is_some()),
         transcript: part(has_transcript),
         summary: part(has_summary),
-    }
+    };
+    (status, video)
 }
 
 fn meeting_playback(root: &Path, file_name: &str) -> Option<MeetingPlayback> {
@@ -1197,6 +1203,7 @@ mod tests {
         let entry = manager.get_entry_by_id(id).await.unwrap().unwrap();
         assert!(entry.saved);
         assert_eq!(entry.meeting, Some(status));
+        assert!(entry.video_path.is_none());
         let playback = manager.get_meeting_playback(id).await.unwrap();
         let audio = manager.get_audio_file_path(&entry.file_name);
         assert_eq!(playback.audio_path.as_deref(), audio.to_str());
@@ -1274,6 +1281,13 @@ mod tests {
         }
         let id = row(&file, "full_system_audio");
         let entries = manager.get_history_entries().await.unwrap();
+        for entry in &entries {
+            let expected = (entry.id == id).then(|| folder.join("recording.mp4"));
+            assert_eq!(
+                entry.video_path.as_deref().map(Path::new),
+                expected.as_deref()
+            );
+        }
         assert_eq!(
             entries
                 .iter()
@@ -1315,6 +1329,15 @@ mod tests {
         assert_eq!(playback.turns.len(), 2);
         assert_eq!(playback.turns[0].text, "first");
         assert!(playback.turns[1].approximate);
+
+        #[cfg(unix)]
+        {
+            let video = folder.join("recording.mp4");
+            fs::remove_file(&video).unwrap();
+            std::os::unix::fs::symlink(&audio, video).unwrap();
+            let entry = manager.get_entry_by_id(id).await.unwrap().unwrap();
+            assert!(entry.video_path.is_none());
+        }
     }
 
     #[cfg(unix)]

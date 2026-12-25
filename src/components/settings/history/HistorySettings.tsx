@@ -281,12 +281,7 @@ const HistoryList = ({
     const token = ++action.current;
     let text = entry.display_text;
     if (entry.meeting) {
-      const [result, playback] = await Promise.all([
-        commands.getHistoryEntry(entry.id),
-        entry.meeting.video === "ready"
-          ? commands.getMeetingPlayback(entry.id)
-          : null,
-      ]);
+      const result = await commands.getHistoryEntry(entry.id);
       if (token !== action.current) return false;
       if (
         result.status === "error" ||
@@ -298,7 +293,7 @@ const HistoryList = ({
         throw new Error();
       text = meetingCopyText(
         result.data.transcription_text,
-        playback?.video_path,
+        entry.meeting.video === "ready" ? result.data.video_path : null,
       );
     }
     if (!text) return false;

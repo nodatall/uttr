@@ -717,7 +717,12 @@ async function installBrowserMocks(
                 (row) => row.id === args.id,
               );
               const detail = row
-                ? structuredClone({ ...row, meeting: status(row) })
+                ? structuredClone({
+                    ...row,
+                    meeting: status(row),
+                    video_path:
+                      e2eState.meetingPlayback?.[row.id]?.video_path ?? null,
+                  })
                 : null;
               if (window.__holdHistoryDetail) {
                 window.__holdHistoryDetail = false;
@@ -3380,6 +3385,12 @@ test.describe("full-system audio settings", () => {
       await expect(row.getByTitle("Delete entry")).toBeEnabled();
       const copy = row.getByTitle(label, { exact: true });
       await expect(copy).toBeEnabled();
+      await page.screenshot({
+        animations: "disabled",
+        path: testInfo.outputPath("meeting-actions.png"),
+      });
+      await copy.click();
+      await expect.poll(() => clipboardWrites(page)).toEqual([expected]);
       expect(
         await page.evaluate(() =>
           window.__testState.invokedCommands.some(
@@ -3387,12 +3398,6 @@ test.describe("full-system audio settings", () => {
           ),
         ),
       ).toBe(false);
-      await page.screenshot({
-        animations: "disabled",
-        path: testInfo.outputPath("meeting-actions.png"),
-      });
-      await copy.click();
-      await expect.poll(() => clipboardWrites(page)).toEqual([expected]);
       await page.getByRole("button", { name: /^Review Review/i }).click();
 
       const workspace = page.getByRole("main");

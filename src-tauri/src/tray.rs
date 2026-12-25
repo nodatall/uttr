@@ -542,6 +542,7 @@ mod tests {
             post_process_prompt: None,
             recording_source: "dictation".into(),
             meeting: None,
+            video_path: None,
         };
         assert_eq!(last_transcript_text(&entry), None);
         entry.transcription_text = "test".into();

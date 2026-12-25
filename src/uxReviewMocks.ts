@@ -352,6 +352,7 @@ const installInitialNavigation = () => {
             return {
               ...entry,
               post_processed_text: summary,
+              video_path: null,
               display_text:
                 entry.recording_source === "full_system_audio"
                   ? entry.transcription_text
