@@ -5,6 +5,11 @@ use once_cell::sync::Lazy;
 use reqwest::{multipart, Client, StatusCode};
 use serde::Deserialize;
 use std::fmt;
+use std::ops::Range;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 const GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
@@ -321,16 +326,9 @@ pub fn estimate_wav_size_bytes(sample_count: usize) -> Result<usize, String> {
         .ok_or_else(|| "Audio too large to encode as WAV".to_string())
 }
 
-fn build_wav_bytes(samples: &[f32]) -> Result<Vec<u8>, String> {
-    let wav_size = estimate_wav_size_bytes(samples.len())?;
-    let data_size = wav_size
-        .checked_sub(WAV_HEADER_BYTES)
-        .ok_or_else(|| "Audio too large to encode as WAV".to_string())?;
-    let riff_size = 36usize
-        .checked_add(data_size)
-        .ok_or_else(|| "Audio too large to encode as WAV".to_string())?;
-
-    let mut wav = Vec::with_capacity(wav_size);
+fn write_wav_header(wav: &mut Vec<u8>, wav_size: usize) {
+    let data_size = wav_size - WAV_HEADER_BYTES;
+    let riff_size = 36 + data_size;
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(riff_size as u32).to_le_bytes());
     wav.extend_from_slice(b"WAVE");
@@ -344,13 +342,101 @@ fn build_wav_bytes(samples: &[f32]) -> Result<Vec<u8>, String> {
     wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&(data_size as u32).to_le_bytes());
+}
 
+fn write_wav_samples(wav: &mut Vec<u8>, samples: &[f32]) {
     for &sample in samples {
         let sample_i16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
         wav.extend_from_slice(&sample_i16.to_le_bytes());
     }
+}
 
-    Ok(wav)
+pub(crate) enum TranscriptionAudio<'a> {
+    Samples(&'a [f32]),
+    File {
+        sample_count: usize,
+        body: reqwest::Body,
+    },
+}
+
+impl<'a, T: AsRef<[f32]> + ?Sized> From<&'a T> for TranscriptionAudio<'a> {
+    fn from(samples: &'a T) -> Self {
+        Self::Samples(samples.as_ref())
+    }
+}
+
+impl TranscriptionAudio<'_> {
+    pub(crate) fn sample_count(&self) -> usize {
+        match self {
+            Self::Samples(samples) => samples.len(),
+            Self::File { sample_count, .. } => *sample_count,
+        }
+    }
+
+    fn timing_fields(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Samples(_) => ("encode_ms", "request_ms"),
+            Self::File { .. } => ("stream_setup_ms", "request_with_encode_ms"),
+        }
+    }
+
+    fn into_part(self) -> Result<multipart::Part, String> {
+        let size = estimate_wav_size_bytes(self.sample_count())?;
+        Ok(match self {
+            Self::Samples(samples) => {
+                let mut wav = Vec::with_capacity(size);
+                write_wav_header(&mut wav, size);
+                write_wav_samples(&mut wav, samples);
+                multipart::Part::bytes(wav)
+            }
+            Self::File { body, .. } => multipart::Part::stream_with_length(body, size as u64),
+        })
+    }
+}
+
+// Pull one block at a time. A slow or abandoned request cannot queue more disk
+// reads, and encoding never blocks the async runtime.
+const UPLOAD_BLOCK_SAMPLES: usize = 128 * 1024;
+
+pub(crate) fn file_audio(
+    range: Range<usize>,
+    token: Arc<AtomicBool>,
+    read: impl FnMut(Range<usize>, &AtomicBool) -> anyhow::Result<Vec<f32>> + Send + 'static,
+) -> Result<TranscriptionAudio<'static>, String> {
+    if range.is_empty() {
+        return Err("Invalid audio range".to_string());
+    }
+    let sample_count = range.len();
+    let size = estimate_wav_size_bytes(sample_count)?;
+    let blocks = futures_util::stream::try_unfold(
+        (range.start, read, token),
+        move |(start, mut read, token)| async move {
+            anyhow::ensure!(!token.load(Ordering::Acquire), "Transcription cancelled");
+            if start >= range.end {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            let end = (start + UPLOAD_BLOCK_SAMPLES).min(range.end);
+            let (wav, read, token) = tokio::task::spawn_blocking(move || {
+                let samples = read(start..end, &token)?;
+                anyhow::ensure!(samples.len() == end - start, "Incomplete staged audio");
+                let mut wav =
+                    Vec::with_capacity(samples.len() * WAV_BYTES_PER_SAMPLE + WAV_HEADER_BYTES);
+                if start == range.start {
+                    write_wav_header(&mut wav, size);
+                }
+                write_wav_samples(&mut wav, &samples);
+                Ok::<_, anyhow::Error>((wav, read, token))
+            })
+            .await??;
+            // Cancellation may arrive during the last disk read or encoding.
+            anyhow::ensure!(!token.load(Ordering::Acquire), "Transcription cancelled");
+            Ok(Some((wav, (end, read, token))))
+        },
+    );
+    Ok(TranscriptionAudio::File {
+        sample_count,
+        body: reqwest::Body::wrap_stream(blocks),
+    })
 }
 
 async fn read_groq_response(
@@ -402,10 +488,10 @@ impl GroqLimits {
     }
 }
 
-pub(crate) async fn transcribe_samples_direct(
+pub(crate) async fn transcribe_samples_direct<'a>(
     api_key: &str,
     model: &str,
-    samples: &[f32],
+    audio: impl Into<TranscriptionAudio<'a>>,
     selected_language: &str,
     translate_to_english: bool,
     observe_limits: impl FnOnce(GroqLimits),
@@ -418,10 +504,14 @@ pub(crate) async fn transcribe_samples_direct(
         ));
     }
 
-    let encode_started = Instant::now();
-    let wav = build_wav_bytes(samples)
+    let prepare_started = Instant::now();
+    let audio = audio.into();
+    let sample_count = audio.sample_count();
+    let (prepare_field, request_field) = audio.timing_fields();
+    let file_part = audio
+        .into_part()
         .map_err(|message| DirectTranscriptionError::payload_too_large(provider, message))?;
-    let encode_elapsed = encode_started.elapsed();
+    let prepare_elapsed = prepare_started.elapsed();
 
     let endpoint = if translate_to_english {
         "audio/translations"
@@ -430,7 +520,7 @@ pub(crate) async fn transcribe_samples_direct(
     };
     let url = format!("{}/{}", GROQ_BASE_URL, endpoint);
 
-    let file_part = multipart::Part::bytes(wav)
+    let file_part = file_part
         .file_name("uttr.wav")
         .mime_str("audio/wav")
         .map_err(|_| DirectTranscriptionError::parse(provider, "Failed to build audio payload."))?;
@@ -469,10 +559,10 @@ pub(crate) async fn transcribe_samples_direct(
     let parse_elapsed = parse_started.elapsed();
 
     debug!(
-        "Groq direct transcription timing: model={}, samples={}, encode_ms={}, request_ms={}, parse_ms={}",
+        "Groq direct transcription timing: model={}, samples={}, {prepare_field}={}, {request_field}={}, parse_ms={}",
         model,
-        samples.len(),
-        encode_elapsed.as_millis(),
+        sample_count,
+        prepare_elapsed.as_millis(),
         request_elapsed.as_millis(),
         parse_elapsed.as_millis()
     );
@@ -480,10 +570,10 @@ pub(crate) async fn transcribe_samples_direct(
     Ok(parsed.text)
 }
 
-pub async fn transcribe_samples_direct_openai(
+pub async fn transcribe_samples_direct_openai<'a>(
     api_key: &str,
     model: &str,
-    samples: &[f32],
+    audio: impl Into<TranscriptionAudio<'a>>,
     selected_language: &str,
     translate_to_english: bool,
 ) -> Result<String, DirectTranscriptionError> {
@@ -502,12 +592,16 @@ pub async fn transcribe_samples_direct_openai(
         ));
     }
 
-    let encode_started = Instant::now();
-    let wav = build_wav_bytes(samples)
+    let prepare_started = Instant::now();
+    let audio = audio.into();
+    let sample_count = audio.sample_count();
+    let (prepare_field, request_field) = audio.timing_fields();
+    let file_part = audio
+        .into_part()
         .map_err(|message| DirectTranscriptionError::payload_too_large(provider, message))?;
-    let encode_elapsed = encode_started.elapsed();
+    let prepare_elapsed = prepare_started.elapsed();
 
-    let file_part = multipart::Part::bytes(wav)
+    let file_part = file_part
         .file_name("uttr.wav")
         .mime_str("audio/wav")
         .map_err(|_| DirectTranscriptionError::parse(provider, "Failed to build audio payload."))?;
@@ -544,10 +638,10 @@ pub async fn transcribe_samples_direct_openai(
     let parse_elapsed = parse_started.elapsed();
 
     debug!(
-        "OpenAI direct transcription timing: model={}, samples={}, encode_ms={}, request_ms={}, parse_ms={}",
+        "OpenAI direct transcription timing: model={}, samples={}, {prepare_field}={}, {request_field}={}, parse_ms={}",
         model,
-        samples.len(),
-        encode_elapsed.as_millis(),
+        sample_count,
+        prepare_elapsed.as_millis(),
         request_elapsed.as_millis(),
         parse_elapsed.as_millis()
     );
@@ -555,10 +649,10 @@ pub async fn transcribe_samples_direct_openai(
     Ok(parsed.text)
 }
 
-pub async fn transcribe_samples_with_metadata(
+pub async fn transcribe_samples_with_metadata<'a>(
     install_token: &str,
     model: &str,
-    samples: &[f32],
+    audio: impl Into<TranscriptionAudio<'a>>,
     selected_language: &str,
     translate_to_english: bool,
     metadata: ProxyTranscriptionMetadata<'_>,
@@ -569,14 +663,17 @@ pub async fn transcribe_samples_with_metadata(
         ));
     }
 
-    let encode_started = Instant::now();
-    let wav = build_wav_bytes(samples).map_err(ProxyTranscriptionError::Parse)?;
-    let encode_elapsed = encode_started.elapsed();
+    let prepare_started = Instant::now();
+    let audio = audio.into();
+    let sample_count = audio.sample_count();
+    let (prepare_field, request_field) = audio.timing_fields();
+    let file_part = audio.into_part().map_err(ProxyTranscriptionError::Parse)?;
+    let prepare_elapsed = prepare_started.elapsed();
     let mut form = multipart::Form::new()
         .text("model", model.to_string())
         .part(
             "file",
-            multipart::Part::bytes(wav)
+            file_part
                 .file_name("uttr.wav")
                 .mime_str("audio/wav")
                 .map_err(|e| {
@@ -644,14 +741,14 @@ pub async fn transcribe_samples_with_metadata(
     let parse_elapsed = parse_started.elapsed();
 
     debug!(
-        "Groq proxy transcription timing: model={}, samples={}, source={:?}, chunk_index={:?}, chunk_count={:?}, audio_seconds={:?}, encode_ms={}, request_ms={}, parse_ms={}",
+        "Groq proxy transcription timing: model={}, samples={}, source={:?}, chunk_index={:?}, chunk_count={:?}, audio_seconds={:?}, {prepare_field}={}, {request_field}={}, parse_ms={}",
         model,
-        samples.len(),
+        sample_count,
         metadata.source,
         metadata.chunk_index,
         metadata.chunk_count,
         metadata.audio_seconds,
-        encode_elapsed.as_millis(),
+        prepare_elapsed.as_millis(),
         request_elapsed.as_millis(),
         parse_elapsed.as_millis()
     );
@@ -668,6 +765,108 @@ pub async fn transcribe_samples_with_metadata(
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    async fn multipart_wav(audio: TranscriptionAudio<'_>) -> Vec<u8> {
+        let form = multipart::Form::new().part("file", audio.into_part().unwrap());
+        let end = format!("\r\n--{}--\r\n", form.boundary());
+        let mut request = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post("http://localhost")
+            .multipart(form)
+            .build()
+            .unwrap();
+        let length = request.headers()[reqwest::header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let response: reqwest::Response =
+            tauri::http::Response::new(request.body_mut().take().unwrap()).into();
+        let bytes = response.bytes().await.unwrap();
+        assert_eq!(bytes.len(), length);
+        let start = bytes.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
+        bytes[start..]
+            .strip_suffix(end.as_bytes())
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn streamed_file_matches_in_memory_wav_including_partial_last_block() {
+        let samples: Vec<_> = [-1.25, -0.5, 0.0, 0.5, 1.25, f32::NAN]
+            .into_iter()
+            .cycle()
+            .take(UPLOAD_BLOCK_SAMPLES + 39)
+            .collect();
+        let range = 17..samples.len();
+        let reference = multipart_wav((&samples[range.clone()]).into()).await;
+        let audio = file_audio(range.clone(), Arc::default(), move |block, _| {
+            assert!(block.len() <= UPLOAD_BLOCK_SAMPLES);
+            Ok(samples[block].to_vec())
+        })
+        .unwrap();
+        assert_eq!(audio.sample_count(), range.len());
+        let uploaded = multipart_wav(audio).await;
+        assert_eq!(
+            uploaded.len(),
+            estimate_wav_size_bytes(range.len()).unwrap()
+        );
+        assert_eq!(uploaded, reference);
+    }
+
+    #[tokio::test]
+    async fn streamed_file_reads_on_demand_and_stops_on_failure() {
+        use std::sync::atomic::AtomicUsize;
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        let audio = file_audio(
+            0..3 * UPLOAD_BLOCK_SAMPLES,
+            Arc::default(),
+            move |block, _| {
+                anyhow::ensure!(count.fetch_add(1, Ordering::SeqCst) == 0, "cancelled");
+                Ok(vec![0.0; block.len()])
+            },
+        )
+        .unwrap();
+        let TranscriptionAudio::File { body, .. } = audio else {
+            unreachable!()
+        };
+        let mut response: reqwest::Response = tauri::http::Response::new(body).into();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        let block = response.chunk().await.unwrap().unwrap();
+        assert_eq!(
+            block.len(),
+            estimate_wav_size_bytes(UPLOAD_BLOCK_SAMPLES).unwrap()
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(response.chunk().await.is_err());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn streamed_file_discards_the_final_block_if_cancelled_during_read() {
+        let audio = file_audio(
+            0..UPLOAD_BLOCK_SAMPLES + 7,
+            Arc::default(),
+            |block, token| {
+                let samples = vec![0.0; block.len()];
+                if block.start == UPLOAD_BLOCK_SAMPLES {
+                    token.store(true, Ordering::Release);
+                }
+                Ok(samples)
+            },
+        )
+        .unwrap();
+        let TranscriptionAudio::File { body, .. } = audio else {
+            unreachable!()
+        };
+        let mut response: reqwest::Response = tauri::http::Response::new(body).into();
+        assert!(response.chunk().await.unwrap().is_some());
+        assert!(response.chunk().await.is_err());
+    }
 
     #[tokio::test]
     async fn interrupted_groq_body_is_a_network_failure_but_invalid_json_is_not() {

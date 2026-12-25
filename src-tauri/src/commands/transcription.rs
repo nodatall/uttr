@@ -22,7 +22,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -37,6 +37,8 @@ static ACTIVE_FILE_TRANSCRIPTION: Lazy<Mutex<Option<Arc<AtomicBool>>>> =
 
 struct FileTranscriptionCancellation {
     token: Arc<AtomicBool>,
+    // A failed read in a streaming body otherwise looks like a provider failure.
+    read_error: Arc<OnceLock<String>>,
 }
 
 impl FileTranscriptionCancellation {
@@ -48,12 +50,17 @@ impl FileTranscriptionCancellation {
 
         let token = Arc::new(AtomicBool::new(false));
         *active = Some(Arc::clone(&token));
-        Ok(Self { token })
+        Ok(Self {
+            token,
+            read_error: Arc::default(),
+        })
     }
 
     fn ensure_active(&self) -> Result<(), String> {
         if self.token.load(Ordering::Acquire) {
             Err("Transcription cancelled".to_string())
+        } else if let Some(error) = self.read_error.get() {
+            Err(error.clone())
         } else {
             Ok(())
         }
@@ -338,7 +345,8 @@ async fn transcribe_chunk_with_groq(
     app: &AppHandle,
     route: FileTranscriptionRoute,
     model_id: &str,
-    samples: &[f32],
+    audio: groq_client::TranscriptionAudio<'_>,
+    cancellation: &FileTranscriptionCancellation,
     install_token: Option<&str>,
     selected_language: &str,
     translate_to_english: bool,
@@ -346,6 +354,7 @@ async fn transcribe_chunk_with_groq(
     current_chunk: u32,
     total_chunks: u32,
 ) -> Result<String, String> {
+    let sample_count = audio.sample_count();
     match route {
         FileTranscriptionRoute::DirectGroq => {
             let groq_model = groq_api_model_name(model_id)
@@ -358,7 +367,7 @@ async fn transcribe_chunk_with_groq(
                         &settings,
                         DirectTranscriptionProvider::Groq,
                         model_id,
-                        samples.len(),
+                        sample_count,
                         "Groq API key is required for direct file transcription.",
                     );
                     return Err(error.to_string());
@@ -368,7 +377,7 @@ async fn transcribe_chunk_with_groq(
             match groq_client::transcribe_samples_direct(
                 &api_key,
                 groq_model,
-                samples,
+                audio,
                 selected_language,
                 translate_to_english,
                 |_| {},
@@ -377,11 +386,12 @@ async fn transcribe_chunk_with_groq(
             {
                 Ok(text) => Ok(text),
                 Err(error) => {
+                    cancellation.ensure_active()?;
                     let settings = get_settings(app);
                     report_byok_transcription_failure(
                         &settings,
                         model_id,
-                        samples.len(),
+                        sample_count,
                         request_started.elapsed(),
                         &error,
                     );
@@ -400,7 +410,7 @@ async fn transcribe_chunk_with_groq(
                         &settings,
                         DirectTranscriptionProvider::OpenAi,
                         model_id,
-                        samples.len(),
+                        sample_count,
                         "OpenAI API key is required for direct file transcription.",
                     );
                     return Err(error.to_string());
@@ -410,7 +420,7 @@ async fn transcribe_chunk_with_groq(
             match groq_client::transcribe_samples_direct_openai(
                 &api_key,
                 openai_model,
-                samples,
+                audio,
                 selected_language,
                 translate_to_english,
             )
@@ -418,11 +428,12 @@ async fn transcribe_chunk_with_groq(
             {
                 Ok(text) => Ok(text),
                 Err(error) => {
+                    cancellation.ensure_active()?;
                     let settings = get_settings(app);
                     report_byok_transcription_failure(
                         &settings,
                         model_id,
-                        samples.len(),
+                        sample_count,
                         request_started.elapsed(),
                         &error,
                     );
@@ -440,7 +451,7 @@ async fn transcribe_chunk_with_groq(
                     })?
                     .trim(),
                 groq_model,
-                samples,
+                audio,
                 selected_language,
                 translate_to_english,
                 ProxyTranscriptionMetadata {
@@ -451,7 +462,11 @@ async fn transcribe_chunk_with_groq(
                 },
             )
             .await
-            .map_err(|error| error.to_message())?;
+            .map_err(|error| error.to_message());
+            if result.is_err() {
+                cancellation.ensure_active()?;
+            }
+            let result = result?;
             sync_proxy_access_state(
                 app,
                 result.trial_state,
@@ -517,7 +532,7 @@ pub async fn transcribe_audio_file(
     emit_file_transcription_progress(&app, 5, "Importing audio file", None, None);
 
     let import_path = path.clone();
-    let mut imported = cancellation
+    let imported = cancellation
         .run_import_io(move |token| stage_audio_file(import_path, || token.load(Ordering::Acquire)))
         .await?;
 
@@ -551,6 +566,7 @@ pub async fn transcribe_audio_file(
 
     let total_chunks = chunks.len() as u32;
     let mut stitched_transcription = String::new();
+    let imported = Arc::new(Mutex::new(imported));
 
     for (index, chunk) in chunks.into_iter().enumerate() {
         cancellation.ensure_active()?;
@@ -567,19 +583,24 @@ pub async fn transcribe_audio_file(
             Some(total_chunks),
         );
 
-        let samples;
-        (imported, samples) = cancellation
-            .run_import_io(move |token| {
-                let samples = imported
-                    .read_samples(chunk.start..chunk.end, || token.load(Ordering::Acquire))?;
-                Ok((imported, samples))
-            })
-            .await?;
+        let file = Arc::clone(&imported);
+        let token = Arc::clone(&cancellation.token);
+        let read_error = Arc::clone(&cancellation.read_error);
+        let audio = groq_client::file_audio(chunk.start..chunk.end, token, move |range, token| {
+            file.lock()
+                .unwrap()
+                .read_samples(range, || token.load(Ordering::Acquire))
+                .inspect_err(|error| {
+                    let _ = read_error.set(format!("Failed to import audio file: {error}"));
+                })
+        })?;
+        cancellation.ensure_active()?;
         let chunk_text = transcribe_chunk_with_groq(
             &app,
             route,
             &model_id,
-            &samples,
+            audio,
+            &cancellation,
             backend_install_token.as_deref(),
             &settings.selected_language,
             settings.translate_to_english,
