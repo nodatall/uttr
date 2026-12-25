@@ -203,6 +203,25 @@
         "none": "Ярлыки не настроены",
         "notFound": "Ярлык не найден",
         "pressKeys": "Нажимайте клавиши...",
+        "reset": "Сбросить настройку «{{name}}»",
+        "dismiss": "Закрыть предупреждение о сочетании клавиш",
+        "actions": {
+          "transcribe": "Диктовка",
+          "transcribe_full_system_audio": "Запись",
+          "copy_last_transcript": "Скопировать последнюю расшифровку",
+          "transcribe_with_post_process": "Постобработка",
+          "edit_mode": "Спросить о выделенном тексте",
+          "cancel": "Отменить запись"
+        },
+        "warnings": {
+          "conflict": "Сочетание <keycap>{{shortcut}}</keycap> уже назначено действию «<action>{{owner}}</action>».",
+          "saved": "Сочетание <keycap>{{shortcut}}</keycap> также используется в macOS.",
+          "unsupported": "Uttr не поддерживает сочетание <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Не удалось зарегистрировать сочетание <keycap>{{shortcut}}</keycap>. Возможно, его использует другое приложение.",
+          "restore_failed": "Не удалось восстановить сочетание клавиш. Выберите новое.",
+          "capture": "Не удалось распознать нажатые клавиши.",
+          "save": "Не удалось сохранить сочетание клавиш."
+        },
         "bindings": {
           "transcribe": {
             "name": "Горячая клавиша диктовки",

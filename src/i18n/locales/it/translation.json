@@ -203,6 +203,25 @@
         "none": "Nessuna scorciatoia configurata",
         "notFound": "Scorciatoia non trovata",
         "pressKeys": "Premi i tasti...",
+        "reset": "Ripristina {{name}}",
+        "dismiss": "Chiudi l’avviso sulla scorciatoia",
+        "actions": {
+          "transcribe": "Dettatura",
+          "transcribe_full_system_audio": "Registrazione",
+          "copy_last_transcript": "Copia l’ultima trascrizione",
+          "transcribe_with_post_process": "Post-elaborazione",
+          "edit_mode": "Chiedi informazioni sulla selezione",
+          "cancel": "Annulla registrazione"
+        },
+        "warnings": {
+          "conflict": "La scorciatoia <keycap>{{shortcut}}</keycap> è già in uso per <action>{{owner}}</action>.",
+          "saved": "Anche macOS usa <keycap>{{shortcut}}</keycap>.",
+          "unsupported": "Uttr non supporta <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Uttr non ha potuto registrare <keycap>{{shortcut}}</keycap>. Un’altra app potrebbe usare questa scorciatoia.",
+          "restore_failed": "Uttr non ha potuto ripristinare la scorciatoia. Scegline una nuova.",
+          "capture": "Uttr non ha potuto rilevare i tasti premuti.",
+          "save": "Uttr non ha potuto salvare la scorciatoia."
+        },
         "bindings": {
           "transcribe": {
             "name": "Scorciatoia di dettatura",

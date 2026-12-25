@@ -203,6 +203,25 @@
         "none": "Kısayol yapılandırılmadı",
         "notFound": "Kısayol bulunamadı",
         "pressKeys": "Tuşlara basın...",
+        "reset": "{{name}} ayarını sıfırla",
+        "dismiss": "Kısayol uyarısını kapat",
+        "actions": {
+          "transcribe": "Dikte",
+          "transcribe_full_system_audio": "Kayıt",
+          "copy_last_transcript": "Son dökümü kopyala",
+          "transcribe_with_post_process": "Son işlem",
+          "edit_mode": "Seçim hakkında soru sor",
+          "cancel": "Kaydı iptal et"
+        },
+        "warnings": {
+          "conflict": "<keycap>{{shortcut}}</keycap> kısayolu zaten “<action>{{owner}}</action>” işlemi için kullanılıyor.",
+          "saved": "macOS da <keycap>{{shortcut}}</keycap> kısayolunu kullanıyor.",
+          "unsupported": "Uttr, <keycap>{{shortcut}}</keycap> kısayolunu desteklemiyor.",
+          "unavailable": "Uttr, <keycap>{{shortcut}}</keycap> kısayolunu sisteme kaydedemedi. Başka bir uygulama bu kısayolu kullanıyor olabilir.",
+          "restore_failed": "Uttr kısayolu geri yükleyemedi. Yeni bir kısayol seçin.",
+          "capture": "Uttr basılan tuşları algılayamadı.",
+          "save": "Uttr kısayolu kaydedemedi."
+        },
         "bindings": {
           "transcribe": {
             "name": "Dikte kısayolu",

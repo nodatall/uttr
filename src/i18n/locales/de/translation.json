@@ -203,6 +203,25 @@
         "none": "Keine Tastenkürzel konfiguriert",
         "notFound": "Tastenkürzel nicht gefunden",
         "pressKeys": "Tasten drücken...",
+        "reset": "{{name}} zurücksetzen",
+        "dismiss": "Hinweis zum Tastenkürzel schließen",
+        "actions": {
+          "transcribe": "Diktat",
+          "transcribe_full_system_audio": "Aufnahme",
+          "copy_last_transcript": "Letzte Transkription kopieren",
+          "transcribe_with_post_process": "Nachbearbeitung",
+          "edit_mode": "Frage zur Auswahl stellen",
+          "cancel": "Aufnahme abbrechen"
+        },
+        "warnings": {
+          "conflict": "Das Tastenkürzel <keycap>{{shortcut}}</keycap> wird bereits für <action>{{owner}}</action> verwendet.",
+          "saved": "Auch macOS verwendet <keycap>{{shortcut}}</keycap>.",
+          "unsupported": "Uttr unterstützt <keycap>{{shortcut}}</keycap> nicht.",
+          "unavailable": "Uttr konnte <keycap>{{shortcut}}</keycap> nicht registrieren. Möglicherweise verwendet eine andere App dieses Tastenkürzel.",
+          "restore_failed": "Uttr konnte das Tastenkürzel nicht wiederherstellen. Wähle ein neues aus.",
+          "capture": "Uttr konnte das Tastenkürzel nicht erfassen.",
+          "save": "Uttr konnte das Tastenkürzel nicht speichern."
+        },
         "bindings": {
           "transcribe": {
             "name": "Diktier-Tastenkürzel",

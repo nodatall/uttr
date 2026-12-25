@@ -203,6 +203,25 @@
         "none": "Aucun raccourci configuré",
         "notFound": "Raccourci non trouvé",
         "pressKeys": "Appuyez sur les touches...",
+        "reset": "Réinitialiser {{name}}",
+        "dismiss": "Fermer l’avertissement de raccourci",
+        "actions": {
+          "transcribe": "Dictée",
+          "transcribe_full_system_audio": "Enregistrement",
+          "copy_last_transcript": "Copier la dernière transcription",
+          "transcribe_with_post_process": "Post-traitement",
+          "edit_mode": "Poser une question sur la sélection",
+          "cancel": "Annuler l’enregistrement"
+        },
+        "warnings": {
+          "conflict": "Le raccourci <keycap>{{shortcut}}</keycap> est déjà utilisé pour <action>{{owner}}</action>.",
+          "saved": "macOS utilise aussi <keycap>{{shortcut}}</keycap>.",
+          "unsupported": "Uttr ne prend pas en charge <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Uttr n’a pas pu enregistrer <keycap>{{shortcut}}</keycap>. Une autre application utilise peut-être ce raccourci.",
+          "restore_failed": "Uttr n’a pas pu rétablir le raccourci. Choisissez-en un autre.",
+          "capture": "Uttr n’a pas pu détecter les touches enfoncées.",
+          "save": "Uttr n’a pas pu enregistrer le raccourci."
+        },
         "bindings": {
           "transcribe": {
             "name": "Raccourci de dictée",

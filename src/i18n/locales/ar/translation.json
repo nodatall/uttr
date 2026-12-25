@@ -175,6 +175,25 @@
         "none": "لا توجد اختصارات مجهزة",
         "notFound": "الاختصار غير موجود",
         "pressKeys": "...اضغط على المفاتيح",
+        "reset": "إعادة تعيين {{name}}",
+        "dismiss": "إغلاق تحذير الاختصار",
+        "actions": {
+          "transcribe": "الإملاء",
+          "transcribe_full_system_audio": "التسجيل",
+          "copy_last_transcript": "نسخ آخر نص مفرّغ",
+          "transcribe_with_post_process": "المعالجة اللاحقة",
+          "edit_mode": "السؤال عن النص المحدد",
+          "cancel": "إلغاء التسجيل"
+        },
+        "warnings": {
+          "conflict": "الاختصار <keycap>{{shortcut}}</keycap> مستخدم بالفعل للإجراء <action>{{owner}}</action>.",
+          "saved": "يستخدم macOS الاختصار <keycap>{{shortcut}}</keycap> أيضًا.",
+          "unsupported": "لا يدعم Uttr الاختصار <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "تعذّر على Uttr تسجيل الاختصار <keycap>{{shortcut}}</keycap>. قد يستخدمه تطبيق آخر.",
+          "restore_failed": "تعذّر على Uttr استعادة الاختصار. اختر اختصارًا جديدًا.",
+          "capture": "تعذّر على Uttr التقاط ضغطات المفاتيح.",
+          "save": "تعذّر على Uttr حفظ الاختصار."
+        },
         "bindings": {
           "transcribe": {
             "name": "اختصار الإملاء",

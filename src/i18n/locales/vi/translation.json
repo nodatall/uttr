@@ -203,6 +203,25 @@
         "none": "Chưa cấu hình phím tắt",
         "notFound": "Không tìm thấy phím tắt",
         "pressKeys": "Nhấn phím...",
+        "reset": "Đặt lại {{name}}",
+        "dismiss": "Đóng cảnh báo phím tắt",
+        "actions": {
+          "transcribe": "Đọc chính tả",
+          "transcribe_full_system_audio": "Ghi âm",
+          "copy_last_transcript": "Sao chép bản chép lời gần nhất",
+          "transcribe_with_post_process": "Xử lý sau",
+          "edit_mode": "Hỏi về văn bản đã chọn",
+          "cancel": "Hủy ghi âm"
+        },
+        "warnings": {
+          "conflict": "Phím tắt <keycap>{{shortcut}}</keycap> đã được gán cho thao tác <action>{{owner}}</action>.",
+          "saved": "macOS cũng dùng phím tắt <keycap>{{shortcut}}</keycap>.",
+          "unsupported": "Uttr không hỗ trợ phím tắt <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Uttr không thể đăng ký phím tắt <keycap>{{shortcut}}</keycap>. Có thể một ứng dụng khác đang dùng phím tắt này.",
+          "restore_failed": "Uttr không thể khôi phục phím tắt. Hãy chọn phím tắt mới.",
+          "capture": "Uttr không thể nhận diện các phím bạn nhấn.",
+          "save": "Uttr không thể lưu phím tắt."
+        },
         "bindings": {
           "transcribe": {
             "name": "Phím tắt đọc chính tả",

@@ -179,6 +179,25 @@
         "none": "Скорочення не налаштовані",
         "notFound": "Скорочення не знайдено",
         "pressKeys": "Натисніть клавіші...",
+        "reset": "Скинути налаштування «{{name}}»",
+        "dismiss": "Закрити попередження про сполучення клавіш",
+        "actions": {
+          "transcribe": "Диктування",
+          "transcribe_full_system_audio": "Запис",
+          "copy_last_transcript": "Скопіювати останню розшифровку",
+          "transcribe_with_post_process": "Постобробка",
+          "edit_mode": "Запитати про виділений текст",
+          "cancel": "Скасувати запис"
+        },
+        "warnings": {
+          "conflict": "Сполучення <keycap>{{shortcut}}</keycap> уже призначено для дії «<action>{{owner}}</action>».",
+          "saved": "macOS також використовує сполучення <keycap>{{shortcut}}</keycap>.",
+          "unsupported": "Uttr не підтримує сполучення <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Не вдалося зареєструвати сполучення <keycap>{{shortcut}}</keycap>. Можливо, його використовує інша програма.",
+          "restore_failed": "Не вдалося відновити сполучення клавіш. Виберіть нове.",
+          "capture": "Не вдалося розпізнати натиснуті клавіші.",
+          "save": "Не вдалося зберегти сполучення клавіш."
+        },
         "bindings": {
           "transcribe": {
             "name": "Гаряча клавіша диктування",

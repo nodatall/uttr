@@ -203,6 +203,25 @@
         "none": "Brak skonfigurowanych skrótów",
         "notFound": "Nie znaleziono skrótu",
         "pressKeys": "Naciśnij klawisze...",
+        "reset": "Przywróć domyślne ustawienie dla „{{name}}”",
+        "dismiss": "Zamknij ostrzeżenie o skrócie",
+        "actions": {
+          "transcribe": "Dyktowanie",
+          "transcribe_full_system_audio": "Nagrywanie",
+          "copy_last_transcript": "Kopiuj ostatnią transkrypcję",
+          "transcribe_with_post_process": "Przetwarzanie końcowe",
+          "edit_mode": "Zapytaj o zaznaczenie",
+          "cancel": "Anuluj nagrywanie"
+        },
+        "warnings": {
+          "conflict": "Skrót <keycap>{{shortcut}}</keycap> jest już przypisany do czynności „<action>{{owner}}</action>”.",
+          "saved": "System macOS również używa skrótu <keycap>{{shortcut}}</keycap>.",
+          "unsupported": "Uttr nie obsługuje skrótu <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Nie udało się zarejestrować skrótu <keycap>{{shortcut}}</keycap>. Być może używa go inna aplikacja.",
+          "restore_failed": "Nie udało się przywrócić skrótu. Wybierz nowy.",
+          "capture": "Nie udało się wykryć naciśniętych klawiszy.",
+          "save": "Nie udało się zapisać skrótu."
+        },
         "bindings": {
           "transcribe": {
             "name": "Skrót dyktowania",

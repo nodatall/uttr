@@ -203,6 +203,25 @@
         "none": "No hay atajos configurados",
         "notFound": "Atajo no encontrado",
         "pressKeys": "Presiona teclas...",
+        "reset": "Restablecer {{name}}",
+        "dismiss": "Cerrar aviso del atajo",
+        "actions": {
+          "transcribe": "Dictado",
+          "transcribe_full_system_audio": "Grabación",
+          "copy_last_transcript": "Copiar la última transcripción",
+          "transcribe_with_post_process": "Posprocesamiento",
+          "edit_mode": "Preguntar sobre la selección",
+          "cancel": "Cancelar grabación"
+        },
+        "warnings": {
+          "conflict": "El atajo <keycap>{{shortcut}}</keycap> ya se usa para <action>{{owner}}</action>.",
+          "saved": "macOS también usa <keycap>{{shortcut}}</keycap>.",
+          "unsupported": "Uttr no admite <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Uttr no pudo registrar <keycap>{{shortcut}}</keycap>. Es posible que otra aplicación use este atajo.",
+          "restore_failed": "Uttr no pudo restaurar el atajo. Elige uno nuevo.",
+          "capture": "Uttr no pudo detectar las teclas pulsadas.",
+          "save": "Uttr no pudo guardar el atajo."
+        },
         "bindings": {
           "transcribe": {
             "name": "Atajo de dictado",

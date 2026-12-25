@@ -179,6 +179,25 @@
         "none": "未設定快捷鍵",
         "notFound": "未找到快捷鍵",
         "pressKeys": "請按鍵...",
+        "reset": "重設{{name}}",
+        "dismiss": "關閉快捷鍵警告",
+        "actions": {
+          "transcribe": "聽寫",
+          "transcribe_full_system_audio": "錄製",
+          "copy_last_transcript": "複製上次的轉錄文字",
+          "transcribe_with_post_process": "後處理",
+          "edit_mode": "詢問所選內容",
+          "cancel": "取消錄製"
+        },
+        "warnings": {
+          "conflict": "快捷鍵 <keycap>{{shortcut}}</keycap> 已用於「<action>{{owner}}</action>」。",
+          "saved": "macOS 也在使用快捷鍵 <keycap>{{shortcut}}</keycap>。",
+          "unsupported": "Uttr 不支援快捷鍵 <keycap>{{shortcut}}</keycap>。",
+          "unavailable": "Uttr 無法註冊快捷鍵 <keycap>{{shortcut}}</keycap>。其他應用程式可能正在使用此快捷鍵。",
+          "restore_failed": "Uttr 無法還原原本的快捷鍵。請選擇新的快捷鍵。",
+          "capture": "Uttr 無法辨識按下的按鍵。",
+          "save": "Uttr 無法儲存快捷鍵。"
+        },
         "bindings": {
           "transcribe": {
             "name": "聽寫快捷鍵",

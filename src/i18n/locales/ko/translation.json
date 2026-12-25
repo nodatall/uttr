@@ -179,6 +179,25 @@
         "none": "설정된 단축키 없음",
         "notFound": "단축키를 찾을 수 없음",
         "pressKeys": "키를 눌러주세요...",
+        "reset": "{{name}} 초기화",
+        "dismiss": "단축키 경고 닫기",
+        "actions": {
+          "transcribe": "받아쓰기",
+          "transcribe_full_system_audio": "녹음",
+          "copy_last_transcript": "최근 전사 내용 복사",
+          "transcribe_with_post_process": "후처리",
+          "edit_mode": "선택한 내용에 대해 질문하기",
+          "cancel": "녹음 취소"
+        },
+        "warnings": {
+          "conflict": "<keycap>{{shortcut}}</keycap> 단축키는 이미 ‘<action>{{owner}}</action>’에 사용 중입니다.",
+          "saved": "macOS에서도 <keycap>{{shortcut}}</keycap> 단축키를 사용합니다.",
+          "unsupported": "Uttr에서는 <keycap>{{shortcut}}</keycap> 단축키를 지원하지 않습니다.",
+          "unavailable": "Uttr에서 <keycap>{{shortcut}}</keycap> 단축키를 등록하지 못했습니다. 다른 앱에서 사용 중일 수 있습니다.",
+          "restore_failed": "단축키를 복원하지 못했습니다. 새 단축키를 선택하세요.",
+          "capture": "누른 키를 감지하지 못했습니다.",
+          "save": "단축키를 저장하지 못했습니다."
+        },
         "bindings": {
           "transcribe": {
             "name": "받아쓰기 단축키",

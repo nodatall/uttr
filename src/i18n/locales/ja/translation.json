@@ -203,6 +203,25 @@
         "none": "ショートカットが設定されていません",
         "notFound": "ショートカットが見つかりません",
         "pressKeys": "キーを押してください...",
+        "reset": "{{name}}をリセット",
+        "dismiss": "ショートカットの警告を閉じる",
+        "actions": {
+          "transcribe": "音声入力",
+          "transcribe_full_system_audio": "録音",
+          "copy_last_transcript": "前回の文字起こしをコピー",
+          "transcribe_with_post_process": "後処理",
+          "edit_mode": "選択範囲について質問",
+          "cancel": "録音をキャンセル"
+        },
+        "warnings": {
+          "conflict": "<keycap>{{shortcut}}</keycap> はすでに「<action>{{owner}}</action>」に割り当てられています。",
+          "saved": "macOS でも <keycap>{{shortcut}}</keycap> が使われています。",
+          "unsupported": "Uttr は <keycap>{{shortcut}}</keycap> に対応していません。",
+          "unavailable": "Uttr で <keycap>{{shortcut}}</keycap> を登録できませんでした。別のアプリが使用している可能性があります。",
+          "restore_failed": "ショートカットを復元できませんでした。新しいショートカットを選んでください。",
+          "capture": "押されたキーを検出できませんでした。",
+          "save": "ショートカットを保存できませんでした。"
+        },
         "bindings": {
           "transcribe": {
             "name": "音声入力ショートカット",

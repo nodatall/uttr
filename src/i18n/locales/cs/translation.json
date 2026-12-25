@@ -203,6 +203,25 @@
         "none": "Žádné zkratky nejsou nastavené",
         "notFound": "Zkratka nenalezena",
         "pressKeys": "Stiskněte klávesy...",
+        "reset": "Obnovit výchozí nastavení pro {{name}}",
+        "dismiss": "Zavřít upozornění na zkratku",
+        "actions": {
+          "transcribe": "Diktování",
+          "transcribe_full_system_audio": "Nahrávání",
+          "copy_last_transcript": "Zkopírovat poslední přepis",
+          "transcribe_with_post_process": "Následné zpracování",
+          "edit_mode": "Zeptat se na výběr",
+          "cancel": "Zrušit nahrávání"
+        },
+        "warnings": {
+          "conflict": "Zkratku <keycap>{{shortcut}}</keycap> už používá akce <action>{{owner}}</action>.",
+          "saved": "Zkratku <keycap>{{shortcut}}</keycap> používá také macOS.",
+          "unsupported": "Uttr nepodporuje zkratku <keycap>{{shortcut}}</keycap>.",
+          "unavailable": "Uttr nemohl zaregistrovat zkratku <keycap>{{shortcut}}</keycap>. Možná ji používá jiná aplikace.",
+          "restore_failed": "Uttr nemohl obnovit původní zkratku. Vyberte novou.",
+          "capture": "Uttr nemohl zachytit stisknuté klávesy.",
+          "save": "Uttr nemohl uložit zkratku."
+        },
         "bindings": {
           "transcribe": {
             "name": "Zkratka diktování",
