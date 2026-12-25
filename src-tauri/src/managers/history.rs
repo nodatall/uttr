@@ -64,6 +64,16 @@ static MIGRATIONS: &[M] = &[
     ),
 ];
 
+const MEETING_HISTORY: &str = "SELECT id, file_name, timestamp, saved, title,
+            substr(CASE WHEN post_process_prompt IN (?4, ?5) AND post_processed_text != ''
+                        THEN post_processed_text ELSE transcription_text END, 1, 400) AS display_text,
+            transcription_text != '' AS has_transcript,
+            coalesce(post_processed_text, '') != '' AS has_summary, meeting_status
+     FROM transcription_history
+     WHERE recording_source = 'full_system_audio' AND timestamp <= ?1
+       AND (timestamp < ?1 OR id > ?2)
+     ORDER BY timestamp DESC, id ASC LIMIT ?3";
+
 // Without statistics SQLite can prefer the all-sources timestamp index,
 // walking every newer meeting before reaching the first dictation.
 const DICTATION_HISTORY: &str = "SELECT id, file_name, timestamp, saved,
@@ -240,6 +250,16 @@ impl HistoryManager {
             );
         } else {
             debug!("Database already at latest version {}", version_after);
+        }
+
+        // Keep this optional index outside user_version so older builds can still open History.
+        // Without it, sparse meeting pages walk every intervening dictation.
+        if let Err(err) = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS transcription_history_meeting_timestamp_idx
+                ON transcription_history (timestamp DESC, id ASC)
+                WHERE recording_source = 'full_system_audio';",
+        ) {
+            log::warn!("Could not index meeting history: {err}");
         }
 
         if let Err(err) = self.recover_meetings(&mut conn) {
@@ -542,19 +562,8 @@ impl HistoryManager {
     pub fn get_meeting_history(&self, cursor: Option<HistoryCursor>) -> Result<MeetingPage> {
         const PAGE_SIZE: usize = 20;
         let conn = self.get_connection()?;
-        // The existing timestamp index orders ties by rowid (id). Read one
-        // extra row for navigation, without probing its media.
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved, title,
-                    substr(CASE WHEN post_process_prompt IN (?4, ?5) AND post_processed_text != ''
-                                THEN post_processed_text ELSE transcription_text END, 1, 400) AS display_text,
-                    transcription_text != '' AS has_transcript,
-                    coalesce(post_processed_text, '') != '' AS has_summary, meeting_status
-             FROM transcription_history
-             WHERE recording_source = 'full_system_audio' AND timestamp <= ?1
-               AND (timestamp < ?1 OR id > ?2)
-             ORDER BY timestamp DESC, id ASC LIMIT ?3",
-        )?;
+        // Read one extra row for navigation, without probing its media.
+        let mut stmt = conn.prepare(MEETING_HISTORY)?;
         let after = cursor.unwrap_or(HistoryCursor {
             timestamp: i64::MAX,
             id: i64::MIN,
@@ -1115,6 +1124,40 @@ mod tests {
                 assert_eq!(entry.id, i as i64 + 1 + i64::from(upgrade));
                 assert!(entry.meeting.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn meeting_pages_use_index_after_fresh_install_and_upgrade() {
+        for upgrade in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut conn = Connection::open(root.path().join("history.db")).unwrap();
+            let previous = Migrations::new(MIGRATIONS[..8].to_vec());
+            if upgrade {
+                previous.to_latest(&mut conn).unwrap();
+                insert_entry_with_source(&conn, 1, "legacy", None, false, "full_system_audio");
+            }
+            let manager = HistoryManager::new_for_test(root.path()).unwrap();
+            previous.to_latest(&mut conn).unwrap();
+            insert_entry_with_source(&conn, 1, "new", None, true, "full_system_audio");
+            insert_entry(&conn, 2, "dictation", None);
+            let plan: String = conn
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN {MEETING_HISTORY}"),
+                    params![i64::MAX, i64::MIN, 21, "recap", "codex"],
+                    |row| row.get(3),
+                )
+                .unwrap();
+            assert!(
+                plan.contains("transcription_history_meeting_timestamp_idx"),
+                "{plan}"
+            );
+            let page = manager.get_meeting_history(None).unwrap();
+            assert_eq!(page.entries.len(), 1 + usize::from(upgrade));
+            assert_eq!(
+                page.entries[0].display_text,
+                if upgrade { "legacy" } else { "new" }
+            );
         }
     }
 
