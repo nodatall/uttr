@@ -924,7 +924,7 @@ export type EngineType = "Whisper" | "Parakeet" | "Cohere" | "Moonshine" | "Moon
 export type EntitlementState = "inactive" | "active" | "past_due" | "canceled" | "expired"
 export type FileTranscriptionResult = { file_name: string; transcription_text: string; post_processed_text: string | null }
 export type HistoryCursor = { timestamp: number; id: number }
-export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; recording_source: string; meeting: MeetingStatus | null }
+export type HistoryEntry = { id: number; file_name: string; timestamp: number; saved: boolean; title: string; transcription_text: string; post_processed_text: string | null; post_process_prompt: string | null; recording_source: string; meeting: MeetingStatus | null; video_path: string | null }
 export type HistoryPreview = { id: number; file_name: string; timestamp: number; saved: boolean; meeting_title: string | null; display_text: string; meeting: MeetingStatus | null }
 /**
  * Result of changing keyboard implementation
