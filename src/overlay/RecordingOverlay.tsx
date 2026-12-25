@@ -163,7 +163,8 @@ const useRecordingOverlayController = () => {
       autostart: false,
       amplitude: 0,
       speed: 0,
-      pixelDepth: 0.02,
+      // SiriWave spans 50 units. Draw 200 segments per edge across the 172px bar.
+      pixelDepth: 0.25,
       lerpSpeed: 0.11,
       globalCompositeOperation: "lighter",
       curveDefinition: RECORDING_CURVES,
