@@ -1,4 +1,5 @@
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
+import { expectBundledFont } from "./fixtures/local-fonts";
 import { indexTurns } from "../../src/components/workspace/activeTurns";
 import type {
   BindingResponse,
@@ -1400,6 +1401,7 @@ test.describe("input startup", () => {
       name: /Download and use Cohere Transcribe 2/,
     });
     await expect(download).toContainText("GB");
+    await expectBundledFont(download);
     await expect(
       page.getByRole("button", { name: /Download and use Parakeet V3/ }),
     ).toContainText("478 MB");
