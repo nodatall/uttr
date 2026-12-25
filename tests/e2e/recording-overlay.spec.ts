@@ -11,6 +11,17 @@ async function emitOverlayEvent(page: Page, event: string, payload?: unknown) {
   );
 }
 
+async function showRecordingBar(page: Page) {
+  await page.setViewportSize({ width: 172, height: 42 });
+  await emitOverlayEvent(page, "show-overlay", "recording");
+  const canvas = page.locator("canvas");
+  await expect(canvas).toHaveCount(1);
+  // A pending resize from the fixture's larger viewport replaces the canvas.
+  // Wait for the 172px bar at 2x before sending speech.
+  await expect(canvas).toHaveAttribute("width", "344");
+  return canvas;
+}
+
 function waveformFrame(page: Page) {
   return page.locator("canvas").evaluate((canvas: HTMLCanvasElement) => {
     return canvas.toDataURL();
@@ -347,16 +358,40 @@ test("Fn down shows a still waveform that moves with speech", async ({
   await expect.poll(() => waveformFrame(page)).not.toBe(silentFrame);
 });
 
+test("recording bounds the number of waveform samples per frame", async ({
+  page,
+}) => {
+  const bar = await showRecordingBar(page);
+  const { points, width } = await bar.evaluate((canvas: HTMLCanvasElement) => {
+    const context = canvas.getContext("2d")!;
+    const lineTo = context.lineTo;
+    let points = 0;
+    context.lineTo = (x, y) => {
+      points++;
+      lineTo.call(context, x, y);
+    };
+    // The first speech event draws one frame synchronously.
+    (window as any).__emitOverlayEvent("mic-level", Array(16).fill(0.08));
+    context.lineTo = lineTo;
+    return { points, width: canvas.clientWidth };
+  });
+
+  // Each of the three colors has two edges. Keep 1–2 samples per CSS pixel.
+  const edges = 3 * 2;
+  expect(points).toBeGreaterThanOrEqual(edges * width);
+  expect(points).toBeLessThanOrEqual(edges * width * 2);
+});
+
 test("the recording waveform eases into a pause and resumes with speech", async ({
   page,
 }, testInfo) => {
-  await page.setViewportSize({ width: 172, height: 42 });
   await page.addStyleTag({
     content: "html { background: #16181e !important; }",
   });
-  await page.clock.install();
-  await emitOverlayEvent(page, "show-overlay", "recording");
-  await expect(page.locator("canvas")).toHaveCount(1);
+  await showRecordingBar(page);
+  // Only runFor should advance the wave between ink samples.
+  await page.clock.install({ time: 0 });
+  await page.clock.pauseAt(10_000);
   const speech = Array(16).fill(0.08);
   const silence = Array(16).fill(0);
   await emitOverlayEvent(page, "mic-level", speech);
