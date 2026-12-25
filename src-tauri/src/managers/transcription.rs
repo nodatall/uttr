@@ -988,9 +988,13 @@ fn append_stitched_text(existing: &mut String, incoming: &str) {
         return;
     }
 
-    let existing_tokens: Vec<&str> = existing.split_whitespace().collect();
+    let existing_tail: Vec<&str> = existing
+        .split_whitespace()
+        .rev()
+        .take(MAX_TOKEN_OVERLAP)
+        .collect();
     let incoming_tokens: Vec<&str> = incoming_trimmed.split_whitespace().collect();
-    if existing_tokens.is_empty() || incoming_tokens.is_empty() {
+    if existing_tail.is_empty() || incoming_tokens.is_empty() {
         if !existing.ends_with(' ') {
             existing.push(' ');
         }
@@ -998,18 +1002,14 @@ fn append_stitched_text(existing: &mut String, incoming: &str) {
         return;
     }
 
-    let max_overlap = existing_tokens
-        .len()
-        .min(incoming_tokens.len())
-        .min(MAX_TOKEN_OVERLAP);
+    let max_overlap = existing_tail.len().min(incoming_tokens.len());
     let mut overlap = 0usize;
 
     for candidate in (1..=max_overlap).rev() {
-        let existing_suffix = &existing_tokens[existing_tokens.len() - candidate..];
-        let incoming_prefix = &incoming_tokens[..candidate];
-        let matches = existing_suffix
+        let matches = existing_tail[..candidate]
             .iter()
-            .zip(incoming_prefix.iter())
+            .rev()
+            .zip(&incoming_tokens)
             .all(|(a, b)| normalize_stitch_token(a) == normalize_stitch_token(b));
         if matches {
             overlap = candidate;
@@ -4207,6 +4207,17 @@ mod tests {
                 "case: {name}"
             );
         }
+    }
+
+    #[test]
+    fn stitcher_preserves_the_prefix_at_the_overlap_limit() {
+        let tail = (1..=MAX_TOKEN_OVERLAP)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join("\u{2003}");
+        let mut assembled = format!("Préambule {tail}");
+        append_stitched_text(&mut assembled, &format!("{tail} done"));
+        assert_eq!(assembled, format!("Préambule {tail} done"));
     }
 
     #[test]
