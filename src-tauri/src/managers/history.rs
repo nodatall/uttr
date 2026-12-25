@@ -72,6 +72,14 @@ const DICTATION_HISTORY: &str = "SELECT id, file_name, timestamp, saved,
      WHERE recording_source != 'full_system_audio'
      ORDER BY timestamp DESC, id ASC LIMIT 20";
 
+// Copy Last needs the highest id on ties. Restricting the timestamp lets
+// SQLite read those ids backwards from the existing timestamp index.
+const LATEST_ENTRY: &str = "SELECT id, file_name, timestamp, saved, title, transcription_text,
+            post_processed_text, post_process_prompt, recording_source, meeting_status
+     FROM transcription_history
+     WHERE timestamp = (SELECT MAX(timestamp) FROM transcription_history)
+     ORDER BY id DESC LIMIT 1";
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Type, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MeetingPart {
@@ -602,12 +610,7 @@ impl HistoryManager {
     }
 
     fn get_latest_entry_with_conn(&self, conn: &Connection) -> Result<Option<HistoryEntry>> {
-        let mut stmt = conn.prepare(
-            "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, recording_source, meeting_status
-             FROM transcription_history
-             ORDER BY timestamp DESC, id DESC
-             LIMIT 1",
-        )?;
+        let mut stmt = conn.prepare(LATEST_ENTRY)?;
 
         let entry = stmt
             .query_row([], |row| history_entry(row, &self.recordings_dir))
@@ -1456,12 +1459,13 @@ mod tests {
 
     #[test]
     fn get_latest_entry_returns_newest_entry() {
-        let conn = setup_conn();
-        insert_entry(&conn, 100, "first", None);
-        insert_entry(&conn, 200, "second", Some("processed"));
-
         let root = tempfile::tempdir().unwrap();
         let manager = HistoryManager::new_for_test(root.path()).unwrap();
+        let conn = manager.get_connection().unwrap();
+        assert!(manager.get_latest_entry_with_conn(&conn).unwrap().is_none());
+
+        insert_entry(&conn, 100, "first", None);
+        insert_entry(&conn, 200, "second", Some("processed"));
         let entry = manager
             .get_latest_entry_with_conn(&conn)
             .expect("fetch latest entry")
@@ -1483,6 +1487,14 @@ mod tests {
             expired.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             [2, 1]
         );
+
+        insert_entry_with_source(&conn, 200, "meeting", None, false, "full_system_audio");
+        insert_entry(&conn, 100, "backdated", None);
+        let mut stmt = conn.prepare(LATEST_ENTRY).unwrap();
+        let id: i64 = stmt.query_row([], |row| row.get("id")).unwrap();
+        assert_eq!(id, 4);
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Sort), 0);
     }
 
     #[test]
