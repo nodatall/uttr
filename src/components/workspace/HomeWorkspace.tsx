@@ -85,7 +85,10 @@ interface RawTranscriptTurn {
   text: string;
 }
 
-const parseLabeledRawTranscript = (transcript: string): RawTranscriptTurn[] => {
+const parseLabeledRawTranscript = (
+  transcript: string,
+  limit: number,
+): RawTranscriptTurn[] => {
   const turns: RawTranscriptTurn[] = [];
   let current: RawTranscriptTurn | null = null;
   let sawLabel = false;
@@ -106,6 +109,7 @@ const parseLabeledRawTranscript = (transcript: string): RawTranscriptTurn[] => {
     if (match) {
       sawLabel = true;
       flush();
+      if (turns.length >= limit) return turns;
       current = {
         speaker: match[1] as RawTranscriptSpeaker,
         text: match[2] ?? "",
@@ -750,6 +754,29 @@ function LabeledTranscript({ turns }: { turns: RawTranscriptTurn[] }) {
   );
 }
 
+// Live speech arrives as a complete snapshot. Keep earlier paragraphs in
+// stable blocks so a new phrase only needs layout in the last block.
+const LiveTranscript = React.memo(function LiveTranscript({
+  text,
+}: {
+  text: string;
+}) {
+  const blocks = [];
+  let start = 0;
+  while (start < text.length) {
+    // Split only between paragraphs, keeping the original blank line.
+    const gap = text.indexOf("\n\n", start + 1600);
+    const end = gap < 0 ? text.length : gap + 2;
+    blocks.push(
+      <span className="block" key={start}>
+        {text.slice(start, end)}
+      </span>,
+    );
+    start = end;
+  }
+  return blocks;
+});
+
 const MeetingDetail: React.FC<{
   playback: MeetingPlayback | null;
   progress: React.ReactNode;
@@ -757,9 +784,11 @@ const MeetingDetail: React.FC<{
   message: string;
 }> = ({ rawTranscript, playback, progress, message }) => {
   const { t } = useTranslation();
+  // Without playback we only need to know if the live text exceeds one group.
+  const limit = playback ? Infinity : TURN_GROUP_SIZE + 1;
   const labeledTranscriptTurns = useMemo(
-    () => parseLabeledRawTranscript(rawTranscript),
-    [rawTranscript],
+    () => parseLabeledRawTranscript(rawTranscript, limit),
+    [rawTranscript, limit],
   );
   const videoPath = playback?.video_path;
   const copyLabel = rawTranscript
@@ -810,7 +839,11 @@ const MeetingDetail: React.FC<{
               <LabeledTranscript turns={labeledTranscriptTurns} />
             ) : (
               <p className="whitespace-pre-wrap text-sm leading-7 text-text/72">
-                {rawTranscript}
+                {labeledTranscriptTurns.length ? (
+                  <LiveTranscript text={rawTranscript} />
+                ) : (
+                  rawTranscript
+                )}
               </p>
             )}
           </div>
