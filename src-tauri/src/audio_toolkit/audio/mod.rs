@@ -5,7 +5,7 @@ mod recorder;
 mod release_tail;
 mod resampler;
 mod speech_observer;
-mod utils;
+pub(crate) mod utils;
 mod visualizer;
 
 pub use device::{list_input_devices, list_output_devices, CpalDeviceInfo};
