@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useReducer } from "react";
+import React, { useCallback, useEffect, useReducer, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -34,7 +34,6 @@ interface FileTranscriptionProgressEvent {
 }
 
 interface FileTranscriptionState {
-  isDragActive: boolean;
   isProcessing: boolean;
   selectedFilePath: string | null;
   selectedFileName: string | null;
@@ -44,7 +43,6 @@ interface FileTranscriptionState {
 }
 
 type FileTranscriptionAction =
-  | { type: "drag_active"; active: boolean }
   | { type: "select_path"; path: string; readyMessage: string }
   | { type: "error"; message: string }
   | { type: "clear" }
@@ -56,7 +54,6 @@ type FileTranscriptionAction =
   | { type: "progress"; progress: FileTranscriptionProgressEvent };
 
 const fileTranscriptionInitialState: FileTranscriptionState = {
-  isDragActive: false,
   isProcessing: false,
   selectedFilePath: null,
   selectedFileName: null,
@@ -70,8 +67,6 @@ const fileTranscriptionReducer = (
   action: FileTranscriptionAction,
 ): FileTranscriptionState => {
   switch (action.type) {
-    case "drag_active":
-      return { ...state, isDragActive: action.active };
     case "select_path":
       return {
         ...state,
@@ -140,9 +135,11 @@ const useFileTranscriptionController = () => {
   const { t } = useTranslation();
   const { installAccess, refreshInstallAccess, settings, refreshSettings } =
     useSettings();
+  // Repeated drag-over events can reuse the same boolean without rendering
+  // the five recent transcripts on every pointer move.
+  const [isDragActive, setDragActive] = useState(false);
   const [
     {
-      isDragActive,
       isProcessing,
       selectedFilePath,
       selectedFileName,
@@ -264,6 +261,7 @@ const useFileTranscriptionController = () => {
   }, [handlePaths, isProcessing, lockedMessage, premiumLocked, t]);
 
   const clearResult = useCallback(() => {
+    setDragActive(false);
     dispatch({ type: "clear" });
   }, []);
 
@@ -374,39 +372,23 @@ const useFileTranscriptionController = () => {
   }, [clearResult, refreshSettings]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-
-    getCurrentWebview()
-      .onDragDropEvent(async (event) => {
-        if (event.payload.type === "leave") {
-          dispatch({ type: "drag_active", active: false });
-          return;
+    let active = true;
+    const unlisten = getCurrentWebview()
+      .onDragDropEvent(async ({ payload }) => {
+        if (!active) return;
+        const over = payload.type === "enter" || payload.type === "over";
+        setDragActive(over && !isProcessing && !premiumLocked);
+        if (payload.type === "drop" && !premiumLocked) {
+          await handlePaths(payload.paths);
         }
-
-        if (event.payload.type === "enter" || event.payload.type === "over") {
-          dispatch({
-            type: "drag_active",
-            active: !isProcessing && !premiumLocked,
-          });
-          return;
-        }
-
-        dispatch({ type: "drag_active", active: false });
-        if (event.payload.type === "drop" && !premiumLocked) {
-          await handlePaths(event.payload.paths);
-        }
-      })
-      .then((fn) => {
-        unlisten = fn;
       })
       .catch((error) => {
         console.error("Failed to listen for drag-drop events:", error);
       });
 
     return () => {
-      if (unlisten) {
-        unlisten();
-      }
+      active = false;
+      void unlisten.then((stop) => stop?.());
     };
   }, [handlePaths, isProcessing, premiumLocked]);
 
