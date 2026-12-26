@@ -7,9 +7,10 @@ use crate::audio_toolkit::constants::WHISPER_SAMPLE_RATE;
 
 /// Save audio samples as a WAV file
 pub async fn save_wav_file<P: AsRef<Path>>(file_path: P, samples: &[f32]) -> Result<()> {
-    let file_path = file_path.as_ref().to_path_buf();
-    let samples = samples.to_vec();
+    save_wav_file_owned(file_path.as_ref().to_path_buf(), samples.to_vec()).await
+}
 
+pub(crate) async fn save_wav_file_owned(file_path: PathBuf, samples: Vec<f32>) -> Result<()> {
     tokio::task::spawn_blocking(move || write_wav_file(file_path, samples)).await?
 }
 
@@ -87,7 +88,29 @@ pub fn trim_proxy_upload_audio(samples: &[f32]) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::trim_proxy_upload_audio;
+    use super::{save_wav_file, save_wav_file_owned, trim_proxy_upload_audio};
+
+    #[tokio::test]
+    async fn owned_wav_matches_borrowed_audio_and_rejects_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let borrowed = dir.path().join("borrowed.wav");
+        let owned = dir.path().join("owned.wav");
+        let samples = vec![-1.0, -0.5, 0.0, 0.5, 1.0];
+        save_wav_file(&borrowed, &samples).await.unwrap();
+        save_wav_file_owned(owned.clone(), samples).await.unwrap();
+
+        let error = save_wav_file_owned(owned.clone(), vec![0.0])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            std::fs::read(owned).unwrap(),
+            std::fs::read(borrowed).unwrap()
+        );
+    }
 
     #[test]
     fn trims_short_clip_padding_from_proxy_audio() {

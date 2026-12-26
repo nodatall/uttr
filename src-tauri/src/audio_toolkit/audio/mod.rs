@@ -15,5 +15,6 @@ pub use recorder::{mix_transcription_pcm_sources, normalize_transcription_pcm};
 pub use recorder::{AudioRecorder, DrainResult, MeetingMicrophone, MonoPacket};
 pub use resampler::FrameResampler;
 pub use speech_observer::{DictationAnalysis, SpeechEvidence, SpeechObserver};
+pub(crate) use utils::save_wav_file_owned;
 pub use utils::{save_wav_file, trim_proxy_upload_audio};
 pub use visualizer::AudioVisualiser;
