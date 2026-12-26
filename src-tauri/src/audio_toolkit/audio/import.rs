@@ -161,6 +161,7 @@ pub fn stage_audio_file(
         .filter(|_| normalized_extension(path).as_deref() == Some("wav"));
     let mut writer = None;
     let mut mono = Vec::new();
+    let mut interleaved = None;
     loop {
         ensure!(!cancelled(), "Transcription cancelled");
         let packet = match format.next_packet() {
@@ -210,7 +211,7 @@ pub fn stage_audio_file(
             "The selected audio file changed sample rate."
         );
         mono.clear();
-        append_mono_samples(decoded, &mut mono);
+        append_mono_samples(decoded, &mut mono, &mut interleaved);
         writer.push(&mono)?;
     }
     ensure!(!cancelled(), "Transcription cancelled");
@@ -227,11 +228,18 @@ pub fn stage_audio_file(
     writer.finish()
 }
 
-fn append_mono_samples(decoded: AudioBufferRef<'_>, output: &mut Vec<f32>) {
+fn append_mono_samples(
+    decoded: AudioBufferRef<'_>,
+    output: &mut Vec<f32>,
+    interleaved: &mut Option<SampleBuffer<f32>>,
+) {
     let spec = *decoded.spec();
-    let duration = decoded.capacity() as u64;
     let channel_count = spec.channels.count();
-    let mut sample_buffer = SampleBuffer::<f32>::new(duration, spec);
+    let allocate = || SampleBuffer::new(decoded.capacity() as u64, spec);
+    let sample_buffer = interleaved.get_or_insert_with(allocate);
+    if sample_buffer.capacity() < decoded.capacity() * channel_count {
+        *sample_buffer = allocate();
+    }
     sample_buffer.copy_interleaved_ref(decoded);
 
     if channel_count <= 1 {
@@ -251,6 +259,7 @@ struct AudioWriter {
     input_count: usize,
     output_count: usize,
     resampler: Option<FftFixedIn<f32>>,
+    resampled: Vec<Vec<f32>>,
     pending: Vec<f32>,
     bytes: Vec<u8>,
 }
@@ -281,6 +290,10 @@ impl AudioWriter {
             input_rate,
             input_count: 0,
             output_count: 0,
+            resampled: resampler
+                .as_ref()
+                .map(|r| r.output_buffer_allocate(true))
+                .unwrap_or_default(),
             resampler,
             pending: Vec::with_capacity(RESAMPLER_CHUNK_SIZE),
             bytes: Vec::new(),
@@ -308,13 +321,16 @@ impl AudioWriter {
     }
 
     fn process_block(&mut self, limit: usize) -> Result<()> {
-        let output = self
-            .resampler
-            .as_mut()
-            .unwrap()
-            .process(&[&self.pending], None)?;
+        let mut output = std::mem::take(&mut self.resampled);
+        let (_, written) = self.resampler.as_mut().unwrap().process_into_buffer(
+            &[&self.pending],
+            &mut output,
+            None,
+        )?;
         self.pending.clear();
-        self.write_samples(&output[0][..output[0].len().min(limit)])
+        let result = self.write_samples(&output[0][..written.min(limit)]);
+        self.resampled = output;
+        result
     }
 
     fn write_samples(&mut self, samples: &[f32]) -> Result<()> {
@@ -366,6 +382,25 @@ mod tests {
         let result = import_audio_file(fixture.path());
         let err = result.expect_err("unsupported extension should fail");
         assert!(err.to_string().contains("Unsupported audio format"));
+    }
+
+    #[test]
+    fn reused_buffer_handles_more_channels_and_a_short_final_packet() {
+        use symphonia::core::audio::{AsAudioBufferRef, AudioBuffer, Layout, Signal, SignalSpec};
+
+        let mut mono = Vec::new();
+        let mut interleaved = None;
+        for (layout, frames) in [(Layout::Mono, 3), (Layout::Stereo, 3), (Layout::Mono, 1)] {
+            let spec = SignalSpec::new_with_layout(16_000, layout);
+            let mut packet = AudioBuffer::<f32>::new(3, spec);
+            packet.render_reserved(Some(frames));
+            for channel in 0..spec.channels.count() {
+                packet.chan_mut(channel).fill(channel as f32);
+            }
+            append_mono_samples(packet.as_audio_buffer_ref(), &mut mono, &mut interleaved);
+        }
+        assert_eq!(mono, [0., 0., 0., 0.5, 0.5, 0.5, 0.]);
+        assert_eq!(interleaved.unwrap().capacity(), 6);
     }
 
     #[test]
