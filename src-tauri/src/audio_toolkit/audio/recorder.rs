@@ -735,19 +735,8 @@ impl PreRollBuffer {
         // Output-frame padding belongs only to the completed recording. Keep
         // every available filtered sample, but no appended zeros, in pre-roll.
         let frame = valid.map_or(frame, |valid| &frame[..valid]);
-        if self.max_samples == 0 || frame.is_empty() {
-            return;
-        }
-
-        if frame.len() >= self.max_samples {
-            self.samples.clear();
-            self.valid.clear();
-            self.samples
-                .extend(frame[frame.len() - self.max_samples..].iter().copied());
-            self.valid.extend(
-                (frame.len() - self.max_samples..frame.len())
-                    .map(|index| valid.is_some_and(|valid| index < valid)),
-            );
+        let frame = &frame[frame.len().saturating_sub(self.max_samples)..];
+        if frame.is_empty() {
             return;
         }
 
@@ -756,14 +745,11 @@ impl PreRollBuffer {
             .len()
             .saturating_add(frame.len())
             .saturating_sub(self.max_samples);
-        for _ in 0..overflow {
-            self.samples.pop_front();
-            self.valid.pop_front();
-        }
-
-        self.samples.extend(frame.iter().copied());
+        self.samples.drain(..overflow);
+        self.valid.drain(..overflow);
+        self.samples.extend(frame);
         self.valid
-            .extend((0..frame.len()).map(|index| valid.is_some_and(|valid| index < valid)));
+            .extend(std::iter::repeat_n(valid.is_some(), frame.len()));
     }
 
     fn extend_into(&self, out: &mut Vec<f32>) {
@@ -1818,6 +1804,20 @@ mod tests {
         assert!(recorder.has_stream_failed());
         assert!(recorder.start().is_err());
         recorder.close().unwrap();
+    }
+
+    #[test]
+    fn pre_roll_keeps_validity_aligned_across_wrap_and_replacement() {
+        let mut pre_roll = PreRollBuffer::new(4);
+        pre_roll.push_frame_with_validity(&[0.1, 0.2, 0.3], None);
+        pre_roll.push_frame_with_validity(&[0.4, 0.5, 0.0], Some(2));
+        pre_roll.push_frame_with_validity(&[0.6], Some(2));
+        assert_eq!(pre_roll.samples, [0.3, 0.4, 0.5, 0.6]);
+        assert_eq!(pre_roll.valid, [false, true, true, false]);
+
+        pre_roll.push_frame_with_validity(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.0], Some(5));
+        assert_eq!(pre_roll.samples, [0.2, 0.3, 0.4, 0.5]);
+        assert_eq!(pre_roll.valid, [true; 4]);
     }
 
     #[test]
