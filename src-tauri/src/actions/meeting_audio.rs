@@ -272,8 +272,7 @@ impl AudioStage {
     }
 
     pub(super) fn enqueue(&mut self, chunk: FullSystemLiveChunk) -> io::Result<()> {
-        let block = &chunk.source_samples[0];
-        self.queue(block.source).push(block)
+        self.queue(chunk.source_samples[0].source).push(chunk)
     }
 
     pub(super) fn pending_start_ns(&self) -> Option<u64> {
@@ -289,7 +288,7 @@ impl AudioStage {
         source: Option<Source>,
     ) -> io::Result<Option<FullSystemLiveChunk>> {
         let source = source.unwrap_or_else(|| {
-            if self.microphone.head < self.microphone.end {
+            if self.microphone.pending_since.is_some() {
                 Source::Microphone
             } else {
                 Source::SystemAudio
@@ -372,6 +371,7 @@ impl AudioStage {
 // Each record is a host timestamp, sample count and unmixed float samples.
 // Keep constant-size cursors and time bounds, even for hours of backlog.
 struct PhraseQueue {
+    ready: Option<FullSystemLiveChunk>,
     file: File,
     head: u64,
     end: u64,
@@ -382,6 +382,7 @@ struct PhraseQueue {
 impl PhraseQueue {
     fn new(file: File) -> Self {
         Self {
+            ready: None,
             file,
             head: 0,
             end: 0,
@@ -390,7 +391,20 @@ impl PhraseQueue {
         }
     }
 
-    fn push(&mut self, block: &Block) -> io::Result<()> {
+    fn push(&mut self, chunk: FullSystemLiveChunk) -> io::Result<()> {
+        let block = &chunk.source_samples[0];
+        // The recovery mix is already on disk. Keep one bounded phrase per
+        // source ready for transcription, only when no older phrases remain.
+        if self.pending_since.is_none()
+            && chunk.source_samples.len() == 1
+            && (1..=LIMIT).contains(&block.samples.len())
+        {
+            self.pending_since = Some(block.capture_ns);
+            self.ordered_tail = Some(block.capture_ns);
+            self.ready = Some(chunk);
+            return Ok(());
+        }
+
         let mut bytes = Vec::with_capacity(12 + block.samples.len() * 4);
         bytes.extend(block.capture_ns.to_le_bytes());
         bytes.extend((block.samples.len() as u32).to_le_bytes());
@@ -399,7 +413,7 @@ impl PhraseQueue {
         }
         self.file.seek(SeekFrom::Start(self.end))?;
         self.file.write_all(&bytes)?;
-        if self.head == self.end
+        if self.pending_since.is_none()
             || self
                 .ordered_tail
                 .is_some_and(|tail| tail <= block.capture_ns)
@@ -415,6 +429,13 @@ impl PhraseQueue {
     }
 
     fn pop(&mut self, source: Source) -> io::Result<Option<FullSystemLiveChunk>> {
+        if let Some(ready) = self.ready.take() {
+            if self.head == self.end {
+                self.pending_since = None;
+                self.ordered_tail = None;
+            }
+            return Ok(Some(ready));
+        }
         if self.head == self.end {
             return Ok(None);
         }
@@ -554,6 +575,36 @@ mod tests {
     }
 
     #[test]
+    fn ready_phrase_keeps_fifo_and_clock_bounds_until_the_backlog_drains() {
+        let mut stage = AudioStage::temporary();
+        let phrase = |index| FullSystemLiveChunk {
+            source_samples: vec![block(index, vec![0.25; 480])],
+        };
+        let pop = |stage: &mut AudioStage| {
+            stage.pop_ready(None).unwrap().unwrap().source_samples[0].capture_ns / SAMPLE_NS
+        };
+
+        stage.enqueue(phrase(10)).unwrap();
+        assert_eq!(stage.microphone.file.metadata().unwrap().len(), 0);
+        assert_eq!(stage.pending_start_ns(), Some(10 * SAMPLE_NS));
+        stage.enqueue(phrase(5)).unwrap();
+        assert_eq!(pop(&mut stage), 10);
+        stage.enqueue(phrase(20)).unwrap();
+        assert_eq!(stage.pending_start_ns(), Some(5 * SAMPLE_NS));
+        assert_eq!(pop(&mut stage), 5);
+        assert_eq!(pop(&mut stage), 20);
+        assert_eq!(stage.pending_start_ns(), None);
+
+        // A failed backlog write must leave the ready phrase intact.
+        stage.microphone.file = File::open(stage.storage.folder.join("microphone.queue")).unwrap();
+        stage.enqueue(phrase(30)).unwrap();
+        assert!(stage.enqueue(phrase(25)).is_err());
+        assert_eq!(stage.pending_start_ns(), Some(30 * SAMPLE_NS));
+        assert_eq!(pop(&mut stage), 30);
+        assert!(stage.pop_ready(None).unwrap().is_none());
+    }
+
+    #[test]
     fn stalled_speech_drains_independently_after_close_and_detects_short_reads() {
         let mut stage = AudioStage::temporary();
         for index in 0..3 {
@@ -569,6 +620,8 @@ mod tests {
         }
         let _wav = stage.close(0, None, 1., 1.).unwrap();
         stage.microphone.file.set_len(16).unwrap();
+        let first = stage.pop_ready(Some(Source::Microphone)).unwrap().unwrap();
+        assert_eq!(first.source_samples[0].capture_ns, 0);
         assert!(stage.pop_ready(Some(Source::Microphone)).is_err());
         for index in 0..3 {
             let chunk = stage.pop_ready(Some(Source::SystemAudio)).unwrap().unwrap();
