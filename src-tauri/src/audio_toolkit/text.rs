@@ -1,6 +1,7 @@
 use natural::phonetics::soundex;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use std::borrow::Cow;
 use strsim::levenshtein;
 
 const ASR_PROMPT_LEAK_FRAGMENTS: &[&str] = &[
@@ -246,46 +247,49 @@ const FILLER_WORDS: &[&str] = &[
     "ehh",
 ];
 
-static MULTI_SPACE_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"\s{2,}").unwrap());
-
-/// Collapses repeated 1-2 letter words (3+ repetitions) to a single instance.
-/// E.g., "wh wh wh wh" -> "wh", "I I I I" -> "I"
-fn collapse_stutters(text: &str) -> String {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
-        return text.to_string();
+fn is_short_repetition(first: &str, next: &str) -> bool {
+    if first.is_ascii() && next.is_ascii() {
+        return first.len() <= 2
+            && first.eq_ignore_ascii_case(next)
+            && first.bytes().all(|b| b.is_ascii_alphabetic());
     }
 
-    let mut result: Vec<&str> = Vec::new();
-    let mut i = 0;
+    // Count bytes after lowercasing (K becomes k). A context-dependent
+    // final sigma and its preceding letter cannot fit in two bytes.
+    let mut bytes = 0;
+    let mut other = next.chars().flat_map(char::to_lowercase);
+    for ch in first.chars().flat_map(char::to_lowercase) {
+        bytes += ch.len_utf8();
+        if bytes > 2 || !ch.is_alphabetic() || other.next() != Some(ch) {
+            return false;
+        }
+    }
+    other.next().is_none()
+}
 
-    while i < words.len() {
-        let word = words[i];
-        let word_lower = word.to_lowercase();
+/// Normalize whitespace and keep only the first word of a stutter run of three or more.
+fn collapse_stutters(text: &str) -> String {
+    let mut words = text.split_whitespace().peekable();
+    let mut result = String::with_capacity(text.len());
 
-        // Only process 1-2 letter words
-        if word_lower.len() <= 2 && word_lower.chars().all(|c| c.is_alphabetic()) {
-            // Count consecutive repetitions (case-insensitive)
-            let mut count = 1;
-            while i + count < words.len() && words[i + count].to_lowercase() == word_lower {
-                count += 1;
-            }
+    while let Some(first) = words.next() {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(first);
 
-            // If 3+ repetitions, collapse to single instance
-            if count >= 3 {
-                result.push(word);
-                i += count;
+        let repeats = |next: &&str| is_short_repetition(first, next);
+        if let Some(second) = words.next_if(repeats) {
+            if words.next_if(repeats).is_none() {
+                result.push(' ');
+                result.push_str(second);
             } else {
-                result.push(word);
-                i += 1;
+                while words.next_if(repeats).is_some() {}
             }
-        } else {
-            result.push(word);
-            i += 1;
         }
     }
 
-    result.join(" ")
+    result
 }
 
 /// Pre-compiled filler word patterns (built lazily)
@@ -306,14 +310,6 @@ static ASR_PROMPT_LEAK_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
         .collect()
 });
 
-fn strip_asr_prompt_leaks(text: &str) -> String {
-    let mut filtered = text.to_string();
-    for pattern in ASR_PROMPT_LEAK_PATTERNS.iter() {
-        filtered = pattern.replace_all(&filtered, " ").to_string();
-    }
-    filtered
-}
-
 /// Filters transcription output by removing filler words and stutter artifacts.
 ///
 /// This function cleans up raw transcription text by:
@@ -328,21 +324,16 @@ fn strip_asr_prompt_leaks(text: &str) -> String {
 /// # Returns
 /// The filtered text with filler words and stutters removed
 pub fn filter_transcription_output(text: &str) -> String {
-    let mut filtered = strip_asr_prompt_leaks(text);
-
-    // Remove filler words
-    for pattern in FILLER_PATTERNS.iter() {
-        filtered = pattern.replace_all(&filtered, "").to_string();
+    let mut filtered = Cow::Borrowed(text);
+    for (patterns, replacement) in [(&*ASR_PROMPT_LEAK_PATTERNS, " "), (&*FILLER_PATTERNS, "")] {
+        for pattern in patterns {
+            if let Cow::Owned(updated) = pattern.replace_all(&filtered, replacement) {
+                filtered = Cow::Owned(updated);
+            }
+        }
     }
 
-    // Collapse repeated 1-2 letter words (stutter artifacts like "wh wh wh wh")
-    filtered = collapse_stutters(&filtered);
-
-    // Clean up multiple spaces to single space
-    filtered = MULTI_SPACE_PATTERN.replace_all(&filtered, " ").to_string();
-
-    // Trim leading/trailing whitespace
-    filtered.trim().to_string()
+    collapse_stutters(&filtered)
 }
 
 #[cfg(test)]
@@ -493,6 +484,17 @@ mod tests {
             ("short-word stutter", "I I I I think so so so so", "I think so"),
             ("mixed-case stutter", "No NO no NO no", "No"),
             ("two repetitions are speech", "no no is fine", "no no is fine"),
+            ("fillers and whitespace only", "\tuh,  UM.\n", ""),
+            (
+                "mixed whitespace and adjacent runs",
+                "\tI i\nno\u{a0}No um, NO\twh wh wh  ",
+                "I i no wh",
+            ),
+            (
+                "stutters use the lowercase byte length",
+                "K k K k É é É 猫 猫 猫 Σ σ Σ AΣ aς aς",
+                "K É 猫 猫 猫 Σ AΣ aς aς",
+            ),
         ];
 
         for (name, input, expected) in cases {
