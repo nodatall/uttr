@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
 
-use crate::audio_toolkit::save_wav_file;
+use crate::audio_toolkit::audio::save_wav_file_owned;
 
 mod meetings;
 pub(crate) use meetings::{MeetingJob, MeetingText};
@@ -345,7 +345,7 @@ impl HistoryManager {
             bail!("invalid recordings directory");
         }
         let file_path = self.recordings_dir.join(&file_name);
-        save_wav_file(file_path.clone(), &audio_samples).await?;
+        save_wav_file_owned(file_path.clone(), audio_samples).await?;
 
         // Save to database
         let entry_id = match self.save_to_database(
