@@ -277,35 +277,20 @@ fn chunk_unique_audio_seconds(chunk: ChunkRange, current_chunk: u32) -> u32 {
 }
 
 fn updated_file_transcription_history(
-    existing: &[SavedFileTranscription],
+    mut existing: Vec<SavedFileTranscription>,
     new_entry: SavedFileTranscription,
 ) -> Vec<SavedFileTranscription> {
-    let file_name = new_entry.file_name.clone();
-    let transcription_text = new_entry.transcription_text.clone();
-    let post_processed_text = new_entry.post_processed_text.clone();
-    let source_path = new_entry.source_path.clone();
-    let mut history = Vec::with_capacity(MAX_FILE_TRANSCRIPTION_HISTORY);
-    history.push(new_entry);
-    history.extend(
-        existing
-            .iter()
-            .filter(|entry| {
-                entry.file_name != file_name
-                    || entry.transcription_text != transcription_text
-                    || entry.post_processed_text != post_processed_text
-                    || entry.source_path != source_path
-            })
-            .take(MAX_FILE_TRANSCRIPTION_HISTORY - 1)
-            .cloned(),
-    );
-    history
+    existing.retain(|entry| entry != &new_entry);
+    existing.truncate(MAX_FILE_TRANSCRIPTION_HISTORY - 1);
+    existing.insert(0, new_entry);
+    existing
 }
 
 fn persist_file_transcription_history(app: &AppHandle, new_entry: Option<SavedFileTranscription>) {
     let mut settings = get_settings(app);
     settings.file_transcription_history = match new_entry {
         Some(entry) => {
-            updated_file_transcription_history(&settings.file_transcription_history, entry)
+            updated_file_transcription_history(settings.file_transcription_history, entry)
         }
         None => Vec::new(),
     };
@@ -800,6 +785,34 @@ mod tests {
     }
 
     #[test]
+    fn file_history_removes_only_exact_matches_of_the_new_entry() {
+        let new_entry = SavedFileTranscription {
+            file_name: "notes.wav".to_string(),
+            transcription_text: "hello".to_string(),
+            post_processed_text: Some("Hello.".to_string()),
+            source_path: Some("/tmp/notes.wav".to_string()),
+        };
+        let other_path = SavedFileTranscription {
+            source_path: Some("/archive/notes.wav".to_string()),
+            ..new_entry.clone()
+        };
+        let unprocessed = SavedFileTranscription {
+            post_processed_text: None,
+            ..new_entry.clone()
+        };
+        let existing = vec![
+            other_path.clone(),
+            new_entry.clone(),
+            unprocessed.clone(),
+            new_entry.clone(),
+        ];
+
+        let history = updated_file_transcription_history(existing, new_entry.clone());
+
+        assert_eq!(history, vec![new_entry, other_path, unprocessed]);
+    }
+
+    #[test]
     fn newest_file_transcription_is_inserted_first_and_history_is_capped() {
         let existing = (0..5)
             .map(|index| SavedFileTranscription {
@@ -811,7 +824,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         let history = updated_file_transcription_history(
-            &existing,
+            existing,
             SavedFileTranscription {
                 file_name: "new.wav".to_string(),
                 transcription_text: "new transcript".to_string(),
