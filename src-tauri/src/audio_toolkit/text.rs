@@ -234,26 +234,10 @@ fn preserve_case_pattern(original: &str, replacement: &str) -> String {
 
 /// Extracts punctuation prefix and suffix from a word
 fn extract_punctuation(word: &str) -> (&str, &str) {
-    let prefix_end = word.chars().take_while(|c| !c.is_alphanumeric()).count();
-    let suffix_start = word
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| !c.is_alphanumeric())
-        .count();
-
-    let prefix = if prefix_end > 0 {
-        &word[..prefix_end]
-    } else {
-        ""
-    };
-
-    let suffix = if suffix_start > 0 {
-        &word[word.len() - suffix_start..]
-    } else {
-        ""
-    };
-
-    (prefix, suffix)
+    let punctuation = |c: char| !c.is_alphanumeric();
+    let prefix_end = word.len() - word.trim_start_matches(punctuation).len();
+    let suffix_start = word.trim_end_matches(punctuation).len();
+    (&word[..prefix_end], &word[suffix_start..])
 }
 
 /// Filler words to remove from transcriptions
@@ -415,6 +399,13 @@ mod tests {
                 "!charge b?",
                 vec!["ChargeBee"],
                 "!ChargeBee?",
+            ),
+            ("curly quotes", "“hello”", vec!["Hello"], "“Hello”"),
+            (
+                "emoji around a pronunciation",
+                "👋charge b🚀",
+                vec!["ChargeBee"],
+                "👋ChargeBee🚀",
             ),
             (
                 "spaces in custom term",
