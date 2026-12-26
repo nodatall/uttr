@@ -5,6 +5,7 @@ import type {
   BindingResponse,
   MeetingPlayback,
   MeetingStatus,
+  SavedFileTranscription,
 } from "../../src/bindings";
 
 type SessionWindowState = {
@@ -30,6 +31,7 @@ type FullSystemAudioTestState = {
   nanoDownload?: "missing" | "ready";
   cohereDownload?: "missing" | "ready";
   settings: {
+    file_transcription_history?: SavedFileTranscription[];
     always_on_microphone: boolean;
     selected_microphone: string;
     clamshell_microphone: string;
@@ -134,6 +136,7 @@ declare global {
     __showSettings: () => void;
     __presentMain: (id: number) => void;
     __micLevel: (levels: number[]) => void;
+    __dragAudio: (type: "enter" | "over" | "leave") => void;
     __dropAudio: (path: string) => void;
     __historyUpdated: (id: number) => void;
     __meetingReleased: (operationId: number) => void;
@@ -288,6 +291,11 @@ async function installBrowserMocks(
     };
 
     window.__testState = testState;
+    window.__dragAudio = (type) =>
+      dispatchTauriEvent(`tauri://drag-${type}`, {
+        paths: ["/tmp/Interview.wav"],
+        position: { x: 450, y: 210 },
+      });
     window.__dropAudio = (path) =>
       dispatchTauriEvent("tauri://drag-drop", {
         paths: [path],
@@ -949,6 +957,47 @@ test("Files offers one audio picker and accepts dropped audio without auto-start
   await expect(main.getByText("Interview.wav")).toBeVisible();
   await expect(start).toBeEnabled();
   await page.screenshot({ path: testInfo.outputPath("audio-selected.png") });
+});
+
+test("Files keeps the drop highlight without rereading transcripts on every move", async ({
+  page,
+}) => {
+  const state = createTestState();
+  state.settings.file_transcription_history = [
+    { file_name: "Previous.wav", transcription_text: "Last interview" },
+  ];
+  await installBrowserMocks(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  const main = page.getByRole("main");
+  await expect(main.getByRole("textbox")).toHaveValue("Last interview");
+  const zone = main.locator(".border-dashed");
+  await page.evaluate(() => window.__dragAudio("enter"));
+  await expect(zone).toHaveClass(/border-logo-primary/);
+  const reads = await page.evaluate(async () => {
+    const [entry] = window.__testState.settings.file_transcription_history!;
+    let count = 0;
+    Object.defineProperty(entry, "transcription_text", {
+      get: () => {
+        count++;
+        return "Last interview";
+      },
+    });
+    for (let move = 0; move < 10; move++) {
+      window.__dragAudio("over");
+      await new Promise(requestAnimationFrame);
+    }
+    return count;
+  });
+  // Allow a final Strict Mode render while the highlight settles.
+  expect(reads).toBeLessThanOrEqual(2);
+  await page.evaluate(() => window.__dragAudio("leave"));
+  await expect(zone).not.toHaveClass(/border-logo-primary/);
+  await page.evaluate(() => window.__dragAudio("over"));
+  await expect(zone).toHaveClass(/border-logo-primary/);
+  await page.evaluate(() => window.__dropAudio("/tmp/Interview.wav"));
+  await expect(zone).not.toHaveClass(/border-logo-primary/);
+  await expect(main.getByText("Interview.wav")).toBeVisible();
 });
 
 test("tray opens Record first and restores the last sidebar page", async ({
