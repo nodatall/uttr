@@ -61,10 +61,10 @@ fn is_quiet_audio_window(samples: &[f32]) -> bool {
 }
 
 pub fn trim_proxy_upload_audio(samples: &[f32]) -> Vec<f32> {
-    if samples.is_empty() {
-        return Vec::new();
-    }
+    proxy_upload_samples(samples).to_vec()
+}
 
+pub(crate) fn proxy_upload_samples(samples: &[f32]) -> &[f32] {
     let mut trimmed_end = samples.len();
 
     while trimmed_end > 0 {
@@ -78,11 +78,7 @@ pub fn trim_proxy_upload_audio(samples: &[f32]) -> Vec<f32> {
         break;
     }
 
-    if trimmed_end == 0 {
-        Vec::new()
-    } else {
-        samples[..trimmed_end].to_vec()
-    }
+    &samples[..trimmed_end]
 }
 
 #[cfg(test)]

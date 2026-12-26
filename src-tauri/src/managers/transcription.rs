@@ -1,9 +1,9 @@
 mod groq_health;
 use crate::access::{bootstrap_install_state, refresh_entitlement_state, request_claim_token};
+use crate::audio_toolkit::audio::utils::proxy_upload_samples;
 use crate::audio_toolkit::short_tap::contains_only_tap_or_room_tone;
 use crate::audio_toolkit::{
-    apply_custom_words, filter_transcription_output, trim_proxy_upload_audio, DictationAnalysis,
-    SpeechEvidence,
+    apply_custom_words, filter_transcription_output, DictationAnalysis, SpeechEvidence,
 };
 use crate::diagnostics::{report_byok_transcription_failure, report_missing_byok_api_key};
 use crate::dictation_fallback::ProviderFailure;
@@ -504,18 +504,18 @@ impl DictationRequestAudio {
         Some(total)
     }
 
-    fn filter(mut self, audio: Vec<f32>) -> Option<(Vec<f32>, Self)> {
+    fn filter<A: AsRef<[f32]>>(mut self, audio: A) -> Option<(A, Self)> {
+        let sample_count = audio.as_ref().len();
         // Whole-session evidence is independent of request slicing and ASR padding.
         // Unfinished sessions remain Unknown; completed silence cannot bypass the
         // gate through unavailable or mismatched request coordinates.
-        if self.context.reject_whole_recording(audio.len(), "request") {
+        if self.context.reject_whole_recording(sample_count, "request") {
             return None;
         }
-        if self.valid_ranges(audio.len()).is_none() {
+        if self.valid_ranges(sample_count).is_none() {
             warn!(
                 "Dictation speech gate operation={} reason=range_mismatch samples={}",
-                self.context.operation_id,
-                audio.len()
+                self.context.operation_id, sample_count
             );
             self.source_ranges = None;
         }
@@ -534,10 +534,10 @@ fn log_dictation_attempt(
     }
 }
 
-fn filter_dictation_request(
-    audio: Vec<f32>,
+fn filter_dictation_request<A: AsRef<[f32]>>(
+    audio: A,
     dictation: Option<DictationRequestAudio>,
-) -> Option<(Vec<f32>, Option<DictationRequestAudio>)> {
+) -> Option<(A, Option<DictationRequestAudio>)> {
     match dictation {
         Some(request) => request
             .filter(audio)
@@ -2171,7 +2171,7 @@ impl TranscriptionManager {
         };
         let groq_model = groq_api_model_name(model_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown Groq model id: {}", model_id))?;
-        let trimmed_audio = trim_proxy_upload_audio(&audio);
+        let trimmed_audio = proxy_upload_samples(&audio);
 
         if trimmed_audio.is_empty() {
             info!(
@@ -2208,7 +2208,7 @@ impl TranscriptionManager {
         match groq_client::transcribe_samples_with_metadata(
             access.install_token.trim(),
             groq_model,
-            &trimmed_audio,
+            trimmed_audio,
             &settings.selected_language,
             settings.translate_to_english,
             metadata,
@@ -4393,6 +4393,28 @@ mod tests {
 
         assert_eq!(live_chunk_unique_audio_seconds(first, 1), 20);
         assert_eq!(live_chunk_unique_audio_seconds(second, 2), 10);
+    }
+
+    #[test]
+    fn proxy_upload_borrows_the_guarded_prefix_and_preserves_fallback_audio() {
+        let context = DictationRequestContext::new("transcribe", 1, None);
+        let mut samples = vec![0.0; 480];
+        samples[..160].fill(0.1);
+        let (audio, mut request) = context.request_audio(samples, 1_000..1_480).unwrap();
+        request.unique_source_ranges = request.slice(160..audio.len(), audio.len()).source_ranges;
+
+        let upload = proxy_upload_samples(&audio);
+        let mapped = request.slice(0..upload.len(), audio.len());
+        let (upload, mapped) = filter_dictation_request(upload, Some(mapped)).unwrap();
+        // One voiced 10 ms window plus a 5 ms guard. Only the guard is new.
+        assert!(std::ptr::eq(upload, &audio[..240]));
+        assert_eq!(
+            mapped.unwrap().surviving_unique_samples(upload.len()),
+            Some(80)
+        );
+
+        let (fallback, _) = filter_dictation_request(audio, Some(request)).unwrap();
+        assert_eq!(fallback.len(), 480);
     }
 
     #[test]
