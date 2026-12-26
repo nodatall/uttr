@@ -11,6 +11,7 @@ const ASR_PROMPT_LEAK_FRAGMENTS: &[&str] = &[
 ];
 const MAX_CUSTOM_WORD_NGRAM: usize = 4;
 const NGRAM_ADDITIONAL_TOKEN_PENALTY: f64 = 0.03;
+const PHONETIC_SCORE_FACTOR: f64 = 0.3;
 
 /// Builds an n-gram string by cleaning and concatenating words
 ///
@@ -27,6 +28,13 @@ fn build_ngram(words: &[&str]) -> String {
         .concat()
 }
 
+// One edit can add or remove at most one distinct character in each direction.
+// Collisions in the low six bits only weaken this lower bound on edit distance.
+fn character_mask(word: &str) -> u64 {
+    word.chars()
+        .fold(0, |mask, c| mask | 1u64.wrapping_shl(c as u32))
+}
+
 /// Finds the best matching custom word for a candidate string
 ///
 /// Uses Levenshtein distance and Soundex phonetic matching to find
@@ -35,7 +43,7 @@ fn build_ngram(words: &[&str]) -> String {
 /// # Arguments
 /// * `candidate` - The cleaned/lowercased candidate string to match
 /// * `custom_words` - Original custom words (for returning the replacement)
-/// * `custom_words_nospace` - Custom words with spaces removed, lowercased (for comparison)
+/// * `custom_words_nospace` - Lowercased, space-free custom words with their character masks
 /// * `threshold` - Maximum similarity score to accept
 ///
 /// # Returns
@@ -43,7 +51,7 @@ fn build_ngram(words: &[&str]) -> String {
 fn find_best_match<'a>(
     candidate: &str,
     custom_words: &'a [String],
-    custom_words_nospace: &[String],
+    custom_words_nospace: &[(String, u64)],
     threshold: f64,
 ) -> Option<(&'a String, f64)> {
     if candidate.is_empty() || candidate.len() > 50 {
@@ -53,32 +61,42 @@ fn find_best_match<'a>(
     let mut best_match: Option<&String> = None;
     let mut best_score = f64::MAX;
 
-    for (i, custom_word_nospace) in custom_words_nospace.iter().enumerate() {
+    let mask = character_mask(candidate);
+    let first = candidate.as_bytes()[0];
+    for (i, (custom_word_nospace, other_mask)) in custom_words_nospace.iter().enumerate() {
         // Skip if lengths are too different (optimization + prevents over-matching)
         // Use percentage-based check: max 25% length difference (prevents n-grams from
         // matching significantly shorter custom words, e.g., "openaigpt" vs "openai")
         let len_diff = (candidate.len() as i32 - custom_word_nospace.len() as i32).abs() as f64;
         let max_len = candidate.len().max(custom_word_nospace.len()) as f64;
         let max_allowed_diff = (max_len * 0.25).max(2.0); // At least 2 chars difference allowed
-        if len_diff > max_allowed_diff {
+        if len_diff > max_allowed_diff || custom_word_nospace.is_empty() {
             continue;
         }
 
-        // Calculate Levenshtein distance (normalized by length)
-        let levenshtein_dist = levenshtein(candidate, custom_word_nospace);
-        let max_len = candidate.len().max(custom_word_nospace.len()) as f64;
-        let levenshtein_score = if max_len > 0.0 {
-            levenshtein_dist as f64 / max_len
-        } else {
-            1.0
-        };
+        // Soundex preserves the leading letter. Assume a possible discount for
+        // non-letters and Unicode, whose initial byte need not be a letter.
+        let other_first = custom_word_nospace.as_bytes()[0];
+        let may_sound_alike = first == other_first
+            || !first.is_ascii_alphabetic()
+            || !other_first.is_ascii_alphabetic();
+        let min_edits = (mask & !other_mask)
+            .count_ones()
+            .max((other_mask & !mask).count_ones());
+        let mut min_score = min_edits as f64 / max_len;
+        if may_sound_alike {
+            min_score *= PHONETIC_SCORE_FACTOR;
+        }
+        if min_score >= threshold || min_score >= best_score {
+            continue;
+        }
 
-        // Calculate phonetic similarity using Soundex
-        let phonetic_match = soundex(candidate, custom_word_nospace);
+        let levenshtein_score = levenshtein(candidate, custom_word_nospace) as f64 / max_len;
+        let phonetic_match = may_sound_alike && soundex(candidate, custom_word_nospace);
 
         // Combine scores: favor phonetic matches, but also consider string similarity
         let combined_score = if phonetic_match {
-            levenshtein_score * 0.3 // Give significant boost to phonetic matches
+            levenshtein_score * PHONETIC_SCORE_FACTOR
         } else {
             levenshtein_score
         };
@@ -113,13 +131,13 @@ pub fn apply_custom_words(text: &str, custom_words: &[String], threshold: f64) -
         return text.to_string();
     }
 
-    // Pre-compute lowercase versions to avoid repeated allocations
-    let custom_words_lower: Vec<String> = custom_words.iter().map(|w| w.to_lowercase()).collect();
-
-    // Pre-compute versions with spaces removed for n-gram comparison
-    let custom_words_nospace: Vec<String> = custom_words_lower
+    let custom_words_nospace: Vec<_> = custom_words
         .iter()
-        .map(|w| w.replace(' ', ""))
+        .map(|w| {
+            let word = w.to_lowercase().replace(' ', "");
+            let mask = character_mask(&word);
+            (word, mask)
+        })
         .collect();
 
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -422,6 +440,21 @@ mod tests {
                 expected,
                 "case: {name}"
             );
+        }
+    }
+
+    #[test]
+    fn custom_word_pruning_preserves_score_boundaries_and_tie_order() {
+        for (text, terms, threshold, expected) in [
+            ("smyth", vec!["Smith", "SMITH"], 0.18, "Smith"),
+            ("xithub", vec!["GitHub", "BitHub"], 0.18, "GitHub"),
+            ("xithub", vec!["GitHub"], 1.0 / 6.0, "xithub"),
+            ("9abc", vec!["0abc"], 0.18, "0abc"),
+            ("malaga", vec!["Málaga"], 0.18, "Málaga"),
+            ("ai", vec!["", "  ", "AI"], 0.18, "AI"),
+        ] {
+            let terms: Vec<_> = terms.into_iter().map(String::from).collect();
+            assert_eq!(apply_custom_words(text, &terms, threshold), expected);
         }
     }
 
