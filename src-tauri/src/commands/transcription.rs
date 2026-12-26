@@ -32,11 +32,18 @@ const DIRECT_CHUNK_SAFETY_MARGIN_BYTES: usize = 1 * 1024 * 1024;
 const PROXY_CHUNK_SAFETY_MARGIN_BYTES: usize = 4 * 1024 * 1024;
 const FILE_TRANSCRIPTION_SOURCE: &str = "file_transcription";
 const MAX_FILE_TRANSCRIPTION_HISTORY: usize = 5;
-static ACTIVE_FILE_TRANSCRIPTION: Lazy<Mutex<Option<Arc<AtomicBool>>>> =
+
+#[derive(Default)]
+struct FileTranscriptionSignal {
+    token: Arc<AtomicBool>,
+    wake: tokio::sync::Notify,
+}
+
+static ACTIVE_FILE_TRANSCRIPTION: Lazy<Mutex<Option<Arc<FileTranscriptionSignal>>>> =
     Lazy::new(|| Mutex::new(None));
 
 struct FileTranscriptionCancellation {
-    token: Arc<AtomicBool>,
+    signal: Arc<FileTranscriptionSignal>,
     // A failed read in a streaming body otherwise looks like a provider failure.
     read_error: Arc<OnceLock<String>>,
 }
@@ -48,16 +55,16 @@ impl FileTranscriptionCancellation {
             return Err("Another file transcription is already running.".to_string());
         }
 
-        let token = Arc::new(AtomicBool::new(false));
-        *active = Some(Arc::clone(&token));
+        let signal = Arc::new(FileTranscriptionSignal::default());
+        *active = Some(Arc::clone(&signal));
         Ok(Self {
-            token,
+            signal,
             read_error: Arc::default(),
         })
     }
 
     fn ensure_active(&self) -> Result<(), String> {
-        if self.token.load(Ordering::Acquire) {
+        if self.signal.token.load(Ordering::Acquire) {
             Err("Transcription cancelled".to_string())
         } else if let Some(error) = self.read_error.get() {
             Err(error.clone())
@@ -66,12 +73,25 @@ impl FileTranscriptionCancellation {
         }
     }
 
+    async fn wait_for_request<T>(&self, request: impl Future<Output = T>) -> Result<T, String> {
+        self.ensure_active()?;
+        // Only one request runs at a time. notify_one also covers cancellation
+        // between the check above and registering this wait.
+        let output = tokio::select! {
+            biased;
+            _ = self.signal.wake.notified() => return Err("Transcription cancelled".into()),
+            output = request => output,
+        };
+        self.ensure_active()?;
+        Ok(output)
+    }
+
     async fn run_import_io<T: Send + 'static>(
         &self,
         work: impl FnOnce(&AtomicBool) -> anyhow::Result<T> + Send + 'static,
     ) -> Result<T, String> {
         self.ensure_active()?;
-        let token = Arc::clone(&self.token);
+        let token = Arc::clone(&self.signal.token);
         let result = tokio::task::spawn_blocking(move || work(&token)).await;
         self.ensure_active()?;
         result
@@ -83,11 +103,11 @@ impl FileTranscriptionCancellation {
 impl Drop for FileTranscriptionCancellation {
     fn drop(&mut self) {
         // A blocking decode/read can outlive a dropped command future.
-        self.token.store(true, Ordering::Release);
+        self.signal.token.store(true, Ordering::Release);
         let mut active = ACTIVE_FILE_TRANSCRIPTION.lock().unwrap();
         if active
             .as_ref()
-            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+            .is_some_and(|signal| Arc::ptr_eq(signal, &self.signal))
         {
             *active = None;
         }
@@ -95,22 +115,10 @@ impl Drop for FileTranscriptionCancellation {
 }
 
 pub fn request_file_transcription_cancel() {
-    if let Some(token) = ACTIVE_FILE_TRANSCRIPTION.lock().unwrap().as_ref() {
-        token.store(true, Ordering::Release);
+    if let Some(signal) = ACTIVE_FILE_TRANSCRIPTION.lock().unwrap().as_ref() {
+        signal.token.store(true, Ordering::Release);
+        signal.wake.notify_one();
     }
-}
-
-async fn await_file_post_processing_if_active<F, T>(
-    cancellation: &FileTranscriptionCancellation,
-    post_processing: F,
-) -> Result<T, String>
-where
-    F: Future<Output = T>,
-{
-    cancellation.ensure_active()?;
-    let output = post_processing.await;
-    cancellation.ensure_active()?;
-    Ok(output)
 }
 
 #[derive(Serialize, Type)]
@@ -584,7 +592,7 @@ pub async fn transcribe_audio_file(
         );
 
         let file = Arc::clone(&imported);
-        let token = Arc::clone(&cancellation.token);
+        let token = Arc::clone(&cancellation.signal.token);
         let read_error = Arc::clone(&cancellation.read_error);
         let audio = groq_client::file_audio(chunk.start..chunk.end, token, move |range, token| {
             file.lock()
@@ -595,7 +603,7 @@ pub async fn transcribe_audio_file(
                 })
         })?;
         cancellation.ensure_active()?;
-        let chunk_text = transcribe_chunk_with_groq(
+        let request = transcribe_chunk_with_groq(
             &app,
             route,
             &model_id,
@@ -607,8 +615,13 @@ pub async fn transcribe_audio_file(
             chunk_unique_audio_seconds(chunk, current_chunk),
             current_chunk,
             total_chunks,
-        )
-        .await?;
+        );
+        // A successful proxy response also synchronizes trial and entitlement state.
+        let chunk_text = if route == FileTranscriptionRoute::BackendProxy {
+            request.await?
+        } else {
+            cancellation.wait_for_request(request).await??
+        };
 
         cancellation.ensure_active()?;
 
@@ -624,17 +637,15 @@ pub async fn transcribe_audio_file(
         None,
         Some(total_chunks),
     );
-    let finalized = await_file_post_processing_if_active(
-        &cancellation,
-        finalize_transcription_output(
+    let finalized = cancellation
+        .wait_for_request(finalize_transcription_output(
             &app,
             &settings,
             &stitched_transcription,
             settings.post_process_enabled,
             None,
-        ),
-    )
-    .await?;
+        ))
+        .await?;
     cancellation.ensure_active()?;
     emit_file_transcription_progress(
         &app,
@@ -686,35 +697,55 @@ mod tests {
             assert_eq!(result.unwrap_err(), "Transcription cancelled");
         }
         let cancellation = FileTranscriptionCancellation::begin().unwrap();
-        let worker_token = Arc::clone(&cancellation.token);
+        let worker_token = Arc::clone(&cancellation.signal.token);
         drop(cancellation);
         assert!(worker_token.load(Ordering::Acquire));
     }
 
     #[tokio::test]
-    async fn cancellation_during_file_post_processing_prevents_persistence_result() {
+    async fn cancellation_wakes_a_stalled_file_request_and_releases_the_slot() {
         let _lock = FILE_CANCEL_TEST_LOCK.lock().unwrap();
         let cancellation = FileTranscriptionCancellation::begin().unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-
-        let post_processing = async move {
-            let _ = started_tx.send(());
-            let _ = release_rx.await;
-            "finalized"
-        };
         let task = tokio::spawn(async move {
-            await_file_post_processing_if_active(&cancellation, post_processing).await
+            cancellation
+                .wait_for_request(async move {
+                    started_tx.send(()).unwrap();
+                    std::future::pending::<()>().await
+                })
+                .await
         });
 
-        let _ = started_rx.await;
+        started_rx.await.unwrap();
         request_file_transcription_cancel();
-        let _ = release_tx.send(());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("cancel did not wake the file request")
+            .unwrap();
+        assert_eq!(result.unwrap_err(), "Transcription cancelled");
 
+        let next = FileTranscriptionCancellation::begin().unwrap();
         assert_eq!(
-            task.await.unwrap(),
-            Err("Transcription cancelled".to_string())
+            next.wait_for_request(async { "next" }).await.unwrap(),
+            "next"
         );
+    }
+
+    #[tokio::test]
+    async fn file_cancel_prevents_start_and_discards_simultaneous_completion() {
+        let _lock = FILE_CANCEL_TEST_LOCK.lock().unwrap();
+        let cancellation = FileTranscriptionCancellation::begin().unwrap();
+        let result = cancellation
+            .wait_for_request(async {
+                request_file_transcription_cancel();
+                "finalized"
+            })
+            .await;
+        assert_eq!(result.unwrap_err(), "Transcription cancelled");
+        let result = cancellation
+            .wait_for_request(async { panic!("started after cancel") })
+            .await;
+        assert_eq!(result.unwrap_err(), "Transcription cancelled");
     }
 
     #[test]
