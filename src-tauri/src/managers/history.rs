@@ -464,26 +464,25 @@ impl HistoryManager {
     }
 
     fn count_cleanup_candidates(conn: &Connection, limit: usize) -> Result<Vec<(i64, String)>> {
-        // Count-based history retention applies only to normal dictations.
-        // Meeting sessions are intentionally unbounded unless manually deleted.
+        // Count in the partial index, then read filenames only for the excess.
+        // Keep both operations in one SQLite snapshot.
         let mut stmt = conn.prepare(
-            "SELECT id, file_name FROM transcription_history WHERE saved = 0 AND recording_source != 'full_system_audio' ORDER BY timestamp DESC, id DESC"
+            "WITH unsaved AS (
+                 SELECT id, file_name, timestamp FROM transcription_history
+                 WHERE saved = 0 AND recording_source != 'full_system_audio'
+             )
+             SELECT id, file_name FROM unsaved ORDER BY timestamp ASC, id ASC
+             LIMIT (SELECT max(count(*) - ?1, 0) FROM unsaved)",
         )?;
 
-        let rows = stmt.query_map([], |row| {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map([limit], |row| {
             Ok((row.get::<_, i64>("id")?, row.get::<_, String>("file_name")?))
         })?;
-
-        let mut entries: Vec<(i64, String)> = Vec::new();
-        for row in rows {
-            entries.push(row?);
-        }
-
-        Ok(if entries.len() > limit {
-            entries[limit..].to_vec()
-        } else {
-            Vec::new()
-        })
+        let mut entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        // Preserve newest-first deletion order, including timestamp ties.
+        entries.reverse();
+        Ok(entries)
     }
 
     fn cleanup_by_count(&self, limit: usize) -> Result<()> {
@@ -1627,6 +1626,32 @@ mod tests {
 
         assert_eq!(entries_to_delete.len(), 1);
         assert_eq!(entries_to_delete[0].1, "uttr-100.wav");
+    }
+
+    #[test]
+    fn count_cleanup_preserves_order_and_only_counts_unsaved_dictations() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Migrations::new(MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .unwrap();
+        insert_entry(&conn, 200, "first", None);
+        insert_entry(&conn, 100, "backdated", None);
+        insert_entry_with_source(&conn, 300, "meeting", None, false, "full_system_audio");
+        insert_entry_with_source(&conn, 300, "saved", None, true, "dictation");
+        insert_entry(&conn, 200, "second", None);
+        insert_entry(&conn, 200, "third", None);
+
+        let ids = |limit| {
+            HistoryManager::count_cleanup_candidates(&conn, limit)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(0), [6, 5, 1, 2]);
+        assert_eq!(ids(1), [5, 1, 2]);
+        assert!(ids(4).is_empty());
+        assert!(ids(usize::MAX).is_empty());
     }
 
     #[test]
