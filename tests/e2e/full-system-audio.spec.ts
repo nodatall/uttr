@@ -136,6 +136,7 @@ declare global {
     __micLevel: (levels: number[]) => void;
     __dropAudio: (path: string) => void;
     __historyUpdated: (id: number) => void;
+    __sessionUpdated: (state: SessionWindowState) => void;
     __meetingReleased: (operationId: number) => void;
     __holdHistoryDetail?: boolean;
     __releaseHistoryDetail?: () => void;
@@ -306,6 +307,8 @@ async function installBrowserMocks(
     window.__showSettings = () => dispatchTauriEvent("show-settings", null);
     window.__micLevel = (levels) => dispatchTauriEvent("mic-level", levels);
     window.__historyUpdated = (id) => dispatchTauriEvent("history-updated", id);
+    window.__sessionUpdated = (state) =>
+      dispatchTauriEvent("session-window-state", state);
     window.__meetingReleased = (id) =>
       dispatchTauriEvent("meeting-released", id);
     if (!testState.useSettingsIpc) {
@@ -3346,6 +3349,45 @@ test.describe("full-system audio settings", () => {
     await page.goto("/");
     await expect(page.getByText("speech in progress")).toBeVisible();
     await expect(page.getByText(/summary/i)).toHaveCount(0);
+  });
+
+  test("keeps earlier live paragraphs stable as speech arrives", async ({
+    page,
+  }, testInfo) => {
+    const state = createTestState();
+    const raw = Array.from({ length: 140 }, (_, i) =>
+      i % 2 ? "Them: أوافق على ذلك." : `Me: Review item ${i}.\n  Next step.`,
+    ).join("\n\n");
+    const session = {
+      stage: "active",
+      title: "Live session",
+      subtitle: "Recording",
+      progressLabel: "Recording",
+      progressValue: 0,
+      summaryText: null,
+      rawTranscriptText: raw,
+      historyEntryId: null,
+    };
+    state.sessionWindowState = session;
+    await installBrowserMocks(page, state);
+    await page.goto("/");
+    const detail = page.getByRole("region", { name: "Transcript" });
+    const text = detail.locator("p");
+    await expect(text).toHaveJSProperty("textContent", raw);
+    const first = text.locator("span").first();
+    await expect(first).toHaveCSS("display", "block");
+    const prefix = await first.textContent();
+    const updated = raw + " Thank you.\n\nMe: Final decision.";
+    await page.evaluate((next) => window.__sessionUpdated(next), {
+      ...session,
+      rawTranscriptText: updated,
+    });
+    await expect(text).toHaveJSProperty("textContent", updated);
+    expect(await first.textContent()).toBe(prefix);
+    await text.evaluate((node) => node.scrollIntoView({ block: "end" }));
+    await page.screenshot({ path: testInfo.outputPath("live-end.png") });
+    await detail.getByRole("button", { name: "Copy raw transcript" }).click();
+    await expect.poll(() => clipboardWrites(page)).toEqual([updated]);
   });
 
   for (const video of [null, "/tests/e2e/fixtures/meeting.webm"]) {
