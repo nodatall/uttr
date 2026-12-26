@@ -11,6 +11,7 @@ pub struct FrameResampler {
     isolated: Option<IsolatedRun>,
     chunk_in: usize,
     in_buf: Vec<f32>,
+    out_buf: Vec<f32>,
     frame_samples: usize,
     pending: Vec<f32>,
     failed: bool,
@@ -34,6 +35,7 @@ impl FrameResampler {
             FftFixedIn::<f32>::new(in_hz, out_hz, chunk_in, 1, 1)
                 .expect("Failed to create resampler")
         });
+        let max_output = resampler.as_ref().map_or(0, |r| r.output_frames_max());
 
         Self {
             resampler,
@@ -42,6 +44,7 @@ impl FrameResampler {
             isolated: None,
             chunk_in,
             in_buf: Vec::with_capacity(chunk_in),
+            out_buf: vec![0.0; max_output],
             frame_samples,
             pending: Vec::with_capacity(frame_samples),
             failed: false,
@@ -101,24 +104,28 @@ impl FrameResampler {
             self.in_buf.extend_from_slice(&src[..take]);
             src = &src[take..];
 
-            if self.in_buf.len() == self.chunk_in {
-                // let start = std::time::Instant::now();
-                if let Ok(out) = self
-                    .resampler
-                    .as_mut()
-                    .unwrap()
-                    .process(&[&self.in_buf[..]], None)
-                {
-                    // let duration = start.elapsed();
-                    // log::debug!("Resampler took: {:?}", duration);
-                    self.emit_frames(&out[0], &mut emit);
-                } else {
-                    self.failed = true;
-                    emit(&[], None);
-                }
-                self.in_buf.clear();
+            if self.in_buf.len() == self.chunk_in && !self.process_chunk(&mut emit) {
+                emit(&[], None);
             }
         }
+    }
+
+    fn process_chunk(&mut self, emit: &mut impl FnMut(&[f32], Option<usize>)) -> bool {
+        let mut output = std::mem::take(&mut self.out_buf);
+        let result = self.resampler.as_mut().unwrap().process_into_buffer(
+            &[&self.in_buf[..]],
+            &mut [&mut output],
+            None,
+        );
+        self.in_buf.clear();
+        if let Ok((_, produced)) = result {
+            // An FFT chunk can produce no samples. Never replay the previous output.
+            self.emit_frames(&output[..produced], emit);
+        } else {
+            self.failed = true;
+        }
+        self.out_buf = output;
+        result.is_ok()
     }
 
     pub fn finish(&mut self, mut emit: impl FnMut(&[f32])) {
@@ -136,17 +143,7 @@ impl FrameResampler {
                     .is_some_and(|run| run.output < run.input * self.output_hz / self.input_hz))
         {
             self.in_buf.resize(self.chunk_in, 0.0);
-            let out = self
-                .resampler
-                .as_mut()
-                .unwrap()
-                .process(&[&self.in_buf[..]], None);
-            self.in_buf.clear();
-            if let Ok(out) = out {
-                self.emit_frames(&out[0], &mut emit);
-            } else {
-                self.failed = true;
-            }
+            self.process_chunk(&mut emit);
         }
 
         if self.failed {
@@ -181,5 +178,26 @@ impl FrameResampler {
                 self.pending.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_fft_chunks_do_not_repeat_previous_audio_on_flush() {
+        let mut converter = FrameResampler::new(44_100, 16_000, Duration::from_millis(30));
+        // Three 512-sample chunks, including the padded tail, complete only
+        // one 882-sample FFT block. The third chunk writes nothing.
+        let mut frames = Vec::new();
+        let mut emit = |frame: &[f32], valid| frames.push((frame.to_vec(), valid));
+        converter.push_with_validity(&[0.25; 1025], &mut emit);
+        converter.finish_with_validity(emit);
+        assert_eq!(frames.len(), 1);
+        let (samples, valid) = &frames[0];
+        assert_eq!(*valid, Some(320));
+        assert!(samples[..320].iter().any(|&sample| sample != 0.0));
+        assert!(samples[320..].iter().all(|&sample| sample == 0.0));
     }
 }
